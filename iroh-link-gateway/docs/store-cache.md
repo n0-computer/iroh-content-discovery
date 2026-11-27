@@ -94,6 +94,10 @@ into the store, then sets a pin under the caller's name (`pin/<name>`, a
   "Install as app" on desktop) keeps all its files through GC.
 - Eviction skips blobs reachable from a pin, so it does not count bytes that
   GC will never free.
+- Pinned bytes do not count against the limit, so keeping content offline
+  does not shrink the cache. They are measured after each pin and unpin, and
+  every minute while pinned content is incomplete. Free disk space still
+  bounds pinned and cached content together.
 
 **Recency.**
 - An in-memory `Hash -> last use`, updated when a response from the store

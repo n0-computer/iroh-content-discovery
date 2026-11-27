@@ -16,19 +16,39 @@ fn config(max_bytes: u64) -> CacheConfig {
     config
 }
 
+/// Returns a distinct 1 MiB of data for each seed.
+fn data(seed: u8) -> Vec<u8> {
+    (0..MIB as usize)
+        .map(|index| (index as u8).wrapping_mul(31) ^ seed)
+        .collect()
+}
+
 /// Stores a distinct 1 MiB blob and records its use.
 async fn add(cache: &BlobCache, seed: u8) -> Hash {
-    let data: Vec<u8> = (0..MIB as usize)
-        .map(|index| (index as u8).wrapping_mul(31) ^ seed)
-        .collect();
     let tag = cache
         .store()
         .blobs()
-        .add_bytes(data)
+        .add_bytes(data(seed))
         .temp_tag()
         .await
         .unwrap();
     cache.touch(tag.hash()).await.unwrap();
+    tag.hash()
+}
+
+/// Stores a distinct 1 MiB blob and pins it as `pin-<seed>`, without caching it.
+async fn add_pinned(cache: &BlobCache, seed: u8) -> Hash {
+    let tag = cache
+        .store()
+        .blobs()
+        .add_bytes(data(seed))
+        .temp_tag()
+        .await
+        .unwrap();
+    cache
+        .pin(&format!("pin-{seed}"), HashAndFormat::raw(tag.hash()))
+        .await
+        .unwrap();
     tag.hash()
 }
 
@@ -79,7 +99,8 @@ async fn least_recently_used_blobs_go_first() {
 #[tokio::test]
 async fn pinned_and_held_blobs_stay() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(4 * MIB)).await.unwrap();
+    // 3 MiB besides the pinned blob, over the high water mark of 2.7 MiB.
+    let cache = BlobCache::load(dir.path(), config(3 * MIB)).await.unwrap();
     let pinned = add(&cache, 1).await;
     let held = add(&cache, 2).await;
     let plain = add(&cache, 3).await;
@@ -222,7 +243,8 @@ async fn debug_output_does_not_list_the_cache() {
 #[tokio::test]
 async fn a_hash_sequence_pin_keeps_its_children() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(4 * MIB)).await.unwrap();
+    // 3 MiB besides the pinned child, over the high water mark of 2.7 MiB.
+    let cache = BlobCache::load(dir.path(), config(3 * MIB)).await.unwrap();
     // The oldest blob, so the first to go if the pin did not cover it.
     let child = add(&cache, 1).await;
     let plain = add(&cache, 2).await;
@@ -254,5 +276,45 @@ async fn a_hash_sequence_pin_keeps_its_children() {
         .await
         .unwrap();
     assert!(tag.is_some(), "{child} lost its cache tag");
+    cache.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn pinned_content_does_not_count_against_the_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BlobCache::load(dir.path(), config(4 * MIB)).await.unwrap();
+    for seed in 0..6 {
+        add_pinned(&cache, seed).await;
+    }
+    add(&cache, 10).await;
+    add(&cache, 11).await;
+    // 8 MiB on disk, but only 2 MiB of it is cached.
+    let usage = cache.evict().await.unwrap();
+    assert!(usage.pinned >= 6 * MIB, "{usage:?}");
+    assert_eq!(usage.blobs, 2, "{usage:?}");
+    cache.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn unpinned_content_does_not_push_out_the_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config = config(4 * MIB);
+    // No collection during the test: the unpinned blobs stay on disk.
+    config.gc_interval = Duration::from_secs(3600);
+    let cache = BlobCache::load(dir.path(), config).await.unwrap();
+    for seed in 0..6 {
+        add_pinned(&cache, seed).await;
+    }
+    add(&cache, 10).await;
+    add(&cache, 11).await;
+    cache.evict().await.unwrap();
+    for seed in 0..6 {
+        cache.unpin(&format!("pin-{seed}")).await.unwrap();
+    }
+    // They wait for garbage collection, and count as pending meanwhile.
+    let usage = cache.evict().await.unwrap();
+    assert_eq!(usage.pinned, 0, "{usage:?}");
+    assert!(usage.pending >= 6 * MIB, "{usage:?}");
+    assert_eq!(usage.blobs, 2, "{usage:?}");
     cache.shutdown().await.unwrap();
 }

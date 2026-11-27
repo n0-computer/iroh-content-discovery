@@ -48,9 +48,10 @@ struct Args {
     /// The gateway serves them from the store, also offline.
     #[arg(long)]
     store: Option<PathBuf>,
-    /// Upper bound for the store on disk, in MiB.
+    /// Upper bound for cached content on disk, in MiB.
     ///
-    /// The least recently used content goes first.
+    /// The least recently used content goes first. Content kept offline does
+    /// not count against it.
     #[arg(long, default_value_t = 1024)]
     store_max_mib: u64,
 }

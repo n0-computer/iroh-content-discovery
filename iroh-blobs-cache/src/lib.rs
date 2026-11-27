@@ -7,7 +7,7 @@
 //!   through garbage collection. [`BlobCache::touch`] creates the tag and
 //!   records the use.
 //! - Over the high water mark, the least recently used blobs lose their tags
-//!   until the footprint gets down to the low water mark, and the next
+//!   until the cached content gets down to the low water mark, and the next
 //!   garbage collection deletes them.
 //! - [`BlobCache::hold`] keeps a blob from garbage collection and eviction
 //!   while it is being fetched or read, also before it has a tag.
@@ -15,7 +15,9 @@
 //!   hash sequence pin keeps the blobs it names too.
 //!
 //! The footprint is what the store occupies on disk: allocated blocks of its
-//! files (partial blobs are sparse) and its database. The limit drops to keep
+//! files (partial blobs are sparse) and its database. The limit applies to the
+//! footprint without pinned content, so pinning does not shrink the cache.
+//! Pinned content still takes disk space: the limit drops to keep
 //! [`CacheConfig::min_free_bytes`] of the disk free.
 //!
 //! iroh-blobs offers no way to run garbage collection on demand, so released
@@ -60,7 +62,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -90,6 +92,10 @@ const PIN_PREFIX: &str = "pin/";
 const RECENCY_FILE: &str = "recency";
 /// Shortest pause between two eviction passes.
 const MIN_PASS_GAP: Duration = Duration::from_secs(1);
+/// How often a pass measures the pins again while pinned content is incomplete.
+///
+/// Incomplete pinned content can grow as it is fetched.
+const PINS_REMEASURE: Duration = Duration::from_secs(60);
 /// Passes are spaced so that measuring the store takes at most one part in
 /// this many of the time.
 const WALK_SHARE: u32 = 10;
@@ -105,7 +111,9 @@ const INLINE_BYTES: u64 = 16 * 1024;
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CacheConfig {
-    /// Upper bound for the store's footprint on disk.
+    /// Upper bound for cached content on disk.
+    ///
+    /// Pinned content does not count against it.
     pub max_bytes: u64,
     /// Disk space to leave free.
     ///
@@ -168,11 +176,15 @@ impl CacheConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Usage {
-    /// Bytes the store occupies on disk.
+    /// Bytes the store occupies on disk, pinned content included.
     pub footprint: u64,
+    /// Bytes of pinned content, which do not count against the limit.
+    pub pinned: u64,
     /// Bytes released by eviction that garbage collection has not freed yet.
     pub pending: u64,
-    /// The limit in effect, less than the maximum when free disk space is low.
+    /// The limit for cached content in effect.
+    ///
+    /// It is less than the maximum when free disk space is low.
     pub limit: u64,
     /// Number of blobs with a cache tag.
     pub blobs: usize,
@@ -237,10 +249,14 @@ struct Inner {
     state: Mutex<State>,
     /// Wakes the eviction task early.
     wake: Notify,
-    /// Lets one eviction pass run at a time.
+    /// Lets one eviction pass run at a time, and holds the pins as the last
+    /// pass measured them.
     ///
     /// Two passes that overlap would both release the same excess.
-    passes: tokio::sync::Mutex<()>,
+    passes: tokio::sync::Mutex<Option<Pinned>>,
+    /// Set by [`BlobCache::pin`] and [`BlobCache::unpin`], so that the next
+    /// pass measures the pins again.
+    pins_changed: AtomicBool,
 }
 
 #[derive(Debug, Default)]
@@ -256,6 +272,25 @@ struct State {
     released_at: Option<Instant>,
     /// How long the last pass took to measure the store on disk.
     walk: Duration,
+}
+
+/// What the pins keep, as an eviction pass measured it.
+struct Pinned {
+    /// The pinned roots and the children of hash sequence pins.
+    hashes: HashSet<Hash>,
+    /// Disk space the pinned blobs take, outside the database.
+    bytes: u64,
+    /// Whether all pinned blobs were complete, so that `bytes` cannot grow.
+    complete: bool,
+    measured_at: Instant,
+}
+
+/// How much of a blob the store has.
+struct Stored {
+    /// Disk space the blob takes: its data and outboard, or nothing for a
+    /// blob inlined into the database. Deleting the blob frees this much.
+    bytes: u64,
+    complete: bool,
 }
 
 /// Keeps a blob from garbage collection and eviction until dropped.
@@ -331,7 +366,8 @@ impl BlobCache {
             config,
             state: Mutex::new(state),
             wake: Notify::new(),
-            passes: tokio::sync::Mutex::new(()),
+            passes: tokio::sync::Mutex::new(None),
+            pins_changed: AtomicBool::new(false),
         });
         let task = n0_future::task::spawn(run(inner.clone()));
         Ok(Self {
@@ -406,6 +442,7 @@ impl BlobCache {
             .set(format!("{PIN_PREFIX}{name}"), content)
             .await
             .map_err(store_failed)?;
+        self.inner.pins_changed.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -419,6 +456,7 @@ impl BlobCache {
             .delete(format!("{PIN_PREFIX}{name}"))
             .await
             .map_err(store_failed)?;
+        self.inner.pins_changed.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -444,12 +482,12 @@ impl BlobCache {
         Ok(pins)
     }
 
-    /// Returns the upper bound for the store's footprint.
+    /// Returns the upper bound for cached content on disk.
     pub fn max_bytes(&self) -> u64 {
         self.inner.max_bytes.load(Ordering::Relaxed)
     }
 
-    /// Changes the upper bound for the store's footprint.
+    /// Changes the upper bound for cached content on disk.
     ///
     /// A smaller bound starts an eviction pass.
     pub fn set_max_bytes(&self, max_bytes: u64) {
@@ -527,15 +565,38 @@ impl Inner {
     ///
     /// Releasing starts above the high water mark and stops at the low water mark.
     async fn pass(&self) -> Result<Usage, CacheError> {
-        let _pass = self.passes.lock().await;
+        let mut pins = self.passes.lock().await;
         let walk_started = Instant::now();
         let footprint = footprint(self.dir.clone()).await?;
         let walk = walk_started.elapsed();
+        let mut unpinned = 0;
+        let remeasure = self.pins_changed.swap(false, Ordering::AcqRel)
+            || pins
+                .as_ref()
+                .is_none_or(|pins| !pins.complete && pins.measured_at.elapsed() >= PINS_REMEASURE);
+        if remeasure {
+            match self.measure_pins().await {
+                Ok(measured) => {
+                    unpinned = pins
+                        .as_ref()
+                        .map_or(0, |old| old.bytes.saturating_sub(measured.bytes));
+                    *pins = Some(measured);
+                }
+                Err(error) => {
+                    self.pins_changed.store(true, Ordering::Release);
+                    return Err(error);
+                }
+            }
+        }
+        let pins = pins.as_ref().expect("measured above if missing");
         let free = fs4::available_space(&self.dir).unwrap_or(u64::MAX);
+        // Pinned content does not count against the limit, but it does take
+        // disk space that the free space bound has to leave to it.
+        let disk = footprint.saturating_add(free.saturating_sub(self.config.min_free_bytes));
         let limit = self
             .max_bytes
             .load(Ordering::Relaxed)
-            .min(footprint.saturating_add(free.saturating_sub(self.config.min_free_bytes)));
+            .min(disk.saturating_sub(pins.bytes));
         let pending = {
             let mut state = self.state.lock().expect("poisoned");
             // A smaller footprint means garbage collection freed bytes.
@@ -549,29 +610,36 @@ impl Inner {
                 state.usage.pending = 0;
                 state.released_at = None;
             }
+            // Content that lost its pin goes with the next garbage collection,
+            // unless it is cached too. Until then it must not push out cached
+            // content.
+            if unpinned > 0 {
+                state.usage.pending += unpinned;
+                state.released_at = Some(Instant::now());
+            }
             state.usage.pending
         };
         debug!(
             footprint,
+            pinned = pins.bytes,
             pending,
             limit,
             walk_ms = walk.as_millis(),
             "measured the store"
         );
-        let effective = footprint.saturating_sub(pending);
+        let effective = footprint.saturating_sub(pins.bytes).saturating_sub(pending);
         let high = (limit as f64 * self.config.high_water) as u64;
         let mut released = 0;
         if effective > high {
             let need = effective.saturating_sub((limit as f64 * self.config.low_water) as u64);
-            let pinned = self.pinned().await?;
             for hash in self.candidates() {
                 if released >= need {
                     break;
                 }
-                if pinned.contains(&hash) {
+                if pins.hashes.contains(&hash) {
                     continue;
                 }
-                let bytes = self.reclaimable(hash).await;
+                let bytes = self.stored(hash).await.bytes;
                 // Garbage collection reads temp tags before named ones, so it
                 // can miss a blob whose cache tag goes while a hold comes.
                 if self
@@ -619,7 +687,10 @@ impl Inner {
             }
             info!(
                 footprint,
-                limit, released, "evicted least recently used blobs"
+                pinned = pins.bytes,
+                limit,
+                released,
+                "evicted least recently used blobs"
             );
         }
         let mut state = self.state.lock().expect("poisoned");
@@ -629,6 +700,7 @@ impl Inner {
         state.walk = walk;
         state.usage = Usage {
             footprint,
+            pinned: pins.bytes,
             pending: state.usage.pending + released,
             limit,
             blobs: state.used.len(),
@@ -653,10 +725,29 @@ impl Inner {
         candidates.into_iter().map(|(_, hash)| hash).collect()
     }
 
+    /// Measures what the pins keep: the blobs, and the disk space they take.
+    async fn measure_pins(&self) -> Result<Pinned, CacheError> {
+        let hashes = self.pinned_hashes().await?;
+        let mut bytes = 0;
+        let mut complete = true;
+        for hash in &hashes {
+            let stored = self.stored(*hash).await;
+            bytes += stored.bytes;
+            complete &= stored.complete;
+        }
+        debug!(blobs = hashes.len(), bytes, complete, "measured the pins");
+        Ok(Pinned {
+            hashes,
+            bytes,
+            complete,
+            measured_at: Instant::now(),
+        })
+    }
+
     /// Returns the blobs that pins keep.
     ///
     /// These are the pinned roots and the children of hash sequence pins.
-    async fn pinned(&self) -> Result<HashSet<Hash>, CacheError> {
+    async fn pinned_hashes(&self) -> Result<HashSet<Hash>, CacheError> {
         let mut pinned = HashSet::new();
         let mut tags = self
             .store
@@ -677,25 +768,23 @@ impl Inner {
         Ok(pinned)
     }
 
-    /// Estimates the disk space that deleting `hash` frees.
-    ///
-    /// That is its data and outboard, or nothing for a blob inlined into the
-    /// database.
-    async fn reclaimable(&self, hash: Hash) -> u64 {
-        let bytes = match self.store.blobs().status(hash).await {
-            Ok(BlobStatus::Complete { size }) => size,
+    /// Returns how much of `hash` the store has.
+    async fn stored(&self, hash: Hash) -> Stored {
+        let (bytes, complete) = match self.store.blobs().status(hash).await {
+            Ok(BlobStatus::Complete { size }) => (size, true),
             Ok(BlobStatus::Partial { .. }) => match self.store.observe(hash).await {
-                Ok(bitfield) => bitfield.total_bytes(),
-                Err(_) => 0,
+                Ok(bitfield) => (bitfield.total_bytes(), false),
+                Err(_) => (0, false),
             },
-            _ => 0,
+            _ => (0, false),
         };
-        if bytes <= INLINE_BYTES {
+        // The outboard holds 64 bytes per 16 KiB.
+        let bytes = if bytes <= INLINE_BYTES {
             0
         } else {
-            // The outboard holds 64 bytes per 16 KiB.
             bytes + bytes / 256
-        }
+        };
+        Stored { bytes, complete }
     }
 
     /// Writes the use order if it changed.
