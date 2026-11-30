@@ -3,7 +3,8 @@
 //! Adapted from the streaming approach in `iroh-examples/iroh-gateway`.
 //! Each content lookup validates providers before choosing an endpoint. Data is streamed directly
 //! from that provider, without downloading a whole blob into memory or a store, unless the gateway
-//! has a store (see [`Gateway::with_cache`]).
+//! has a cache (see [`Gateway::with_cache`]). With a cache, sites can be made available offline:
+//! see [`Site`] and [`Gateway::set_offline`].
 
 use std::{
     collections::{BTreeSet, HashMap},
@@ -27,7 +28,7 @@ use bao_tree::{ChunkNum, ChunkRanges, io::fsm::BaoContentItem};
 use bytes::Bytes;
 use iroh::{Endpoint, endpoint::Connection};
 use iroh_blobs::{
-    Hash, HashAndFormat,
+    Hash,
     format::collection::{Collection, CollectionMeta},
     get::fsm::{
         self, AtBlobContent, AtBlobHeader, AtEndBlob, BlobContentNext, ConnectedNext, EndBlobNext,
@@ -44,6 +45,8 @@ use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{Instrument, debug, debug_span, warn};
 
+use crate::local::{Stored, Use};
+
 mod debug_page;
 mod hints;
 mod local;
@@ -51,9 +54,13 @@ mod pkarr_redirect;
 mod provider_cache;
 mod providers;
 mod ranges;
-pub use local::{KeepError, KeepProgress, Kept, KeptKind};
+mod site;
+/// The cache crate, whose [`BlobCache`] the gateway stores content in.
+pub use iroh_blobs_cache;
+use iroh_blobs_cache::{BlobCache, CacheConfig, CacheError};
 pub use providers::filter_verified_providers;
 use ranges::Selection;
+pub use site::{Offline, ParseSiteError, Site, SiteError, SiteInfo, Storage};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Deadline for finding a verified provider.
@@ -111,7 +118,7 @@ const PATH_SEGMENT: &AsciiSet = &CONTROLS
 
 /// The answer while a gateway without a resolver cannot look anything up.
 ///
-/// Apps can recognise it by its status and replace it with a page of their own.
+/// Apps can recognize it by its status and replace it with a page of their own.
 pub(crate) const NOT_CONNECTED: HttpError = HttpError(
     StatusCode::SERVICE_UNAVAILABLE,
     "not connected to the network yet",
@@ -148,11 +155,15 @@ struct Inner {
     /// Providers that links named, per hash, asked before Mainline.
     hints: hints::Hints,
     // Reuse one provider for repeated video seeks, with bounded metadata memory.
-    cache: Mutex<LruCache<Hash, Source>>,
+    sources: Mutex<LruCache<Hash, Source>>,
     collections: Mutex<LruCache<Hash, CollectionSource>>,
     sizes: Mutex<LruCache<Hash, u64>>,
-    /// Keeps verified content and Pkarr records, if set.
+    /// Stores verified content and Pkarr records, if set.
     local: Option<local::Local>,
+    /// The Pkarr lookups that run.
+    lookups: Mutex<pkarr_redirect::Lookups>,
+    /// Saves of sites for offline use.
+    sites: site::Sites,
 }
 
 #[derive(Clone)]
@@ -175,6 +186,8 @@ struct CollectionSource {
     /// The provider, or `None` when the collection came from the store.
     connection: Option<Connection>,
     collection: Collection,
+    /// The hash of the collection's name list.
+    names: Hash,
 }
 
 impl CollectionSource {
@@ -199,98 +212,35 @@ impl Gateway {
         Self::build(endpoint, Some(resolver), None)
     }
 
-    /// Constructs a gateway that keeps verified content in `cache`'s store.
+    /// Constructs a gateway that stores verified content in `cache`.
     ///
-    /// Requests are served from the store, and only chunks it lacks are
-    /// fetched from a provider, into the store. Content that is fully in the
-    /// store needs no provider. The newest verified Pkarr record of each name
-    /// is kept too, and used when a lookup fails. The cache evicts the least
-    /// recently used blobs once the store is over its size limit.
+    /// Requests are served from the cache's store, and only chunks it lacks
+    /// are fetched from a provider, into the store. Content that is fully in
+    /// the store needs no provider. The newest verified Pkarr record of each
+    /// name is stored too, and used when a lookup fails. The cache evicts
+    /// the least recently used blobs once it is over its limit. Sites can
+    /// be made available offline with [`Self::set_offline`].
     ///
     /// The resolver may come later, with [`Self::set_resolver`]: until then
     /// the gateway serves what is in the store, which needs no network, and
-    /// requests for anything else wait for the resolver.
-    pub fn with_cache(
-        endpoint: Endpoint,
-        resolver: Option<Resolver>,
-        cache: iroh_blobs_cache::BlobCache,
-    ) -> Self {
-        Self::build(endpoint, resolver, Some(local::Local::new(cache)))
-    }
-
-    /// Keeps `hash` for offline use, pinned as `name`.
-    ///
-    /// Fetches every chunk the store lacks, of the blob or, for a collection,
-    /// of all its files, and then pins it, so eviction never drops it.
-    /// Keeping under a name that is pinned already replaces what it keeps.
-    /// `progress` is called as bytes arrive. A keep that failed can be
-    /// started again and continues where it stopped.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KeepError::NoStore`] without a store, [`KeepError::Fetch`]
-    /// if no provider has all of it, and [`KeepError::Store`] if the store
-    /// fails.
-    pub async fn keep(
-        &self,
-        name: &str,
-        hash: Hash,
-        mut progress: impl FnMut(KeepProgress) + Send,
-    ) -> Result<Kept, KeepError> {
-        let local = self.0.local.as_ref().ok_or(e!(KeepError::NoStore))?;
-        let (content, connection) = self.keep_content(local, hash).await?;
-        local
-            .keep(self, name, content, connection, &mut progress)
-            .await
-    }
-
-    /// Removes the pin `name`.
-    ///
-    /// Its blobs are deleted with the next garbage collection, unless they
-    /// are cached from browsing or another pin keeps them.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KeepError::NoStore`] without a store, and
-    /// [`KeepError::Store`] if the store fails.
-    pub async fn unkeep(&self, name: &str) -> Result<(), KeepError> {
-        let local = self.0.local.as_ref().ok_or(e!(KeepError::NoStore))?;
-        local.unkeep(name).await
-    }
-
-    /// Returns all pinned content, with how much of each is in the store.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KeepError::NoStore`] without a store, and
-    /// [`KeepError::Store`] if the store fails.
-    pub async fn kept(&self) -> Result<Vec<Kept>, KeepError> {
-        let local = self.0.local.as_ref().ok_or(e!(KeepError::NoStore))?;
-        local.kept_all().await
-    }
-
-    /// Returns the content the Pkarr name `key` points at now.
-    ///
-    /// Waits for the lookup. With a store, the record found is kept, as when
-    /// a page loads the name, so offline the gateway serves the name from
-    /// this content: keep it with [`Gateway::keep`]. If the lookup fails, the
-    /// record kept before answers.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`KeepError::Fetch`] if the name cannot be looked up and no
-    /// record is kept, or it does not point at content.
-    pub async fn name_content(&self, key: [u8; 32]) -> Result<Hash, KeepError> {
-        pkarr_redirect::name_content(self, key)
-            .await
-            .map_err(local::keep_fetch_failed)
+    /// requests for anything else wait for the resolver. Saves for offline
+    /// use that did not finish before continue in the background. Call it
+    /// within a Tokio runtime.
+    pub fn with_cache(endpoint: Endpoint, resolver: Option<Resolver>, cache: BlobCache) -> Self {
+        let gateway = Self::build(endpoint, resolver, Some(local::Local::new(cache)));
+        gateway.resume_saves();
+        gateway
     }
 
     /// Sets or replaces the resolver.
     ///
     /// Use it once index discovery has finished, or for a new Mainline node.
+    ///
+    /// Saves for offline use that stopped, for example since the gateway had
+    /// no resolver, continue.
     pub fn set_resolver(&self, resolver: Resolver) {
         self.0.resolver.send_replace(Some(resolver));
+        self.resume_saves();
     }
 
     /// Returns the resolver, if there is one yet.
@@ -315,10 +265,12 @@ impl Gateway {
             pkarr: Mutex::new(pkarr_redirect::Cache::default()),
             providers: Arc::default(),
             hints: hints::Hints::default(),
-            cache: Mutex::new(LruCache::new(SOURCE_SLOTS)),
+            sources: Mutex::new(LruCache::new(SOURCE_SLOTS)),
             collections: Mutex::new(LruCache::new(SOURCE_SLOTS)),
             sizes: Mutex::new(LruCache::new(SIZE_SLOTS)),
             local,
+            lookups: Mutex::default(),
+            sites: site::Sites::default(),
         }))
     }
 
@@ -392,7 +344,7 @@ impl Gateway {
     }
 
     async fn source(&self, hash: Hash) -> Result<Source, HttpError> {
-        let cached = self.0.cache.lock().expect("poisoned").get(&hash).cloned();
+        let cached = self.0.sources.lock().expect("poisoned").get(&hash).cloned();
         if let Some(source) = cached
             && source.usable()
         {
@@ -402,7 +354,7 @@ impl Gateway {
         debug!(%hash, "blob source cache miss or closed connection");
         let source = self.file_source(None, hash, hash, None).await?;
         self.0
-            .cache
+            .sources
             .lock()
             .expect("poisoned")
             .put(hash, source.clone());
@@ -459,11 +411,19 @@ impl Gateway {
         } else {
             HINT_HEAD_START
         };
-        let resolver = self.resolver().await?;
-        let discovered = stream::once_future(tokio::time::sleep(head_start)).flat_map(move |()| {
-            resolver
-                .resolve_stream(infohash.into())
-                .map(|provider| (provider, Provenance::Discovered))
+        // Hinted and known providers need no resolver, so their probes
+        // start at once. Only the Mainline lookup waits for one.
+        let gateway = self.clone();
+        let discovered = stream::once_future(async move {
+            tokio::time::sleep(head_start).await;
+            gateway.resolver().await.ok()
+        })
+        .flat_map(move |resolver| {
+            stream::iter(resolver).flat_map(move |resolver| {
+                resolver
+                    .resolve_stream(infohash.into())
+                    .map(|provider| (provider, Provenance::Discovered))
+            })
         });
         let candidates = stream::iter(
             hinted
@@ -485,6 +445,11 @@ impl Gateway {
                 // Only a provider that passed its probe renews its hint.
                 self.0.hints.confirm(hash, provider);
                 provider
+            }
+            // Without a resolver, nobody was asked who has it.
+            Ok(None) | Err(_) if self.resolver_now().is_none() => {
+                debug!("no provider verified, and no resolver yet");
+                return Err(NOT_CONNECTED);
             }
             Ok(None) => {
                 self.0.providers.record_missing(hash, Miss::NotFound);
@@ -576,7 +541,7 @@ impl Gateway {
     /// The size comes from memory or the store if it is there, and is fetched
     /// over `connection` otherwise.
     async fn size(&self, hash: Hash, connection: Option<&Connection>) -> n0_error::Result<u64> {
-        if let Some(source) = self.0.cache.lock().expect("poisoned").peek(&hash) {
+        if let Some(source) = self.0.sources.lock().expect("poisoned").peek(&hash) {
             return Ok(source.size);
         }
         if let Some(size) = self.0.sizes.lock().expect("poisoned").get(&hash) {
@@ -619,16 +584,30 @@ impl Gateway {
             .await
     }
 
-    async fn collection(&self, hash: Hash) -> Result<CollectionSource, HttpError> {
-        if let Some(source) = self.known_collection(hash).await {
+    /// Returns the collection at `hash`, from memory, the store, or a provider.
+    ///
+    /// Records a use of its root and name list in `group`.
+    async fn collection(
+        &self,
+        hash: Hash,
+        group: Option<&str>,
+    ) -> Result<CollectionSource, HttpError> {
+        if let Ok(source) = self.known_collection(hash, group).await {
             return Ok(source);
         }
         let connection = self.connection(hash).await?;
-        self.collection_on_connection(hash, connection).await
+        self.collection_on_connection(hash, connection, group).await
     }
 
     /// Returns the collection at `hash` if memory or the store has it.
-    async fn known_collection(&self, hash: Hash) -> Option<CollectionSource> {
+    ///
+    /// Records a use of its root and name list in `group`. Otherwise
+    /// returns what the store knows about the root.
+    async fn known_collection(
+        &self,
+        hash: Hash,
+        group: Option<&str>,
+    ) -> Result<CollectionSource, Stored> {
         let cached = self
             .0
             .collections
@@ -640,91 +619,23 @@ impl Gateway {
             && source.usable()
         {
             debug!(%hash, "reusing cached collection");
-            return Some(source);
-        }
-        self.local_collection(hash).await
-    }
-
-    /// Returns what keeping `hash` pins, and the connection that read it.
-    ///
-    /// Only a root that was read and is no collection is kept raw. A root that
-    /// cannot be read fails: kept raw, a collection would never work offline.
-    async fn keep_content(
-        &self,
-        local: &local::Local,
-        hash: Hash,
-    ) -> Result<(HashAndFormat, Option<Connection>), KeepError> {
-        if let Some(source) = self.known_collection(hash).await {
-            return Ok((HashAndFormat::hash_seq(hash), source.connection));
-        }
-        if local.has_raw(hash).await {
-            return Ok((HashAndFormat::raw(hash), None));
-        }
-        let connection = self
-            .connection(hash)
-            .await
-            .map_err(local::keep_fetch_failed)?;
-        match self
-            .collection_on_connection(hash, connection.clone())
-            .await
-        {
-            Ok(source) => Ok((HashAndFormat::hash_seq(hash), source.connection)),
-            Err(HttpError(StatusCode::UNPROCESSABLE_ENTITY, _)) => {
-                Ok((HashAndFormat::raw(hash), Some(connection)))
+            if let Some(local) = &self.0.local {
+                local.touch_collection(hash, source.names, group);
             }
-            Err(error) => Err(local::keep_fetch_failed(error)),
+            return Ok(source);
         }
-    }
-
-    /// Returns the collection at `hash` from the store, if it is there.
-    async fn local_collection(&self, hash: Hash) -> Option<CollectionSource> {
-        let collection = self.0.local.as_ref()?.collection(hash).await?;
+        let Some(local) = &self.0.local else {
+            return Err(Stored::Unknown);
+        };
+        let (collection, names) = match local.collection(hash, group).await {
+            Stored::Collection { collection, names } => (collection, names),
+            other => return Err(other),
+        };
         debug!(%hash, "collection from the store");
         let source = CollectionSource {
             connection: None,
             collection,
-        };
-        self.0
-            .collections
-            .lock()
-            .expect("poisoned")
-            .put(hash, source.clone());
-        Some(source)
-    }
-
-    async fn collection_on_connection(
-        &self,
-        hash: Hash,
-        connection: Connection,
-    ) -> Result<CollectionSource, HttpError> {
-        let cached = self
-            .0
-            .collections
-            .lock()
-            .expect("poisoned")
-            .get(&hash)
-            .cloned();
-        if let Some(source) = cached
-            && source.usable()
-        {
-            return Ok(source);
-        }
-        debug!(%hash, "reading collection");
-        let collection = read_collection(&connection, hash).await.map_err(|error| {
-            debug!(%hash, ?error, "read collection failed");
-            if error.not_collection {
-                HttpError(StatusCode::UNPROCESSABLE_ENTITY, "not a collection")
-            } else {
-                HttpError(StatusCode::BAD_GATEWAY, "cannot read the collection")
-            }
-        })?;
-        debug!(%hash, entries = collection.iter().count(), "collection ready");
-        if let Some(local) = &self.0.local {
-            local.keep_collection(hash, &collection).await;
-        }
-        let source = CollectionSource {
-            connection: Some(connection),
-            collection,
+            names,
         };
         self.0
             .collections
@@ -733,6 +644,66 @@ impl Gateway {
             .put(hash, source.clone());
         Ok(source)
     }
+
+    /// Reads the collection at `hash` over `connection`, and stores it.
+    async fn collection_on_connection(
+        &self,
+        hash: Hash,
+        connection: Connection,
+        group: Option<&str>,
+    ) -> Result<CollectionSource, HttpError> {
+        self.read_collection_on(hash, connection, group)
+            .await
+            .map_err(|error| {
+                debug!(%hash, ?error, "read collection failed");
+                if error.not_collection {
+                    HttpError(StatusCode::UNPROCESSABLE_ENTITY, "not a collection")
+                } else {
+                    HttpError(StatusCode::BAD_GATEWAY, "cannot read the collection")
+                }
+            })
+    }
+
+    /// Reads the collection at `hash` over `connection`, and stores it.
+    ///
+    /// Records a use of its root and name list in `group`.
+    async fn read_collection_on(
+        &self,
+        hash: Hash,
+        connection: Connection,
+        group: Option<&str>,
+    ) -> Result<CollectionSource, ReadCollectionError> {
+        debug!(%hash, "reading collection");
+        let collection = read_collection(&connection, hash).await?;
+        debug!(%hash, entries = collection.iter().count(), "collection ready");
+        let names = local::names_hash(&collection);
+        if let Some(local) = &self.0.local {
+            local.keep_collection(hash, names, &collection, group).await;
+        }
+        let source = CollectionSource {
+            connection: Some(connection),
+            collection,
+            names,
+        };
+        self.0
+            .collections
+            .lock()
+            .expect("poisoned")
+            .put(hash, source.clone());
+        Ok(source)
+    }
+}
+
+/// Opens or creates the cache in `dir`, for [`Gateway::with_cache`].
+///
+/// # Errors
+///
+/// Fails like [`BlobCache::load`].
+pub async fn open_cache(
+    dir: &std::path::Path,
+    config: CacheConfig,
+) -> Result<BlobCache, CacheError> {
+    BlobCache::load(dir, config).await
 }
 
 async fn log_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {
@@ -819,7 +790,7 @@ pub enum ServeError {
     },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct HttpError(StatusCode, &'static str);
 
 impl HttpError {
@@ -1013,6 +984,8 @@ struct Root {
     /// `/blake3/{z32}`, or empty when the hash is the request's subdomain.
     base: String,
     caching: Caching,
+    /// The site's host label, which is the group its blobs are cached in.
+    group: String,
 }
 
 impl Root {
@@ -1021,19 +994,24 @@ impl Root {
             Some(_) => String::new(),
             None => format!("/blake3/{encoded}"),
         };
+        let group = format!("{encoded}.blake3");
         Self {
             encoded,
             base,
             caching: Caching::Immutable,
+            group,
         }
     }
 
     /// Creates a listing shown under another route, such as a Pkarr key.
-    pub(crate) fn at(encoded: String, base: String, caching: Caching) -> Self {
+    ///
+    /// `group` is the host label of the site it belongs to.
+    pub(crate) fn at(encoded: String, base: String, caching: Caching, group: String) -> Self {
         Self {
             encoded,
             base,
             caching,
+            group,
         }
     }
 
@@ -1061,6 +1039,20 @@ fn parse_path_hash(encoded: &str) -> Result<Hash, HttpError> {
         .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "invalid z-base-32 BLAKE3 hash"))
 }
 
+/// The parts of a request that serving content looks at.
+pub(crate) struct Incoming {
+    pub(crate) query: Option<String>,
+    pub(crate) method: Method,
+    pub(crate) headers: HeaderMap,
+}
+
+impl Incoming {
+    /// Returns whether the query sets `name`.
+    fn has(&self, name: &str) -> bool {
+        has_flag(self.query.as_deref(), name)
+    }
+}
+
 async fn blob(
     State(gateway): State<Gateway>,
     Path(encoded): Path<String>,
@@ -1073,7 +1065,12 @@ async fn blob(
     // A subdomain's root is `/`, which the rewrite routes here without a slash.
     let slash = subdomain.is_some();
     let root = Root::new(encoded, subdomain);
-    serve_root(&gateway, root, hash, slash, query, method, headers).await
+    let incoming = Incoming {
+        query,
+        method,
+        headers,
+    };
+    serve_root(&gateway, root, hash, slash, incoming).await
 }
 
 /// Serves the root of `hash`: a blob, or the top directory if it is a collection.
@@ -1085,56 +1082,39 @@ pub(crate) async fn serve_root(
     root: Root,
     hash: Hash,
     slash: bool,
-    query: Option<String>,
-    method: Method,
-    headers: HeaderMap,
+    incoming: Incoming,
 ) -> Result<Response, HttpError> {
-    gateway.0.hints.add_from_query(hash, query.as_deref())?;
-    if has_flag(query.as_deref(), "debug") {
+    gateway
+        .0
+        .hints
+        .add_from_query(hash, incoming.query.as_deref())?;
+    if incoming.has("debug") {
         return Ok(debug_page::providers(gateway, hash).await);
     }
     let url_path = if slash { "/" } else { "" };
-    let download = has_flag(query.as_deref(), "download");
+    let download = incoming.has("download");
     // `?tree` skips automatic detection, but still enforces collection limits.
     // `?download` wins, and asks for the bytes.
-    if !download && has_flag(query.as_deref(), "tree") {
-        let collection = tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash))
-            .await
-            .map_err(HttpError::timeout)??;
-        return collection_entry(
-            gateway, &root, hash, collection, url_path, query, method, headers,
-        )
-        .await;
+    if !download && incoming.has("tree") {
+        let collection =
+            tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash, Some(&root.group)))
+                .await
+                .map_err(HttpError::timeout)??;
+        return collection_entry(gateway, &root, hash, collection, url_path, &incoming).await;
     }
     let source = tokio::time::timeout(LOOKUP_TIMEOUT, gateway.source(hash))
         .await
         .map_err(HttpError::timeout)??;
     // `?download` saves a collection root as the hash sequence it is.
     if !download
-        && source.size >= 32
-        && source.size.is_multiple_of(32)
-        && source.size <= MAX_COLLECTION_ROOT_BYTES
-        && let Some(collection) = probe_collection(gateway, hash, source.connection.clone()).await
+        && local::could_be_hash_seq(source.size)
+        && let Some(collection) =
+            probe_collection(gateway, hash, source.connection.clone(), &root.group).await
     {
-        return collection_entry(
-            gateway, &root, hash, collection, url_path, query, method, headers,
-        )
-        .await;
+        return collection_entry(gateway, &root, hash, collection, url_path, &incoming).await;
     }
-    let encoded = z32::encode(hash.as_bytes());
-    let download = download.then(|| encoded.clone());
-    serve_blob(
-        gateway,
-        source,
-        hash,
-        hash,
-        &encoded,
-        download,
-        root.caching,
-        method,
-        headers,
-    )
-    .await
+    let download = download.then(|| z32::encode(hash.as_bytes()));
+    serve_blob(gateway, &root, hash, source, hash, download, &incoming).await
 }
 
 async fn collection_root(
@@ -1166,7 +1146,12 @@ async fn collection_path(
 ) -> Result<Response, HttpError> {
     let hash = parse_path_hash(&encoded)?;
     let root = Root::new(encoded, subdomain);
-    serve_path(gateway, root, hash, path, query, method, headers).await
+    let incoming = Incoming {
+        query,
+        method,
+        headers,
+    };
+    serve_path(gateway, root, hash, path, incoming).await
 }
 
 /// Serves `path` inside the collection rooted at `hash`.
@@ -1175,38 +1160,53 @@ pub(crate) async fn serve_path(
     root: Root,
     hash: Hash,
     path: String,
-    query: Option<String>,
-    method: Method,
-    headers: HeaderMap,
+    incoming: Incoming,
 ) -> Result<Response, HttpError> {
-    gateway.0.hints.add_from_query(hash, query.as_deref())?;
+    gateway
+        .0
+        .hints
+        .add_from_query(hash, incoming.query.as_deref())?;
     // Providers are per root hash, so `?debug` shows the same page on any path.
-    if has_flag(query.as_deref(), "debug") {
+    if incoming.has("debug") {
         return Ok(debug_page::providers(&gateway, hash).await);
     }
-    let collection = tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash))
-        .await
-        .map_err(HttpError::timeout)??;
+    let collection =
+        tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash, Some(&root.group)))
+            .await
+            .map_err(HttpError::timeout)??;
     let path = format!("/{}", path.strip_prefix('/').unwrap_or(&path));
-    collection_entry(
-        &gateway, &root, hash, collection, &path, query, method, headers,
-    )
-    .await
+    collection_entry(&gateway, &root, hash, collection, &path, &incoming).await
 }
 
-/// Returns the collection at `hash` if it is one, from the store or over `connection`.
+/// Returns the collection at `hash` if it is one.
+///
+/// Memory and the store answer first. If the store has the root but not its
+/// name list, a provider is asked, over `connection` or a new one: served as
+/// raw bytes, the collection would not work.
 async fn probe_collection(
     gateway: &Gateway,
     hash: Hash,
     connection: Option<Connection>,
+    group: &str,
 ) -> Option<CollectionSource> {
-    if let Some(source) = gateway.local_collection(hash).await {
-        return Some(source);
+    match gateway.known_collection(hash, Some(group)).await {
+        Ok(source) => return Some(source),
+        Err(Stored::Raw) => return None,
+        Err(Stored::Collection { .. } | Stored::Unknown) => {}
     }
-    let connection = connection?;
+    let connection = match connection {
+        Some(connection) => connection,
+        None => {
+            debug!(%hash, "root in the store without its name list; asking a provider");
+            tokio::time::timeout(COLLECTION_PROBE_TIMEOUT, gateway.connection(hash))
+                .await
+                .ok()?
+                .ok()?
+        }
+    };
     tokio::time::timeout(
         COLLECTION_PROBE_TIMEOUT,
-        gateway.collection_on_connection(hash, connection),
+        gateway.collection_on_connection(hash, connection, Some(group)),
     )
     .await
     .ok()?
@@ -1218,20 +1218,18 @@ async fn probe_collection(
 /// `url_path` is the requested URL path after the root's base: empty for the
 /// bare root, then `/`, `/dir`, `/dir/`, or `/dir/file`. A directory serves
 /// its `index.html` unless `?listing` asks for its listing, or it has none.
-#[allow(clippy::too_many_arguments)]
 async fn collection_entry(
     gateway: &Gateway,
     root: &Root,
     root_hash: Hash,
     source: CollectionSource,
     url_path: &str,
-    query: Option<String>,
-    method: Method,
-    headers: HeaderMap,
+    incoming: &Incoming,
 ) -> Result<Response, HttpError> {
     let CollectionSource {
         collection,
         connection,
+        ..
     } = source;
     // A page's relative links resolve against its directory only when the URL
     // ends with a slash.
@@ -1258,23 +1256,12 @@ async fn collection_entry(
         .await
         .map_err(HttpError::timeout)??;
         // Save under the file's own name, not the hash.
-        let download = has_flag(query.as_deref(), "download").then(|| {
+        let download = incoming.has("download").then(|| {
             path.rsplit_once('/')
                 .map_or(path.as_str(), |(_, file)| file)
                 .to_owned()
         });
-        return serve_blob(
-            gateway,
-            source,
-            root_hash,
-            hash,
-            &z32::encode(hash.as_bytes()),
-            download,
-            root.caching,
-            method,
-            headers,
-        )
-        .await;
+        return serve_blob(gateway, root, root_hash, source, hash, download, incoming).await;
     }
     let dir = if path.is_empty() || path.ends_with('/') {
         path
@@ -1285,13 +1272,13 @@ async fn collection_entry(
         StatusCode::NOT_FOUND,
         "path not found in collection",
     ))?;
-    let listing_flag = has_flag(query.as_deref(), "listing");
+    let listing_flag = incoming.has("listing");
     if !listing_flag
         && let Some(&(_, hash)) = entries.files.iter().find(|(name, _)| *name == INDEX_FILE)
     {
         if !slash {
             let mut location = root.link(&dir);
-            if let Some(query) = &query {
+            if let Some(query) = &incoming.query {
                 location.push('?');
                 location.push_str(query);
             }
@@ -1309,22 +1296,10 @@ async fn collection_entry(
         )
         .await
         .map_err(HttpError::timeout)??;
-        let download = has_flag(query.as_deref(), "download").then(|| INDEX_FILE.to_owned());
-        return serve_blob(
-            gateway,
-            source,
-            root_hash,
-            hash,
-            &z32::encode(hash.as_bytes()),
-            download,
-            root.caching,
-            method,
-            headers,
-        )
-        .await;
+        let download = incoming.has("download").then(|| INDEX_FILE.to_owned());
+        return serve_blob(gateway, root, root_hash, source, hash, download, incoming).await;
     }
-    let with_sizes = has_flag(query.as_deref(), "sizes");
-    let sizes = if with_sizes {
+    let sizes = if incoming.has("sizes") {
         let hashes = entries.files.iter().map(|(_, hash)| *hash).collect();
         Some(
             tokio::time::timeout(LOOKUP_TIMEOUT, gateway.sizes(hashes, connection))
@@ -1516,20 +1491,26 @@ fn html_escape(value: &str) -> String {
     out
 }
 
-/// Serves `hash`, a file of the content `root` (or `root` itself).
-#[allow(clippy::too_many_arguments)]
+/// Serves `hash`, a file of the content `root_hash` (or `root_hash` itself).
+///
+/// `download` is the file name to save the body as. A download is not
+/// cached: garbage collection deletes what it fetched after the response.
 async fn serve_blob(
     gateway: &Gateway,
+    root: &Root,
+    root_hash: Hash,
     source: Source,
-    root: Hash,
     hash: Hash,
-    encoded: &str,
     download: Option<String>,
-    caching: Caching,
-    method: Method,
-    headers: HeaderMap,
+    incoming: &Incoming,
 ) -> Result<Response, HttpError> {
-    let etag = format!("\"{encoded}\"");
+    let Incoming {
+        method, headers, ..
+    } = incoming;
+    let caching = root.caching;
+    // A download is not a use of the site.
+    let group = download.is_none().then(|| root.group.clone());
+    let etag = format!("\"{}\"", z32::encode(hash.as_bytes()));
     let builder = Response::builder()
         .header(header::CONTENT_TYPE, &source.mime)
         .header(header::ACCEPT_RANGES, "bytes")
@@ -1599,10 +1580,11 @@ async fn serve_blob(
                 .body(Body::from_stream(multipart_content(
                     gateway.clone(),
                     source,
-                    root,
+                    root_hash,
                     hash,
                     ranges,
                     boundary,
+                    group,
                 )))
                 .expect("valid response"));
         }
@@ -1619,9 +1601,17 @@ async fn serve_blob(
     let body = if method == Method::HEAD || range.is_empty() {
         Body::empty()
     } else if let Some(local) = gateway.0.local.clone() {
+        let purpose = group.as_deref().map_or(Use::Download, Use::Site);
         Body::from_stream(
             local
-                .read(gateway.clone(), root, hash, source.connection, range)
+                .read(
+                    gateway.clone(),
+                    root_hash,
+                    hash,
+                    source.connection,
+                    range,
+                    purpose,
+                )
                 .await?,
         )
     } else {
@@ -1666,6 +1656,9 @@ fn multipart_length(source: &Source, ranges: &[Range<u64>], boundary: &str) -> O
     )
 }
 
+/// Streams the parts of a multipart response.
+///
+/// `group` is the site to record the reads in, `None` for a download.
 fn multipart_content(
     gateway: Gateway,
     source: Source,
@@ -1673,11 +1666,13 @@ fn multipart_content(
     hash: Hash,
     ranges: Vec<Range<u64>>,
     boundary: String,
+    group: Option<String>,
 ) -> impl n0_future::Stream<Item = std::io::Result<Bytes>> + Send {
     async_stream::try_stream! {
         for range in ranges {
             if let Some(local) = gateway.0.local.clone() {
-                let data = local.read(gateway.clone(), root, hash, source.connection.clone(), range.clone()).await?;
+                let purpose = group.as_deref().map_or(Use::Download, Use::Site);
+                let data = local.read(gateway.clone(), root, hash, source.connection.clone(), range.clone(), purpose).await?;
                 yield Bytes::from(part_header(&source, &range, &boundary));
                 let mut data = Box::pin(data);
                 while let Some(bytes) = data.next().await { yield bytes?; }
@@ -1726,9 +1721,10 @@ async fn start(
 /// Why a collection could not be read.
 #[derive(Debug)]
 struct ReadCollectionError {
-    /// The root was read, or its size seen, and it is no collection. Else
-    /// the root could not be read: the provider is not reachable, failed, or
-    /// does not have it.
+    /// Whether the root was read, or its size seen, and it is no collection.
+    ///
+    /// Else the root could not be read: the provider is not reachable,
+    /// failed, or does not have it.
     not_collection: bool,
     error: n0_error::AnyError,
 }
@@ -2111,12 +2107,22 @@ mod tests {
 
     #[test]
     fn links_stay_on_the_origin() {
-        let root = Root::at("root".into(), String::new(), Caching::Immutable);
+        let root = Root::at(
+            "root".into(),
+            String::new(),
+            Caching::Immutable,
+            "root".into(),
+        );
         assert_eq!(root.link("a b/"), "/a%20b/");
         // Browsers would read these as `//evil.com/`, another host.
         assert_eq!(root.link("\\evil.com/"), "/%5Cevil.com/");
         assert_eq!(root.link("/evil.com/"), "/.//evil.com/");
-        let root = Root::at("root".into(), "/blake3/root".into(), Caching::Immutable);
+        let root = Root::at(
+            "root".into(),
+            "/blake3/root".into(),
+            Caching::Immutable,
+            "root".into(),
+        );
         assert_eq!(root.link(""), "/blake3/root/");
         assert_eq!(root.link("/evil.com/"), "/blake3/root//evil.com/");
     }

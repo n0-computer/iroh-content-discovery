@@ -2,6 +2,7 @@
 
 use lru::LruCache;
 use std::{
+    collections::HashMap,
     num::NonZeroUsize,
     time::{Duration, Instant},
 };
@@ -12,7 +13,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use n0_future::StreamExt;
+use n0_future::{StreamExt, task::AbortOnDropHandle};
 use simple_dns::{
     CLASS, Packet,
     rdata::{RData, SVCB, SVCParam},
@@ -20,9 +21,12 @@ use simple_dns::{
 
 use percent_encoding::percent_decode_str;
 
+use tokio::sync::watch;
+
 use crate::{
-    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, Root, Subdomain, parse_hash, parse_z32_bytes,
-    serve_path, serve_root,
+    Caching, DISCOVERY_TIMEOUT, Gateway, HttpError, Incoming, LOOKUP_TIMEOUT, Root, Subdomain,
+    local::{offline_record_tag, record_tag},
+    parse_hash, parse_z32_bytes, serve_path, serve_root,
 };
 
 /// Targets under this domain name content this gateway can serve itself.
@@ -39,7 +43,7 @@ const MAX_CACHE_TTL: Duration = Duration::from_secs(30);
 /// lookup would cost seconds, so we take the newest answer within this window.
 const NEWEST_GRACE: Duration = Duration::from_millis(300);
 
-/// How long a lookup may take before a kept record is used instead.
+/// How long a lookup may take before a stored record is used instead.
 const KEPT_RECORD_WAIT: Duration = Duration::from_secs(3);
 
 /// Verified packets kept between requests for the same key.
@@ -54,6 +58,11 @@ impl Default for Cache {
 }
 
 impl Cache {
+    /// Forgets the record of `key`.
+    pub(crate) fn remove(&mut self, key: &[u8; 32]) {
+        self.0.pop(key);
+    }
+
     fn get(&mut self, key: &[u8; 32], now: Instant) -> Option<n0_mainline::MutableItem> {
         if self.0.peek(key).is_some_and(|(expires, _)| *expires <= now) {
             self.0.pop(key);
@@ -133,7 +142,7 @@ pub(crate) async fn redirect(
         debug!(key = encoded, "Pkarr cache hit");
         item
     } else {
-        lookup(&gateway, key, encoded, false).await?
+        lookup(&gateway, key, Lookup::Serve).await?
     };
     debug!(
         key = encoded,
@@ -172,8 +181,17 @@ pub(crate) async fn redirect(
             None => format!("/pkarr/{encoded}"),
         };
         // The key names content that changes, so responses must revalidate.
-        let root = Root::at(encoded.to_owned(), base, Caching::Revalidate);
-        let query = uri.query().map(str::to_owned);
+        let root = Root::at(
+            encoded.to_owned(),
+            base,
+            Caching::Revalidate,
+            format!("{encoded}.pkarr"),
+        );
+        let incoming = Incoming {
+            query: uri.query().map(str::to_owned),
+            method,
+            headers,
+        };
         let path = percent_decode_str(path.trim_start_matches('/'))
             .decode_utf8()
             .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "path is not valid UTF-8"))?
@@ -181,9 +199,9 @@ pub(crate) async fn redirect(
         return if path.is_empty() {
             // `/pkarr/{key}` has no slash; a subdomain's root is always `/`.
             let slash = subdomain.is_some() || rest.contains('/');
-            serve_root(&gateway, root, hash, slash, query, method, headers).await
+            serve_root(&gateway, root, hash, slash, incoming).await
         } else {
-            serve_path(gateway, root, hash, path, query, method, headers).await
+            serve_path(gateway, root, hash, path, incoming).await
         };
     }
     let mut location = format!("https://{authority}{path}");
@@ -202,113 +220,202 @@ pub(crate) async fn redirect(
         .into_response())
 }
 
-/// Looks up the newest record of `key` on Mainline.
-///
-/// With a store, the newest verified record is kept, and used if the lookup
-/// fails or finds an older one. If one is kept, the lookup only gets
-/// [`KEPT_RECORD_WAIT`]: offline, or with a slow DHT, the page loads from the
-/// kept record, and the lookup finishes in the background for later requests.
-/// `patient` waits for the whole lookup instead, and uses the kept record
-/// only if it fails.
-async fn lookup(
-    gateway: &Gateway,
-    key: [u8; 32],
-    encoded: &str,
-    patient: bool,
-) -> Result<n0_mainline::MutableItem, HttpError> {
-    let kept = match &gateway.0.local {
-        Some(local) => local.packet(&key).await,
-        None => None,
-    };
-    let resolving = {
-        let gateway = gateway.clone();
-        let kept = kept.clone();
-        async move {
-            let resolver = gateway.resolver().await?;
-            let found = tokio::time::timeout(LOOKUP_TIMEOUT, resolve(resolver.dht(), &key))
-                .await
-                .map_err(|_| HttpError(StatusCode::GATEWAY_TIMEOUT, "Pkarr lookup timed out"))??;
-            // Sequence numbers only grow, so an answer older than the kept
-            // record came from stale nodes and must not roll the name back.
-            let item = match kept {
-                Some(kept) if kept.seq() > found.seq() => {
-                    debug!(
-                        kept = kept.seq(),
-                        found = found.seq(),
-                        "Pkarr lookup found an older record than the kept one"
-                    );
-                    kept
-                }
-                _ => {
-                    if let Some(local) = &gateway.0.local {
-                        local.keep_packet(&key, &found).await;
-                    }
-                    found
-                }
-            };
-            if let Ok(packet) = Packet::parse(item.value()) {
-                gateway.0.pkarr.lock().expect("poisoned").insert(
-                    key,
-                    item.clone(),
-                    &packet,
-                    Instant::now(),
-                );
-            }
-            Ok(item)
-        }
-    };
-    let Some(kept) = kept else {
-        return resolving.await;
-    };
-    let mut task = tokio::spawn(resolving);
-    let wait = if patient {
-        // The lookup has its own timeout.
-        LOOKUP_TIMEOUT + KEPT_RECORD_WAIT
-    } else {
-        KEPT_RECORD_WAIT
-    };
-    match tokio::time::timeout(wait, &mut task).await {
-        Ok(Ok(Ok(item))) => Ok(item),
-        Ok(Ok(Err(error))) => {
-            warn!(
-                key = encoded,
-                error = error.1,
-                "Pkarr lookup failed; using the kept record"
-            );
-            Ok(kept)
-        }
-        Ok(Err(_)) => Ok(kept),
-        Err(_) => {
-            // Dropping the handle leaves the lookup running.
-            debug!(
-                key = encoded,
-                "Pkarr lookup is slow; using the kept record meanwhile"
-            );
-            Ok(kept)
-        }
+/// What a lookup is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Lookup {
+    /// A request: if the lookup is slow or fails, a stored record answers.
+    ///
+    /// The lookup only gets [`KEPT_RECORD_WAIT`] then: offline, or with a
+    /// slow DHT, the page loads from the stored record, and the lookup
+    /// finishes in the background for later requests. Of the stored records,
+    /// the newest whose content is complete in the store answers.
+    Serve,
+    /// A save: waits for the whole lookup, and uses the newest stored
+    /// record if it fails.
+    Save,
+}
+
+/// The lookups that run, one per key.
+pub(crate) type Lookups = HashMap<[u8; 32], InFlight>;
+
+/// A lookup that runs in the background, and its result once it is done.
+pub(crate) struct InFlight {
+    result: watch::Receiver<Option<Result<n0_mainline::MutableItem, HttpError>>>,
+    _task: AbortOnDropHandle<()>,
+}
+
+impl InFlight {
+    fn done(&self) -> bool {
+        self.result.borrow().is_some()
     }
 }
 
-/// Returns the content the Pkarr name `key` points at now.
+/// Looks up the newest record of `key` on Mainline.
 ///
-/// Looks the name up and waits for it, and keeps the record with a store,
-/// so the gateway resolves the name to this content offline too. If the
-/// lookup fails, the kept record answers.
-pub(crate) async fn name_content(
+/// With a cache, the newest verified record is stored under `pkarr/<key>`,
+/// and used if the lookup fails or finds an older one. See [`Lookup`] for
+/// how long the lookup gets before a stored record answers. Requests for
+/// the same key while a lookup runs share it.
+pub(crate) async fn lookup(
     gateway: &Gateway,
     key: [u8; 32],
-) -> Result<iroh_blobs::Hash, HttpError> {
+    purpose: Lookup,
+) -> Result<n0_mainline::MutableItem, HttpError> {
     let encoded = z32::encode(&key);
-    let item = lookup(gateway, key, &encoded, true).await?;
-    let packet = Packet::parse(item.value())
-        .map_err(|_| HttpError(StatusCode::BAD_GATEWAY, "invalid Pkarr DNS packet"))?;
-    target(&packet, &encoded)
+    let (newest, offline) = match &gateway.0.local {
+        Some(local) => (
+            local.record(&record_tag(&key), &key).await,
+            local.record(&offline_record_tag(&key), &key).await,
+        ),
+        None => (None, None),
+    };
+    let mut result = in_flight(
+        gateway,
+        key,
+        offline.as_ref().map(n0_mainline::MutableItem::seq),
+    );
+    let wait = async move {
+        match result.wait_for(Option::is_some).await {
+            Ok(result) => result.clone().expect("checked by wait_for"),
+            Err(_) => Err(HttpError(StatusCode::BAD_GATEWAY, "Pkarr lookup stopped")),
+        }
+    };
+    if newest.is_none() && offline.is_none() {
+        return wait.await;
+    }
+    let limit = match purpose {
+        Lookup::Serve => KEPT_RECORD_WAIT,
+        // The lookup waits for a resolver, and then has its own timeout.
+        Lookup::Save => DISCOVERY_TIMEOUT + LOOKUP_TIMEOUT + KEPT_RECORD_WAIT,
+    };
+    let reason = match tokio::time::timeout(limit, wait).await {
+        Ok(Ok(item)) => return Ok(item),
+        Ok(Err(error)) => error.1,
+        // The lookup goes on, for later requests.
+        Err(_) => "Pkarr lookup is slow",
+    };
+    let stored = match purpose {
+        Lookup::Serve => offline_choice(gateway, newest, offline).await,
+        Lookup::Save => newest_of(newest, offline),
+    };
+    let stored = stored.expect("one of them is set");
+    debug!(
+        key = encoded,
+        reason,
+        sequence = stored.seq(),
+        "using a stored Pkarr record"
+    );
+    Ok(stored)
+}
+
+/// Returns the lookup of `key` that runs, or starts one.
+///
+/// A record found that is newer than `offline`, the sequence number of an
+/// offline name's record, starts an update of that name.
+fn in_flight(
+    gateway: &Gateway,
+    key: [u8; 32],
+    offline: Option<i64>,
+) -> watch::Receiver<Option<Result<n0_mainline::MutableItem, HttpError>>> {
+    let mut lookups = gateway.0.lookups.lock().expect("poisoned");
+    if let Some(running) = lookups.get(&key)
+        && !running.done()
+    {
+        return running.result.clone();
+    }
+    lookups.retain(|_, lookup| !lookup.done());
+    let (sender, receiver) = watch::channel(None);
+    let task = n0_future::task::spawn({
+        let gateway = gateway.clone();
+        async move {
+            let result = resolve_and_store(&gateway, key, offline).await;
+            sender.send_replace(Some(result));
+        }
+    });
+    lookups.insert(
+        key,
+        InFlight {
+            result: receiver.clone(),
+            _task: AbortOnDropHandle::new(task),
+        },
+    );
+    receiver
+}
+
+/// Looks `key` up, stores the record, and starts an update if it moved.
+async fn resolve_and_store(
+    gateway: &Gateway,
+    key: [u8; 32],
+    offline: Option<i64>,
+) -> Result<n0_mainline::MutableItem, HttpError> {
+    let resolver = gateway.resolver().await?;
+    let found = tokio::time::timeout(LOOKUP_TIMEOUT, resolve(resolver.dht(), &key))
+        .await
+        .map_err(|_| HttpError(StatusCode::GATEWAY_TIMEOUT, "Pkarr lookup timed out"))??;
+    let item = match &gateway.0.local {
+        Some(local) => local.keep_record(&key, &found).await,
+        None => found,
+    };
+    if offline.is_some_and(|offline| item.seq() > offline) {
+        gateway.follow(&key, item.clone());
+    }
+    if let Ok(packet) = Packet::parse(item.value()) {
+        gateway.0.pkarr.lock().expect("poisoned").insert(
+            key,
+            item.clone(),
+            &packet,
+            Instant::now(),
+        );
+    }
+    Ok(item)
+}
+
+/// Returns the newest of two records.
+fn newest_of(
+    a: Option<n0_mainline::MutableItem>,
+    b: Option<n0_mainline::MutableItem>,
+) -> Option<n0_mainline::MutableItem> {
+    match (a, b) {
+        (Some(a), Some(b)) => Some(if b.seq() > a.seq() { b } else { a }),
+        (a, b) => a.or(b),
+    }
+}
+
+/// Returns the record to serve a name from without a lookup.
+///
+/// That is the newest of `newest`, the newest record seen, and `offline`,
+/// the record of the content kept offline, whose content is complete in
+/// the store. If neither is complete, the newest.
+async fn offline_choice(
+    gateway: &Gateway,
+    newest: Option<n0_mainline::MutableItem>,
+    offline: Option<n0_mainline::MutableItem>,
+) -> Option<n0_mainline::MutableItem> {
+    let (Some(newest), Some(offline)) = (newest.clone(), offline.clone()) else {
+        return newest.or(offline);
+    };
+    let local = gateway.0.local.as_ref()?;
+    let (first, second) = if offline.seq() > newest.seq() {
+        (offline, newest)
+    } else {
+        (newest, offline)
+    };
+    for candidate in [&first, &second] {
+        if let Some(root) = record_content(candidate)
+            && local.complete(root).await
+        {
+            return Some(candidate.clone());
+        }
+    }
+    Some(first)
+}
+
+/// Returns the content a Pkarr record points at, if it points at content.
+pub(crate) fn record_content(item: &n0_mainline::MutableItem) -> Option<iroh_blobs::Hash> {
+    let packet = Packet::parse(item.value()).ok()?;
+    target(&packet, &z32::encode(item.key()))
         .as_deref()
         .and_then(content_hash)
-        .ok_or(HttpError(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "the name does not point at content",
-        ))
 }
 
 /// Returns the hash when a target names content, as `<z32>.blake3.net`.
