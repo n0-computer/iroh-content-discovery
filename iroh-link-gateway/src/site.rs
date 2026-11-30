@@ -8,7 +8,7 @@ use std::{
     fmt,
     str::FromStr,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime},
@@ -217,6 +217,14 @@ pub(crate) struct Sites {
 }
 
 impl Sites {
+    fn saves(&self) -> MutexGuard<'_, HashMap<Site, Save>> {
+        self.saves.lock().expect("poisoned")
+    }
+
+    fn failed_follows(&self) -> MutexGuard<'_, HashMap<Site, (i64, Instant)>> {
+        self.failed_follows.lock().expect("poisoned")
+    }
+
     fn changed(&self) {
         self.changes
             .send_modify(|count| *count = count.wrapping_add(1));
@@ -289,9 +297,7 @@ impl Gateway {
         let running = self
             .0
             .sites
-            .saves
-            .lock()
-            .expect("poisoned")
+            .saves()
             .get(site)
             .map(|save| (save.done, save.total));
         let progress = async |content: HashAndFormat| match running {
@@ -425,12 +431,7 @@ impl Gateway {
         {
             tags.delete(name).await.map_err(store_failed)?;
         }
-        self.0
-            .sites
-            .failed_follows
-            .lock()
-            .expect("poisoned")
-            .remove(site);
+        self.0.sites.failed_follows().remove(site);
         self.0.sites.changed();
         Ok(guard)
     }
@@ -590,14 +591,7 @@ impl Gateway {
         let Some(site) = Site::name(key) else {
             return;
         };
-        let failed = self
-            .0
-            .sites
-            .failed_follows
-            .lock()
-            .expect("poisoned")
-            .get(&site)
-            .copied();
+        let failed = self.0.sites.failed_follows().get(&site).copied();
         if let Some((sequence, at)) = failed
             && sequence == record.seq()
             && at.elapsed() < FOLLOW_RETRY
@@ -682,7 +676,7 @@ impl Gateway {
         site: Site,
         start: Start,
     ) -> Option<oneshot::Receiver<Result<(), SiteError>>> {
-        let mut saves = self.0.sites.saves.lock().expect("poisoned");
+        let mut saves = self.0.sites.saves();
         if saves.contains_key(&site) {
             debug!(%site, "a save of this site runs already");
             return None;
@@ -706,7 +700,7 @@ impl Gateway {
 
     /// Stops the save of `site`, if one runs, and waits until it has stopped.
     async fn stop_save(&self, site: &Site) {
-        let save = self.0.sites.saves.lock().expect("poisoned").remove(site);
+        let save = self.0.sites.saves().remove(site);
         if let Some(save) = save {
             save.task.abort();
             // Its tag writes must be done before the caller removes the tags.
@@ -757,7 +751,7 @@ impl Gateway {
             self.commit(local, &site, plan).await
         }
         .await;
-        let mut failed_follows = self.0.sites.failed_follows.lock().expect("poisoned");
+        let mut failed_follows = self.0.sites.failed_follows();
         match (result, followed) {
             (Ok(()), _) => {
                 failed_follows.remove(&site);
@@ -771,7 +765,7 @@ impl Gateway {
             }
         }
         drop(failed_follows);
-        let mut saves = self.0.sites.saves.lock().expect("poisoned");
+        let mut saves = self.0.sites.saves();
         if saves.get(&site).is_some_and(|save| save.id == id) {
             saves.remove(&site);
         }
@@ -781,7 +775,7 @@ impl Gateway {
 
     /// Records the progress of the save `id` of `site`.
     fn progress(&self, site: &Site, id: u64, done: u64, total: Option<u64>) {
-        let mut saves = self.0.sites.saves.lock().expect("poisoned");
+        let mut saves = self.0.sites.saves();
         if let Some(save) = saves.get_mut(site).filter(|save| save.id == id) {
             save.done = done;
             save.total = total;
@@ -975,14 +969,7 @@ mod tests {
 
             // The lookup started while the name was on, and ends now.
             gateway.follow(key.verifying_key().as_bytes(), record(&key, root, 2));
-            while gateway
-                .0
-                .sites
-                .saves
-                .lock()
-                .expect("poisoned")
-                .contains_key(&site)
-            {
+            while gateway.0.sites.saves().contains_key(&site) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
             assert_eq!(gateway.site(&site).await.unwrap().offline, Offline::Off);

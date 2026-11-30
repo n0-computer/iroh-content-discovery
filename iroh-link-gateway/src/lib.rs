@@ -1717,6 +1717,15 @@ struct ReadCollectionError {
     error: n0_error::AnyError,
 }
 
+impl ReadCollectionError {
+    fn new(not_collection: bool, error: n0_error::AnyError) -> Self {
+        Self {
+            not_collection,
+            error,
+        }
+    }
+}
+
 impl std::fmt::Display for ReadCollectionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{:#}", self.error)
@@ -1736,7 +1745,7 @@ async fn read_collection(
         hash,
         ChunkRangesSeq::from_ranges([ChunkRanges::all(), ChunkRanges::all()]),
     );
-    let root = async {
+    let read = async {
         let connected = fsm::start(connection.clone(), request, Default::default())
             .next()
             .await?;
@@ -1744,10 +1753,6 @@ async fn read_collection(
             bail_any!("expected collection root");
         };
         let (content, size) = root.next().next().await?;
-        Ok::<_, n0_error::AnyError>((content, size))
-    };
-    let read = async {
-        let (content, size) = root.await?;
         if size > MAX_COLLECTION_ROOT_BYTES || !size.is_multiple_of(32) {
             return Ok(Err(root_size_error(size)));
         }
@@ -1755,37 +1760,21 @@ async fn read_collection(
             .await
             .map(Ok)
     };
+    let no_collection = |error| ReadCollectionError::new(true, error);
     let (end, links) = match read.await {
-        Ok(Ok(root)) => root,
-        Ok(Err(error)) => {
-            return Err(ReadCollectionError {
-                not_collection: true,
-                error,
-            });
-        }
+        Ok(root) => root.map_err(no_collection)?,
         // A provider that has the root but not the metadata it names may
         // reset the stream before the root arrives. Asked for the root
         // alone, it sends it, or its size: then it is no collection.
         Err(error) => {
             return Err(match read_blob_root(connection, hash).await {
-                Ok(()) => ReadCollectionError {
-                    not_collection: true,
-                    error,
-                },
+                Ok(()) => no_collection(error),
                 Err(root_error) if root_error.not_collection => root_error,
-                Err(_) => ReadCollectionError {
-                    not_collection: false,
-                    error,
-                },
+                Err(_) => ReadCollectionError::new(false, error),
             });
         }
     };
-    parse_collection(end, links)
-        .await
-        .map_err(|error| ReadCollectionError {
-            not_collection: true,
-            error,
-        })
+    parse_collection(end, links).await.map_err(no_collection)
 }
 
 /// Returns the error for a root of `size` bytes that is no collection root.
@@ -1795,48 +1784,24 @@ fn root_size_error(size: u64) -> n0_error::AnyError {
     )
 }
 
-/// Reads the blob `hash`, if it is at most a collection root's size limit.
-///
-/// A size above the limit is an error with `not_collection` set.
+/// Reads the blob `hash`, and fails with `not_collection` set if it is above a root's size limit.
 async fn read_blob_root(connection: &Connection, hash: Hash) -> Result<(), ReadCollectionError> {
-    let failed = |error| ReadCollectionError {
-        not_collection: false,
-        error,
+    let read = async {
+        let (content, size) = start(connection, hash, ChunkRanges::all()).await?;
+        if size > MAX_COLLECTION_ROOT_BYTES {
+            return Ok(Err(root_size_error(size)));
+        }
+        let (end, _) = read_blob_content(content, size, MAX_COLLECTION_ROOT_BYTES).await?;
+        let EndBlobNext::Closing(closing) = end.next() else {
+            bail_any!("unexpected child blob");
+        };
+        closing.next().await?;
+        Ok(Ok(()))
     };
-    let connected = fsm::start(
-        connection.clone(),
-        GetRequest::blob(hash),
-        Default::default(),
-    )
-    .next()
-    .await
-    .map_err(|error| failed(error.into()))?;
-    let ConnectedNext::StartRoot(root) = connected
-        .next()
-        .await
-        .map_err(|error| failed(error.into()))?
-    else {
-        return Err(failed(anyerr!("expected blob root")));
-    };
-    let (content, size) = root
-        .next()
-        .next()
-        .await
-        .map_err(|error| failed(error.into()))?;
-    if size > MAX_COLLECTION_ROOT_BYTES {
-        return Err(ReadCollectionError {
-            not_collection: true,
-            error: root_size_error(size),
-        });
+    match read.await {
+        Ok(result) => result.map_err(|error| ReadCollectionError::new(true, error)),
+        Err(error) => Err(ReadCollectionError::new(false, error)),
     }
-    let (end, _) = read_blob_content(content, size, MAX_COLLECTION_ROOT_BYTES)
-        .await
-        .map_err(failed)?;
-    let EndBlobNext::Closing(closing) = end.next() else {
-        return Err(failed(anyerr!("unexpected child blob")));
-    };
-    closing.next().await.map_err(|error| failed(error.into()))?;
-    Ok(())
 }
 
 /// Reads the rest of a collection whose root, `links`, has been read.
