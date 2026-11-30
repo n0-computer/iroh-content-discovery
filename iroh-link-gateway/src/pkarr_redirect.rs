@@ -282,12 +282,22 @@ pub(crate) async fn lookup(
         // The lookup goes on, for later requests.
         Err(_) => "Pkarr lookup is slow",
     };
-    let stored = match (purpose, newest, offline) {
-        (Lookup::Serve, newest, offline) => offline_choice(gateway, newest, offline).await,
-        (Lookup::Save, Some(a), Some(b)) => Some(if b.seq() > a.seq() { b } else { a }),
-        (Lookup::Save, a, b) => a.or(b),
-    };
-    let stored = stored.expect("one of them is set");
+    // The newest record, or to serve, the newest whose content is complete.
+    let mut records: Vec<_> = [newest, offline].into_iter().flatten().collect();
+    records.sort_by_key(|item| std::cmp::Reverse(item.seq()));
+    let mut stored = records[0].clone();
+    if purpose == Lookup::Serve
+        && let Some(local) = &gateway.0.local
+    {
+        for item in &records {
+            if let Some(root) = record_content(item)
+                && local.complete(root).await
+            {
+                stored = item.clone();
+                break;
+            }
+        }
+    }
     debug!(
         key = encoded,
         reason,
@@ -357,31 +367,6 @@ async fn resolve_and_store(
         );
     }
     Ok(item)
-}
-
-/// Returns the newest of two stored records whose content is complete, else the newest.
-async fn offline_choice(
-    gateway: &Gateway,
-    newest: Option<n0_mainline::MutableItem>,
-    offline: Option<n0_mainline::MutableItem>,
-) -> Option<n0_mainline::MutableItem> {
-    let (Some(newest), Some(offline)) = (newest.clone(), offline.clone()) else {
-        return newest.or(offline);
-    };
-    let local = gateway.0.local.as_ref()?;
-    let (first, second) = if offline.seq() > newest.seq() {
-        (offline, newest)
-    } else {
-        (newest, offline)
-    };
-    for candidate in [&first, &second] {
-        if let Some(root) = record_content(candidate)
-            && local.complete(root).await
-        {
-            return Some(candidate.clone());
-        }
-    }
-    Some(first)
 }
 
 /// Returns the content a Pkarr record points at, if it points at content.
