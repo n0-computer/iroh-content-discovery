@@ -134,6 +134,8 @@ pub(crate) struct Reclaim {
     /// Bytes deleting it frees.
     pub(crate) bytes: u64,
     /// Garbage collection runs that started their sweep since the release.
+    ///
+    /// The first of them keeps the blob, see [`State::protect`].
     pub(crate) gc_runs: u8,
 }
 
@@ -485,6 +487,11 @@ impl State {
     ///
     /// This is the store's protect callback. It runs after the mark phase,
     /// right before the sweep, so it also tells the cache that a sweep starts.
+    ///
+    /// A blob that left the cache since the last run is kept for this run
+    /// too. The mark phase may have listed the tags before a tag was set on
+    /// the blob, and the entry was the only thing that kept it then. The
+    /// next run lists the tags after the removal, so it sees such a tag.
     pub(crate) fn protect(&mut self, live: &mut HashSet<Hash>) -> ProtectOutcome {
         if !self.loaded {
             // Without the entries, the sweep would delete the whole cache.
@@ -492,7 +499,10 @@ impl State {
         }
         live.extend(self.entries.keys());
         live.extend(self.temp_protected.keys());
-        for reclaim in self.reclaiming.values_mut() {
+        for (hash, reclaim) in &mut self.reclaiming {
+            if reclaim.gc_runs == 0 {
+                live.insert(*hash);
+            }
             reclaim.gc_runs = reclaim.gc_runs.saturating_add(1);
         }
         self.last_gc = Some(Instant::now());
@@ -587,6 +597,19 @@ mod tests {
         let mut live = HashSet::new();
         state.protect(&mut live);
         assert_eq!(live, HashSet::from([hash(1)]));
+    }
+
+    #[test]
+    fn a_removed_entry_is_kept_through_the_next_gc_run() {
+        let mut state = loaded();
+        state.touch(hash(1), None);
+        state.remove(hash(1));
+        let mut live = HashSet::new();
+        state.protect(&mut live);
+        assert_eq!(live, HashSet::from([hash(1)]));
+        let mut live = HashSet::new();
+        state.protect(&mut live);
+        assert!(live.is_empty());
     }
 
     #[test]

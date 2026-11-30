@@ -133,6 +133,11 @@ touched. It is untracked once the response ends, and the next GC deletes it.
   await.
 - A temp protection taken before the callback runs keeps its blob, whatever
   order the tags change in.
+- A blob whose entry goes is kept through the GC run under way, and goes
+  with the next. The mark phase lists the tags before the callback runs. A
+  tag set on a cached blob after that listing, while eviction or `clear`
+  removes its entry, would otherwise not keep it. The next run lists the
+  tags again. The cost is one more GC interval before the space comes back.
 - The callback aborts the GC run while the entries are not loaded yet, or if
   the cache is gone. A sweep without the entries would delete the cache.
 
@@ -153,8 +158,8 @@ touched. It is untracked once the response ends, and the next GC deletes it.
   evicted as cache.
 - **Temp-protected bytes** are reported, and do not count.
 - **Reclaiming bytes** are those of evicted entries and of blobs that left
-  the tagged set. A blob stops counting once a GC sweep started after its
-  release and its files are gone, or after a second sweep. The cache sees a
+  the tagged set. A blob stops counting once a second GC sweep started
+  after its release and its files are gone, or after a third sweep. The cache sees a
   sweep start through the callback, not through a timer guess. If no sweep
   comes for three intervals, a warning says so: the iroh-blobs GC loop stops
   for good at its first error.

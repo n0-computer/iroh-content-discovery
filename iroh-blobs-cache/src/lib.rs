@@ -25,8 +25,9 @@
 //!   deletes it once the protection is dropped.
 //!
 //! Evicted content counts as reclaiming until garbage collection has
-//! deleted it. iroh-blobs offers no way to run a collection on demand, so
-//! that takes up to one [`CacheConfig::gc_interval`] and the time of a run.
+//! deleted it. iroh-blobs offers no way to run a collection on demand, and
+//! the run under way at an eviction keeps the blob, so that takes up to two
+//! [`CacheConfig::gc_interval`]s and the time of the runs.
 //!
 //! The cached bytes are what evicting the entries frees: the allocated
 //! blocks of their files (partial blobs are sparse), and for blobs stored in
@@ -967,9 +968,9 @@ impl Inner {
                     .unwrap_or(0)
             })
             .sum();
-        // A blob is reclaimed once a collection swept after its release and
-        // its files are gone, or after a second sweep whatever happened.
-        // Blobs held again are no longer reclaiming.
+        // The first sweep after a release keeps the blob. It is reclaimed
+        // once a second sweep ran and its files are gone, or after a third
+        // sweep whatever happened. Blobs held again are no longer reclaiming.
         reclaiming.retain(|hash, reclaim| {
             if entries.contains_key(hash)
                 || tagged.hashes.contains_key(hash)
@@ -978,8 +979,8 @@ impl Inner {
                 return false;
             }
             match reclaim.gc_runs {
-                0 => true,
-                1 => match disk.bytes(hash) {
+                0 | 1 => true,
+                2 => match disk.bytes(hash) {
                     Some(bytes) => {
                         reclaim.bytes = bytes;
                         true
