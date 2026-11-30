@@ -49,6 +49,7 @@ mod error_page;
 mod hints;
 mod pkarr_redirect;
 mod pkarr_relay;
+pub use pkarr_relay::PkarrRelays;
 mod provider_cache;
 mod providers;
 mod ranges;
@@ -69,9 +70,13 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(45);
 /// still usually wins, since Mainline peers need DHT round trips and probes of
 /// their own.
 const HINT_HEAD_START: Duration = Duration::from_secs(1);
-/// How long an empty provider lookup is retried before the request fails.
+/// Time after the first provider lookup started in which a new one may start.
+///
+/// A lookup that ends empty is repeated only if the pause before the next
+/// one ends within this time. A Mainline lookup takes some seconds, so most
+/// requests get one repeat at most.
 const PROVIDER_RETRY: Duration = Duration::from_secs(10);
-/// Pause before the second provider lookup; doubled before each one after.
+/// Pause before the second provider lookup. It doubles before each later one.
 const PROVIDER_BACKOFF: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SNIFF_BYTES: u64 = 8192;
@@ -113,6 +118,13 @@ const PATH_SEGMENT: &AsciiSet = &CONTROLS
     .add(b'\'')
     .add(b'&');
 
+/// The answer while no Mainline node answers the gateway's lookups.
+pub(crate) const NOT_CONNECTED: HttpError = HttpError {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    message: Cow::Borrowed("not connected to the network yet"),
+    retry: Some(error_page::RETRY_NOT_CONNECTED),
+};
+
 /// Providers kept for repeated seeks, and collections kept for repeated paths.
 const SOURCE_SLOTS: NonZeroUsize = NonZeroUsize::new(128).expect("nonzero");
 /// Verified sizes kept for listings, which are cheap to hold and slow to fetch.
@@ -132,10 +144,9 @@ pub struct Gateway(Arc<Inner>);
 
 struct Inner {
     endpoint: Endpoint,
-    /// Replaced when the caller starts a new Mainline node.
-    resolver: Mutex<Resolver>,
-    /// HTTP relays asked when Mainline has no Pkarr packet for a key.
-    pkarr_relays: Mutex<Option<pkarr_relay::Relays>>,
+    resolver: Resolver,
+    /// HTTP relays asked together with Mainline for Pkarr packets.
+    pkarr_relays: Option<PkarrRelays>,
     classifier: MimeClassifier,
     pkarr: Mutex<pkarr_redirect::Cache>,
     /// Recently verified providers and recently failed lookups, per hash.
@@ -168,8 +179,8 @@ impl Gateway {
     pub fn new(endpoint: Endpoint, resolver: Resolver) -> Self {
         Self(Arc::new(Inner {
             endpoint,
-            resolver: Mutex::new(resolver),
-            pkarr_relays: Mutex::default(),
+            resolver,
+            pkarr_relays: None,
             classifier: MimeClassifier::new(),
             pkarr: Mutex::new(pkarr_redirect::Cache::default()),
             providers: Arc::default(),
@@ -180,35 +191,21 @@ impl Gateway {
         }))
     }
 
-    /// Replaces the resolver, for example with one on a new Mainline node.
+    /// Asks `relays` for Pkarr packets, at the same time as Mainline.
     ///
-    /// Lookups that already started finish on the old one.
-    pub fn set_resolver(&self, resolver: Resolver) {
-        *self.0.resolver.lock().expect("poisoned") = resolver;
-    }
-
-    /// Sets the HTTP Pkarr relays asked when Mainline has no packet for a key.
+    /// The first packet found is used. Relays help where Mainline is out of
+    /// reach, as on a network that blocks UDP. Each relay learns every key
+    /// that this gateway looks up and does not have in its cache.
     ///
-    /// Each is a base URL such as `https://relay.pkarr.org`; the key is
-    /// appended as a path segment. A packet from a relay must verify like one
-    /// from Mainline. None are asked by default, since a relay learns which
-    /// keys this gateway resolves.
+    /// # Panics
     ///
-    /// # Errors
-    ///
-    /// Returns an error if the HTTP client cannot be built.
-    pub fn set_pkarr_relays(
-        &self,
-        relays: impl IntoIterator<Item = String>,
-    ) -> n0_error::Result<()> {
-        let relays = pkarr_relay::Relays::new(relays.into_iter().collect())?;
-        *self.0.pkarr_relays.lock().expect("poisoned") = relays;
-        Ok(())
-    }
-
-    /// Returns the resolver lookups use now.
-    fn resolver(&self) -> Resolver {
-        self.0.resolver.lock().expect("poisoned").clone()
+    /// Panics if the gateway was cloned before.
+    #[must_use]
+    pub fn with_pkarr_relays(mut self, relays: PkarrRelays) -> Self {
+        Arc::get_mut(&mut self.0)
+            .expect("relays are set before the gateway is cloned")
+            .pkarr_relays = Some(relays);
+        self
     }
 
     /// Returns the routes for blobs and paths inside collections, plus CORS preflight.
@@ -244,7 +241,7 @@ impl Gateway {
             .fallback_service(routes)
             // Inside the rewrite, so it sees which requests came by subdomain.
             .layer(from_fn(sandbox_path_routes))
-            // Outside the sandbox, which would stop an error page's refresh.
+            // Outside the sandbox, which would stop the reload script of an error page.
             .layer(from_fn(error_page::html))
             .layer(map_request(rewrite_subdomain))
             .layer(
@@ -339,12 +336,13 @@ impl Gateway {
         } else {
             HINT_HEAD_START
         };
-        // A lookup that ends empty is tried again for a short while: a
+        // A lookup that ends empty is tried again, see `PROVIDER_RETRY`. A
         // publisher that just restarted has not announced itself yet, and a
         // single Mainline lookup can miss a provider that is there.
         let lookups = async {
             let mut backoff = PROVIDER_BACKOFF;
-            for attempt in 1.. {
+            let mut attempt = 1;
+            loop {
                 // Providers that recently served this hash go first, so their
                 // probes start before the lookup has found anyone; the fastest
                 // probe wins. A failed probe removes a provider from this list.
@@ -356,7 +354,7 @@ impl Gateway {
                     known = known.len(),
                     "looking up content provider"
                 );
-                let resolver = self.resolver();
+                let resolver = self.0.resolver.clone();
                 let discovered =
                     stream::once_future(tokio::time::sleep(head_start)).flat_map(move |()| {
                         resolver
@@ -385,11 +383,11 @@ impl Gateway {
                 if started.elapsed() + backoff > PROVIDER_RETRY {
                     return None;
                 }
-                info!(%hash, attempt, "no verified provider found; the publisher may have restarted, retrying");
+                debug!(%hash, attempt, ?backoff, "no verified provider found. Looking again after the pause.");
                 tokio::time::sleep(backoff).await;
                 backoff *= 2;
+                attempt += 1;
             }
-            None
         };
         let provider = match tokio::time::timeout(DISCOVERY_TIMEOUT, lookups).await {
             Ok(Some(provider)) => {
@@ -644,7 +642,8 @@ fn not_found(hash: Hash) -> HttpError {
     HttpError::transient(
         StatusCode::NOT_FOUND,
         format!(
-            "no verified provider found for BLAKE3 hash {}; the publisher may have restarted, retrying",
+            "no verified provider found for BLAKE3 hash {}. \
+             The publisher may be offline, or it may have restarted and not announced the hash yet.",
             z32::encode(hash.as_bytes())
         ),
         error_page::RETRY_SOON,
@@ -656,8 +655,7 @@ fn not_found(hash: Hash) -> HttpError {
 struct HttpError {
     status: StatusCode,
     message: Cow<'static, str>,
-    /// For a failure likely to pass, how long the client should wait before
-    /// it tries again.
+    /// How long a client waits before it tries again, if the failure can pass.
     retry: Option<Duration>,
 }
 
@@ -670,7 +668,7 @@ impl HttpError {
         }
     }
 
-    /// A failure likely to pass, which a browser retries after `retry`.
+    /// Creates a failure that can pass, which a browser retries after `retry`.
     fn transient(
         status: StatusCode,
         message: impl Into<Cow<'static, str>>,
@@ -709,7 +707,7 @@ impl IntoResponse for HttpError {
         let mut response = (
             self.status,
             [(header::CACHE_CONTROL, "no-store")],
-            self.message.to_string(),
+            Body::from(self.message.clone().into_owned()),
         )
             .into_response();
         if let Some(retry) = self.retry {

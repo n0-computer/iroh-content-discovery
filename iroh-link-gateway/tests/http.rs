@@ -520,12 +520,30 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let not_announced = Hash::new(b"not announced");
+    let res = client.get(url(not_announced)).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(res.headers()["retry-after"], "10");
+    assert!(
+        res.text()
+            .await
+            .unwrap()
+            .contains(&z32::encode(not_announced.as_bytes()))
+    );
+    // A failure is a page of the gateway, not content, so it gets its own
+    // policy in place of the sandbox, which would stop its reload script.
     let res = client
-        .get(url(Hash::new(b"not announced")))
+        .get(url(not_announced))
+        .header("accept", "text/html")
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        res.headers()["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    );
+    assert!(res.text().await.unwrap().contains("location.reload()"));
     let res = client
         .request(reqwest::Method::OPTIONS, &video_url)
         .header("origin", "http://example.com")
@@ -654,6 +672,19 @@ async fn run() {
     assert!(html.contains("href=\"/site/\""));
     assert!(html.contains("href=\"/video.mp4\""));
     assert!(!html.contains("/blake3/"));
+    // Its failures are pages of the gateway, with the gateway's policy.
+    let res = client
+        .get(format!("{site}/missing.txt"))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        res.headers()["content-security-policy"],
+        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
+    );
+    assert!(!res.text().await.unwrap().contains("location.reload()"));
     let res = client
         .get(format!("{site}/notes/?sizes"))
         .send()

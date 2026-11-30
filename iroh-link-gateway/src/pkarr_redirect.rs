@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use n0_future::StreamExt;
+use n0_future::{Either, FuturesUnordered, StreamExt};
 use simple_dns::{
     CLASS, Packet,
     rdata::{RData, SVCB, SVCParam},
@@ -21,13 +21,14 @@ use simple_dns::{
 use percent_encoding::percent_decode_str;
 
 use crate::{
-    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, Root, Subdomain, error_page::RETRY_SOON,
-    parse_hash, parse_z32_bytes, serve_path, serve_root,
+    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, NOT_CONNECTED, Root, Subdomain,
+    error_page::RETRY_SOON, parse_hash, parse_z32_bytes, serve_path, serve_root,
 };
 
 /// Targets under this domain name content this gateway can serve itself.
 use iroh_mainline_endpoint_discovery::{BLAKE3_DOMAIN, is_hostname};
 use n0_mainline::{Dht, MutableItem};
+use throttled_tracing::warn_every;
 use tracing::{debug, info, warn};
 
 // Bound both memory use and how long changed names can remain stale.
@@ -40,17 +41,14 @@ const MAX_CACHE_TTL: Duration = Duration::from_secs(30);
 /// lookup would cost seconds, so we take the newest answer within this window.
 const NEWEST_GRACE: Duration = Duration::from_millis(300);
 
-/// How long a lookup waits for a Mainline node without peers to find some.
-const BOOTSTRAP_WAIT: Duration = Duration::from_secs(10);
-
 /// Mainline lookups per request while they end without an answer.
 const QUERY_ATTEMPTS: u32 = 3;
 
-/// Pause before the second lookup; doubled before each one after.
+/// Pause before the second lookup. It doubles before each later lookup.
 const QUERY_BACKOFF: Duration = Duration::from_secs(1);
 
-/// When a browser tries again while the node has no peers.
-const RETRY_NOT_CONNECTED: Duration = Duration::from_secs(5);
+/// Shortest time between two warnings about the same Mainline failure.
+const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// When a browser tries again after Mainline had no packet.
 const RETRY_NOT_FOUND: Duration = Duration::from_secs(30);
@@ -139,14 +137,15 @@ pub(crate) async fn redirect(
         tokio::time::timeout(LOOKUP_TIMEOUT, resolve(&gateway, &key))
             .await
             .map_err(|_| {
-                warn!(
+                warn_every!(
+                    WARN_INTERVAL,
                     key = encoded,
                     elapsed_ms = started.elapsed().as_millis(),
                     "Pkarr lookup timed out"
                 );
                 HttpError::transient(
                     StatusCode::GATEWAY_TIMEOUT,
-                    "Pkarr lookup timed out: Mainline nodes did not answer in time; retrying",
+                    "Pkarr lookup timed out",
                     RETRY_SOON,
                 )
             })??
@@ -231,95 +230,138 @@ fn parse_key(encoded: &str) -> Result<[u8; 32], HttpError> {
     })
 }
 
-/// Finds the newest packet for `key`, trying again while it looks transient.
+/// Finds the newest packet for `key` on Mainline and on the relays, if any.
 ///
-/// An empty answer from a node with no peers says nothing about the key, so
-/// it waits for the node to find peers first. A lookup that ends without an
-/// answer is repeated, since one lookup can miss the nodes that hold the
-/// packet. HTTP relays, if any, are asked last, also when Mainline is out of
-/// reach.
+/// Mainline and the relays are asked at the same time, and the first packet
+/// found wins. Relays also help when Mainline is out of reach, as with UDP
+/// blocked. If no source has a packet, the Mainline outcome decides the error.
 async fn resolve(gateway: &Gateway, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
     let encoded = z32::encode(key);
-    let mainline = mainline(gateway.resolver().dht(), key).await;
-    if let Ok(Some(item)) = mainline {
-        return Ok(item);
+    let dht = gateway.0.resolver.dht();
+    let Some(relays) = &gateway.0.pkarr_relays else {
+        return mainline(dht, key).await?.ok_or_else(|| not_found(&encoded));
+    };
+    let relayed = async {
+        let item = relays.resolve(key).await;
+        if item.is_some() {
+            debug!(key = encoded, "Pkarr packet found on a relay");
+        }
+        Ok(item)
+    };
+    let mut lookups =
+        FuturesUnordered::from_iter([Either::Left(mainline(dht, key)), Either::Right(relayed)]);
+    let mut failure = None;
+    while let Some(result) = lookups.next().await {
+        match result {
+            Ok(Some(item)) => return Ok(item),
+            Ok(None) => {}
+            Err(error) => failure = Some(error),
+        }
     }
-    // Relays also help when Mainline is out of reach, as with UDP blocked.
-    let relays = gateway.0.pkarr_relays.lock().expect("poisoned").clone();
-    if let Some(relays) = relays
-        && let Some(item) = relays.resolve(key).await
-    {
-        info!(
-            key = encoded,
-            "Pkarr packet found on a relay, not on Mainline"
-        );
-        return Ok(item);
-    }
-    mainline?;
+    Err(failure.unwrap_or_else(|| not_found(&encoded)))
+}
+
+/// Returns the error for a key that no node or relay has a packet for.
+fn not_found(encoded: &str) -> HttpError {
     info!(
         key = encoded,
         lookups = QUERY_ATTEMPTS,
-        "no Pkarr packet found on Mainline"
+        "no Pkarr packet found"
     );
-    Err(HttpError::transient(
+    HttpError::transient(
         StatusCode::NOT_FOUND,
-        "no Pkarr packet found for this key: Mainline answered, but no node holds a record; \
-         the publisher may be offline or its record may have expired; retrying",
+        format!(
+            "no Pkarr packet found for this key after {QUERY_ATTEMPTS} lookups. \
+             The publisher may be offline, or its record may have expired."
+        ),
         RETRY_NOT_FOUND,
-    ))
+    )
 }
 
 /// Asks Mainline up to [`QUERY_ATTEMPTS`] times while lookups end empty.
+///
+/// Returns `Ok(None)` if nodes answered but none had a packet, and
+/// [`NOT_CONNECTED`] if no node answered any lookup.
 async fn mainline(dht: &Dht, key: &[u8; 32]) -> Result<Option<MutableItem>, HttpError> {
-    let mut backoff = QUERY_BACKOFF;
-    for attempt in 1..=QUERY_ATTEMPTS {
-        connected(dht).await?;
-        let mut items = dht.get_mutable(key, None, None).await.map_err(|error| {
-            warn!(%error, "Pkarr lookup failed");
-            HttpError::new(StatusCode::BAD_GATEWAY, "Pkarr lookup failed")
-        })?;
-        if let Some(item) = newest_verified(&mut items, key).await? {
-            return Ok(Some(item));
-        }
-        debug!(attempt, "Mainline lookup found no Pkarr packet");
-        if attempt < QUERY_ATTEMPTS {
-            tokio::time::sleep(backoff).await;
-            backoff *= 2;
-        }
-    }
-    // The node may have lost its peers during the last lookup.
-    connected(dht).await?;
-    Ok(None)
+    retry(|| lookup(dht, key)).await
 }
 
-/// Waits up to [`BOOTSTRAP_WAIT`] for the Mainline node to know some peers.
-async fn connected(dht: &Dht) -> Result<(), HttpError> {
-    let peers = async || dht.info().await.map_or(0, |info| info.routing_table_size());
-    if peers().await > 0 {
-        return Ok(());
+/// The outcome of one Mainline lookup.
+#[derive(Debug)]
+enum Lookup {
+    Found(MutableItem),
+    /// Nodes answered, but none had a packet.
+    Empty,
+    /// No node answered.
+    NoAnswer,
+}
+
+/// Repeats `lookup` with backoff while it finds nothing.
+async fn retry<F>(mut lookup: impl FnMut() -> F) -> Result<Option<MutableItem>, HttpError>
+where
+    F: Future<Output = Result<Lookup, HttpError>>,
+{
+    let mut backoff = QUERY_BACKOFF;
+    let mut answered = false;
+    let mut attempt = 1;
+    loop {
+        match lookup().await? {
+            Lookup::Found(item) => return Ok(Some(item)),
+            Lookup::Empty => answered = true,
+            Lookup::NoAnswer => {}
+        }
+        debug!(attempt, answered, "Mainline lookup found no Pkarr packet");
+        if attempt == QUERY_ATTEMPTS {
+            break;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff *= 2;
+        attempt += 1;
     }
-    debug!("Mainline routing table is empty; waiting for bootstrap");
-    let bootstrap = async {
-        // Each round asks the bootstrap nodes again.
-        while !dht.bootstrapped().await.unwrap_or(false) {
-            tokio::time::sleep(QUERY_BACKOFF).await;
+    if answered {
+        return Ok(None);
+    }
+    warn_every!(
+        WARN_INTERVAL,
+        "no Mainline node answered a Pkarr lookup. Outbound UDP may be blocked, \
+         the network may be IPv6 only, or it may have changed."
+    );
+    Err(NOT_CONNECTED)
+}
+
+/// Asks Mainline once, and reports whether any node answered.
+async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Lookup, HttpError> {
+    let shutdown = |_| {
+        warn_every!(WARN_INTERVAL, "the Mainline node has shut down");
+        HttpError::new(StatusCode::BAD_GATEWAY, "the Mainline node has shut down")
+    };
+    let mut items = dht.get_mutable(key, None, None).await.map_err(shutdown)?;
+    // The same request joins the lookup that `get_mutable` started, and
+    // returns the nodes that answered it once it ends. A routing table can be
+    // full of nodes that went away, as after a sleep or a network change, so
+    // its size says nothing about whether nodes answer.
+    let responders = dht.get_closest_nodes(MutableItem::target_from_key(key, None));
+    let found = newest_verified(&mut items, key);
+    tokio::pin!(responders, found);
+    let mut nodes = None;
+    let found = loop {
+        tokio::select! {
+            found = &mut found => break found?,
+            result = &mut responders, if nodes.is_none() => nodes = Some(result),
         }
     };
-    if tokio::time::timeout(BOOTSTRAP_WAIT, bootstrap)
-        .await
-        .is_ok()
-    {
-        return Ok(());
+    if let Some(item) = found {
+        return Ok(Lookup::Found(item));
     }
-    warn!(
-        "not connected to Mainline: the routing table is empty; \
-         outbound UDP may be blocked, the network may be IPv6 only, or it just changed"
-    );
-    Err(HttpError::transient(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "not connected to the Mainline DHT yet: the gateway knows no DHT nodes; retrying",
-        RETRY_NOT_CONNECTED,
-    ))
+    let nodes = match nodes {
+        Some(nodes) => nodes,
+        None => responders.await,
+    };
+    if nodes.map_err(shutdown)?.is_empty() {
+        Ok(Lookup::NoAnswer)
+    } else {
+        Ok(Lookup::Empty)
+    }
 }
 
 /// Takes the newest answer, waiting [`NEWEST_GRACE`] after the first one.
@@ -483,6 +525,57 @@ mod tests {
             newest_verified(&mut stream, &[1; 32]).await,
             Ok(None)
         ));
+    }
+
+    /// Runs [`retry`] over `outcomes`, one per lookup, in paused time.
+    async fn retry_over(outcomes: Vec<Lookup>) -> (Result<Option<MutableItem>, HttpError>, usize) {
+        let mut outcomes = outcomes.into_iter();
+        let mut lookups = 0;
+        let result = retry(|| {
+            lookups += 1;
+            let outcome = outcomes.next().expect("no more lookups than outcomes");
+            async move { Ok(outcome) }
+        })
+        .await;
+        (result, lookups)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_packet_published_after_the_first_lookup_is_found() {
+        let (item, _) = signed_packet(300);
+        let (result, lookups) = retry_over(vec![Lookup::Empty, Lookup::Found(item)]).await;
+        assert!(matches!(result, Ok(Some(_))));
+        assert_eq!(lookups, 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lookups_that_nodes_answer_end_as_no_packet() {
+        let (result, lookups) =
+            retry_over(vec![Lookup::NoAnswer, Lookup::Empty, Lookup::NoAnswer]).await;
+        assert!(matches!(result, Ok(None)));
+        assert_eq!(lookups, 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lookups_that_no_node_answers_are_not_connected() {
+        let (result, _) =
+            retry_over(vec![Lookup::NoAnswer, Lookup::NoAnswer, Lookup::NoAnswer]).await;
+        let error = result.unwrap_err();
+        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(error.message, NOT_CONNECTED.message);
+    }
+
+    #[test]
+    fn a_shut_down_node_is_a_bad_gateway() {
+        // Dropping its runtime stops the node's actor.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dht = runtime
+            .block_on(async { Dht::builder().no_bootstrap().port(0).build() })
+            .unwrap();
+        drop(runtime);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(lookup(&dht, &[1; 32])).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
     }
 
     #[test]
