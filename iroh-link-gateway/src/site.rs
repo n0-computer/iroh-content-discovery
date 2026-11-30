@@ -544,7 +544,7 @@ impl Gateway {
                 .map_err(store_failed)?;
         }
         *self.0.pkarr.lock().expect("poisoned") = pkarr_redirect::Cache::default();
-        self.0.sources.lock().expect("poisoned").clear();
+        self.0.cache.lock().expect("poisoned").clear();
         self.0.collections.lock().expect("poisoned").clear();
         self.0.sizes.lock().expect("poisoned").clear();
         info!("cleared the gateway cache");

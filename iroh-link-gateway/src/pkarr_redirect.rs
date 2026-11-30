@@ -181,12 +181,7 @@ pub(crate) async fn redirect(
             None => format!("/pkarr/{encoded}"),
         };
         // The key names content that changes, so responses must revalidate.
-        let root = Root::at(
-            encoded.to_owned(),
-            base,
-            Caching::Revalidate,
-            format!("{encoded}.pkarr"),
-        );
+        let root = Root::at(encoded.to_owned(), base, Caching::Revalidate);
         let incoming = Incoming {
             query: uri.query().map(str::to_owned),
             method,

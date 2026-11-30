@@ -157,7 +157,7 @@ struct Inner {
     /// Providers that links named, per hash, asked before Mainline.
     hints: hints::Hints,
     // Reuse one provider for repeated video seeks, with bounded metadata memory.
-    sources: Mutex<LruCache<Hash, Source>>,
+    cache: Mutex<LruCache<Hash, Source>>,
     collections: Mutex<LruCache<Hash, CollectionSource>>,
     sizes: Mutex<LruCache<Hash, u64>>,
     /// Stores verified content and Pkarr records, if set.
@@ -239,7 +239,7 @@ impl Gateway {
             pkarr: Mutex::new(pkarr_redirect::Cache::default()),
             providers: Arc::default(),
             hints: hints::Hints::default(),
-            sources: Mutex::new(LruCache::new(SOURCE_SLOTS)),
+            cache: Mutex::new(LruCache::new(SOURCE_SLOTS)),
             collections: Mutex::new(LruCache::new(SOURCE_SLOTS)),
             sizes: Mutex::new(LruCache::new(SIZE_SLOTS)),
             local,
@@ -327,7 +327,7 @@ impl Gateway {
     }
 
     async fn source(&self, hash: Hash) -> Result<Source, HttpError> {
-        let cached = self.0.sources.lock().expect("poisoned").get(&hash).cloned();
+        let cached = self.0.cache.lock().expect("poisoned").get(&hash).cloned();
         if let Some(source) = cached
             && usable(source.connection.as_ref())
         {
@@ -337,7 +337,7 @@ impl Gateway {
         debug!(%hash, "blob source cache miss or closed connection");
         let source = self.file_source(None, hash, hash, None).await?;
         self.0
-            .sources
+            .cache
             .lock()
             .expect("poisoned")
             .put(hash, source.clone());
@@ -524,7 +524,7 @@ impl Gateway {
     /// The size comes from memory or the store if it is there, and is fetched
     /// over `connection` otherwise.
     async fn size(&self, hash: Hash, connection: Option<&Connection>) -> n0_error::Result<u64> {
-        if let Some(source) = self.0.sources.lock().expect("poisoned").peek(&hash) {
+        if let Some(source) = self.0.cache.lock().expect("poisoned").peek(&hash) {
             return Ok(source.size);
         }
         if let Some(size) = self.0.sizes.lock().expect("poisoned").get(&hash) {
@@ -1001,8 +1001,9 @@ impl Root {
 
     /// Creates a listing shown under another route, such as a Pkarr key.
     ///
-    /// `group` is the host label of the site it belongs to.
-    pub(crate) fn at(encoded: String, base: String, caching: Caching, group: String) -> Self {
+    /// `encoded` is the Pkarr key, whose host label is the site's group.
+    pub(crate) fn at(encoded: String, base: String, caching: Caching) -> Self {
+        let group = format!("{encoded}.pkarr");
         Self {
             encoded,
             base,
@@ -1042,13 +1043,6 @@ pub(crate) struct Incoming {
     pub(crate) headers: HeaderMap,
 }
 
-impl Incoming {
-    /// Returns whether the query sets `name`.
-    fn has(&self, name: &str) -> bool {
-        has_flag(self.query.as_deref(), name)
-    }
-}
-
 async fn blob(
     State(gateway): State<Gateway>,
     Path(encoded): Path<String>,
@@ -1080,18 +1074,16 @@ pub(crate) async fn serve_root(
     slash: bool,
     incoming: Incoming,
 ) -> Result<Response, HttpError> {
-    gateway
-        .0
-        .hints
-        .add_from_query(hash, incoming.query.as_deref())?;
-    if incoming.has("debug") {
+    let query = &incoming.query;
+    gateway.0.hints.add_from_query(hash, query.as_deref())?;
+    if has_flag(query.as_deref(), "debug") {
         return Ok(debug_page::providers(gateway, hash).await);
     }
     let url_path = if slash { "/" } else { "" };
-    let download = incoming.has("download");
+    let download = has_flag(query.as_deref(), "download");
     // `?tree` skips automatic detection, but still enforces collection limits.
     // `?download` wins, and asks for the bytes.
-    if !download && incoming.has("tree") {
+    if !download && has_flag(query.as_deref(), "tree") {
         let collection =
             tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash, Some(&root.group)))
                 .await
@@ -1158,12 +1150,10 @@ pub(crate) async fn serve_path(
     path: String,
     incoming: Incoming,
 ) -> Result<Response, HttpError> {
-    gateway
-        .0
-        .hints
-        .add_from_query(hash, incoming.query.as_deref())?;
+    let query = &incoming.query;
+    gateway.0.hints.add_from_query(hash, query.as_deref())?;
     // Providers are per root hash, so `?debug` shows the same page on any path.
-    if incoming.has("debug") {
+    if has_flag(query.as_deref(), "debug") {
         return Ok(debug_page::providers(&gateway, hash).await);
     }
     let collection =
@@ -1222,6 +1212,7 @@ async fn collection_entry(
     url_path: &str,
     incoming: &Incoming,
 ) -> Result<Response, HttpError> {
+    let query = &incoming.query;
     let CollectionSource {
         collection,
         connection,
@@ -1252,7 +1243,7 @@ async fn collection_entry(
         .await
         .map_err(HttpError::timeout)??;
         // Save under the file's own name, not the hash.
-        let download = incoming.has("download").then(|| {
+        let download = has_flag(query.as_deref(), "download").then(|| {
             path.rsplit_once('/')
                 .map_or(path.as_str(), |(_, file)| file)
                 .to_owned()
@@ -1268,13 +1259,13 @@ async fn collection_entry(
         StatusCode::NOT_FOUND,
         "path not found in collection",
     ))?;
-    let listing_flag = incoming.has("listing");
+    let listing_flag = has_flag(query.as_deref(), "listing");
     if !listing_flag
         && let Some(&(_, hash)) = entries.files.iter().find(|(name, _)| *name == INDEX_FILE)
     {
         if !slash {
             let mut location = root.link(&dir);
-            if let Some(query) = &incoming.query {
+            if let Some(query) = &query {
                 location.push('?');
                 location.push_str(query);
             }
@@ -1292,10 +1283,11 @@ async fn collection_entry(
         )
         .await
         .map_err(HttpError::timeout)??;
-        let download = incoming.has("download").then(|| INDEX_FILE.to_owned());
+        let download = has_flag(query.as_deref(), "download").then(|| INDEX_FILE.to_owned());
         return serve_blob(gateway, root, root_hash, source, hash, download, incoming).await;
     }
-    let sizes = if incoming.has("sizes") {
+    let with_sizes = has_flag(query.as_deref(), "sizes");
+    let sizes = if with_sizes {
         let hashes = entries.files.iter().map(|(_, hash)| *hash).collect();
         Some(
             tokio::time::timeout(LOOKUP_TIMEOUT, gateway.sizes(hashes, connection))
@@ -2121,22 +2113,12 @@ mod tests {
 
     #[test]
     fn links_stay_on_the_origin() {
-        let root = Root::at(
-            "root".into(),
-            String::new(),
-            Caching::Immutable,
-            "root".into(),
-        );
+        let root = Root::at("root".into(), String::new(), Caching::Immutable);
         assert_eq!(root.link("a b/"), "/a%20b/");
         // Browsers would read these as `//evil.com/`, another host.
         assert_eq!(root.link("\\evil.com/"), "/%5Cevil.com/");
         assert_eq!(root.link("/evil.com/"), "/.//evil.com/");
-        let root = Root::at(
-            "root".into(),
-            "/blake3/root".into(),
-            Caching::Immutable,
-            "root".into(),
-        );
+        let root = Root::at("root".into(), "/blake3/root".into(), Caching::Immutable);
         assert_eq!(root.link(""), "/blake3/root/");
         assert_eq!(root.link("/evil.com/"), "/blake3/root//evil.com/");
     }

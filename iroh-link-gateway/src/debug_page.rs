@@ -52,7 +52,7 @@ const CONCURRENT_PROBES: usize = 8;
 /// Gap between the starts of index lookups.
 ///
 /// TODO: remove once the index servers run n0-mainline 0.7.1 or later, which
-/// splits GRO batches (<https://github.com/n0-computer/n0-mainline/pull/11>).
+/// splits GRO batches (https://github.com/n0-computer/n0-mainline/pull/11).
 /// Older Linux servers drop lookups that arrive back to back, since their
 /// socket coalesces them into one datagram they cannot parse.
 const LOOKUP_SPACING: Duration = Duration::from_millis(20);
