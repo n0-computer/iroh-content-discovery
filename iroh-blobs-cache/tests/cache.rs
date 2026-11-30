@@ -727,7 +727,7 @@ async fn blobs_a_moved_tag_left_count_as_reclaiming() {
 }
 
 #[tokio::test]
-async fn forget_drops_the_entries_last_used_in_a_group() {
+async fn forget_drops_the_entries_in_no_other_group() {
     let dir = tempfile::tempdir().unwrap();
     let cache = open(dir.path(), config(64 * MIB)).await;
     let tagged = add_in(&cache, 1, MIB, "a").await;

@@ -316,13 +316,18 @@ pub struct Usage {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
-    /// Reads that found all their bytes in the store.
+    /// Ranges read that had all their bytes in the store.
+    ///
+    /// Readers report them with [`BlobCache::record_hit`]. One read of a
+    /// blob can report several ranges.
     pub hits: u64,
-    /// Bytes of the reads in [`Self::hits`].
+    /// Bytes of the ranges in [`Self::hits`].
     pub hit_bytes: u64,
-    /// Reads that had to fetch some of their bytes.
+    /// Ranges read that needed a fetch first.
+    ///
+    /// Readers report them with [`BlobCache::record_miss`].
     pub misses: u64,
-    /// Bytes of the reads in [`Self::misses`], fetched or not.
+    /// Bytes of the ranges in [`Self::misses`], fetched or not.
     pub miss_bytes: u64,
     /// Entries that eviction removed.
     ///
@@ -391,7 +396,7 @@ pub enum CacheError {
     /// The cache's state file could not be saved.
     #[error("cache state failed")]
     State {
-        /// The database's error.
+        /// The file system's error.
         source: AnyError,
     },
     /// The store's files could not be measured on disk.
