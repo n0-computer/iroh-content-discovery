@@ -193,9 +193,11 @@ impl Gateway {
 
     /// Asks `relays` for Pkarr packets, at the same time as Mainline.
     ///
-    /// The first packet found is used. Relays help where Mainline is out of
-    /// reach, as on a network that blocks UDP. Each relay learns every key
-    /// that this gateway looks up and does not have in its cache.
+    /// Relays help where Mainline is out of reach, as on a network that
+    /// blocks UDP. A relay may hold an older packet, so the first Mainline
+    /// lookup can still replace its answer with a newer one. Each relay
+    /// learns every key that this gateway looks up and does not have in its
+    /// cache.
     ///
     /// The relays apply to every clone of the gateway.
     #[must_use]
@@ -647,7 +649,7 @@ fn not_found(hash: Hash) -> HttpError {
 }
 
 /// A failed request, with the reason given to the client.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 struct HttpError {
     status: StatusCode,
     message: Cow<'static, str>,

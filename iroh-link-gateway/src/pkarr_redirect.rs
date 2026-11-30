@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use n0_future::{Either, FuturesUnordered, StreamExt};
+use n0_future::StreamExt;
 use simple_dns::{
     CLASS, Packet,
     rdata::{RData, SVCB, SVCParam},
@@ -232,34 +232,49 @@ fn parse_key(encoded: &str) -> Result<[u8; 32], HttpError> {
 
 /// Finds the newest packet for `key` on Mainline and on the relays, if any.
 ///
-/// Mainline and the relays are asked at the same time, and the first packet
-/// found wins. Relays also help when Mainline is out of reach, as with UDP
-/// blocked. If no source has a packet, the Mainline outcome decides the error.
+/// The relays and the first Mainline lookup run at the same time, and the
+/// newest packet of both wins. A relay may hold an older packet, so its
+/// answer waits for that lookup. Relays also help when Mainline is out of
+/// reach, as with UDP blocked. If neither has a packet, Mainline tries
+/// again alone. If a relay answered without a packet, the key is not found,
+/// even if no Mainline node answered.
 async fn resolve(gateway: &Gateway, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
     let encoded = z32::encode(key);
     let dht = gateway.0.resolver.dht();
     let relays = gateway.0.pkarr_relays.lock().expect("poisoned").clone();
-    let Some(relays) = &relays else {
+    let Some(relays) = relays else {
         return mainline(dht, key).await?.ok_or_else(|| not_found(&encoded));
     };
-    let relayed = async {
-        let item = relays.resolve(key).await;
-        if item.is_some() {
-            debug!(key = encoded, "Pkarr packet found on a relay");
-        }
-        Ok(item)
-    };
-    let mut lookups =
-        FuturesUnordered::from_iter([Either::Left(mainline(dht, key)), Either::Right(relayed)]);
-    let mut failure = None;
-    while let Some(result) = lookups.next().await {
-        match result {
-            Ok(Some(item)) => return Ok(item),
-            Ok(None) => {}
-            Err(error) => failure = Some(error),
-        }
+    let (first, relayed) = tokio::join!(lookup(dht, key), relays.resolve(key));
+    if let Some(item) = &relayed.newest {
+        debug!(
+            key = encoded,
+            sequence = item.seq(),
+            "Pkarr packet found on a relay"
+        );
     }
-    Err(failure.unwrap_or_else(|| not_found(&encoded)))
+    let first = match first {
+        Ok(first) => first,
+        Err(error) => return relayed.newest.ok_or(error),
+    };
+    let first = match first {
+        Lookup::Found(item) => {
+            return Ok(match relayed.newest {
+                Some(relayed) if relayed.seq() > item.seq() => relayed,
+                _ => item,
+            });
+        }
+        empty => empty,
+    };
+    if let Some(item) = relayed.newest {
+        return Ok(item);
+    }
+    match retry_after(first, || lookup(dht, key)).await {
+        Ok(Some(item)) => Ok(item),
+        Ok(None) => Err(not_found(&encoded)),
+        Err(error) if relayed.answered && error == NOT_CONNECTED => Err(not_found(&encoded)),
+        Err(error) => Err(error),
+    }
 }
 
 /// Returns the error for a key that no node or relay has a packet for.
@@ -302,11 +317,24 @@ async fn retry<F>(mut lookup: impl FnMut() -> F) -> Result<Option<MutableItem>, 
 where
     F: Future<Output = Result<Lookup, HttpError>>,
 {
+    let first = lookup().await?;
+    retry_after(first, lookup).await
+}
+
+/// Continues [`retry`] after a first lookup that ended with `first`.
+async fn retry_after<F>(
+    first: Lookup,
+    mut lookup: impl FnMut() -> F,
+) -> Result<Option<MutableItem>, HttpError>
+where
+    F: Future<Output = Result<Lookup, HttpError>>,
+{
     let mut backoff = QUERY_BACKOFF;
     let mut answered = false;
     let mut attempt = 1;
+    let mut outcome = first;
     loop {
-        match lookup().await? {
+        match outcome {
             Lookup::Found(item) => return Ok(Some(item)),
             Lookup::Empty => answered = true,
             Lookup::NoAnswer => {}
@@ -318,6 +346,7 @@ where
         tokio::time::sleep(backoff).await;
         backoff *= 2;
         attempt += 1;
+        outcome = lookup().await?;
     }
     if answered {
         return Ok(None);

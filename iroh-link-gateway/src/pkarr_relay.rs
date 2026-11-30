@@ -21,7 +21,8 @@ const MAX_ANSWER: usize = 64 + 8 + 1000;
 ///
 /// A relay learns every key that it is asked for. A packet from a relay must
 /// verify like one from Mainline, so a relay cannot forge a record. It can
-/// only answer with an older one, or with none.
+/// only answer with an older one, or with none. The gateway thus lets the
+/// first Mainline lookup replace a relay's packet with a newer one.
 ///
 /// [`Gateway`]: crate::Gateway
 #[derive(Debug, Clone)]
@@ -62,45 +63,47 @@ impl PkarrRelays {
         Ok(Self { client, urls })
     }
 
-    /// Returns the newest verified packet that any relay has for `key`.
+    /// Returns what the relays answer for `key`.
     ///
     /// Asks all relays at the same time.
-    pub(crate) async fn resolve(&self, key: &[u8; 32]) -> Option<MutableItem> {
+    pub(crate) async fn resolve(&self, key: &[u8; 32]) -> Relayed {
         let name = z32::encode(key);
         let mut answers: FuturesUnordered<_> = self
             .urls
             .iter()
             .map(|url| self.ask(url, &name, key))
             .collect();
-        let mut newest: Option<MutableItem> = None;
+        let mut relayed = Relayed::default();
         while let Some(answer) = answers.next().await {
+            let Ok(answer) = answer else {
+                continue;
+            };
+            relayed.answered = true;
             if let Some(item) = answer
-                && newest
+                && relayed
+                    .newest
                     .as_ref()
                     .is_none_or(|newest| item.seq() > newest.seq())
             {
-                newest = Some(item);
+                relayed.newest = Some(item);
             }
         }
-        newest
+        relayed
     }
 
     /// Asks the relay at `url`, and logs the outcome.
-    async fn ask(&self, url: &Url, name: &str, key: &[u8; 32]) -> Option<MutableItem> {
-        match self.fetch(url, name, key).await {
+    ///
+    /// Returns `Err` if the relay did not answer.
+    async fn ask(&self, url: &Url, name: &str, key: &[u8; 32]) -> Result<Option<MutableItem>> {
+        let answer = self.fetch(url, name, key).await;
+        match &answer {
             Ok(Some(item)) => {
                 debug!(relay = %url, sequence = item.seq(), "Pkarr relay answered");
-                Some(item)
             }
-            Ok(None) => {
-                debug!(relay = %url, "Pkarr relay has no packet");
-                None
-            }
-            Err(error) => {
-                info!(relay = %url, %error, "Pkarr relay failed");
-                None
-            }
+            Ok(None) => debug!(relay = %url, "Pkarr relay has no packet"),
+            Err(error) => info!(relay = %url, %error, "Pkarr relay failed"),
         }
+        answer
     }
 
     async fn fetch(&self, url: &Url, name: &str, key: &[u8; 32]) -> Result<Option<MutableItem>> {
@@ -123,6 +126,15 @@ impl PkarrRelays {
             .map(Some)
             .ok_or_else(|| anyerr!("packet does not verify"))
     }
+}
+
+/// What the relays answered for a key.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Relayed {
+    /// The newest verified packet of any relay.
+    pub(crate) newest: Option<MutableItem>,
+    /// Whether any relay answered, with a packet or without one.
+    pub(crate) answered: bool,
 }
 
 /// Parses a relay base URL, which must use HTTP or HTTPS.
@@ -180,7 +192,9 @@ mod tests {
     async fn a_valid_answer_is_used() {
         let (item, answer) = signed(7);
         let relays = PkarrRelays::new([serve_once("200 OK", answer).await]).unwrap();
-        assert_eq!(relays.resolve(item.key()).await, Some(item));
+        let relayed = relays.resolve(item.key()).await;
+        assert_eq!(relayed.newest, Some(item));
+        assert!(relayed.answered);
     }
 
     #[tokio::test]
@@ -188,14 +202,17 @@ mod tests {
         let (item, mut answer) = signed(7);
         *answer.last_mut().unwrap() ^= 1;
         let relays = PkarrRelays::new([serve_once("200 OK", answer).await]).unwrap();
-        assert_eq!(relays.resolve(item.key()).await, None);
+        assert_eq!(relays.resolve(item.key()).await, Relayed::default());
     }
 
     #[tokio::test]
     async fn not_found_is_no_packet() {
         let (item, _) = signed(7);
         let relays = PkarrRelays::new([serve_once("404 Not Found", Vec::new()).await]).unwrap();
-        assert_eq!(relays.resolve(item.key()).await, None);
+        let relayed = relays.resolve(item.key()).await;
+        assert_eq!(relayed.newest, None);
+        // A relay that has no packet still answered.
+        assert!(relayed.answered);
     }
 
     #[tokio::test]
@@ -207,7 +224,7 @@ mod tests {
             serve_once("200 OK", old_answer).await,
         ])
         .unwrap();
-        assert_eq!(relays.resolve(old.key()).await, Some(new));
+        assert_eq!(relays.resolve(old.key()).await.newest, Some(new));
     }
 
     #[test]

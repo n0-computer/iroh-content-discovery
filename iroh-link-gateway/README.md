@@ -196,8 +196,9 @@ connected to the network yet" if no node answered any of the lookups, and
 
 `--pkarr-relay URL` (`IROH_PKARR_RELAYS`, comma separated) names HTTP Pkarr
 relays, for example `https://relay.pkarr.org`. The gateway asks them at the
-same time as Mainline and uses the first packet found. A packet from a relay
-must verify like one from Mainline. No relay is asked by default, since a
+same time as Mainline, and uses the newest packet of the relays and the
+first Mainline lookup. A packet from a relay must verify like one from
+Mainline. No relay is asked by default, since a
 relay learns each key that the gateway looks up.
 
 Invalid keys return `400`, missing packets `404`, no answer from Mainline
