@@ -51,7 +51,7 @@ mod pkarr_redirect;
 mod provider_cache;
 mod providers;
 mod ranges;
-pub use local::{KeepError, KeepProgress, Kept};
+pub use local::{KeepError, KeepProgress, Kept, KeptKind};
 pub use providers::filter_verified_providers;
 use ranges::Selection;
 
@@ -238,14 +238,7 @@ impl Gateway {
         mut progress: impl FnMut(KeepProgress) + Send,
     ) -> Result<Kept, KeepError> {
         let local = self.0.local.as_ref().ok_or(e!(KeepError::NoStore))?;
-        let (content, connection) = match self.collection(hash).await {
-            Ok(source) => (HashAndFormat::hash_seq(hash), source.connection),
-            // Only a root that was read and is no collection is kept raw. A
-            // root that could not be read fails: kept raw, a collection would
-            // never work offline.
-            Err(HttpError(StatusCode::UNPROCESSABLE_ENTITY, _)) => (HashAndFormat::raw(hash), None),
-            Err(error) => return Err(local::keep_fetch_failed(error)),
-        };
+        let (content, connection) = self.keep_content(local, hash).await?;
         local
             .keep(self, name, content, connection, &mut progress)
             .await
@@ -627,6 +620,15 @@ impl Gateway {
     }
 
     async fn collection(&self, hash: Hash) -> Result<CollectionSource, HttpError> {
+        if let Some(source) = self.known_collection(hash).await {
+            return Ok(source);
+        }
+        let connection = self.connection(hash).await?;
+        self.collection_on_connection(hash, connection).await
+    }
+
+    /// Returns the collection at `hash` if memory or the store has it.
+    async fn known_collection(&self, hash: Hash) -> Option<CollectionSource> {
         let cached = self
             .0
             .collections
@@ -638,13 +640,40 @@ impl Gateway {
             && source.usable()
         {
             debug!(%hash, "reusing cached collection");
-            return Ok(source);
+            return Some(source);
         }
-        if let Some(source) = self.local_collection(hash).await {
-            return Ok(source);
+        self.local_collection(hash).await
+    }
+
+    /// Returns what keeping `hash` pins, and the connection that read it.
+    ///
+    /// Only a root that was read and is no collection is kept raw. A root that
+    /// cannot be read fails: kept raw, a collection would never work offline.
+    async fn keep_content(
+        &self,
+        local: &local::Local,
+        hash: Hash,
+    ) -> Result<(HashAndFormat, Option<Connection>), KeepError> {
+        if let Some(source) = self.known_collection(hash).await {
+            return Ok((HashAndFormat::hash_seq(hash), source.connection));
         }
-        let connection = self.connection(hash).await?;
-        self.collection_on_connection(hash, connection).await
+        if local.has_raw(hash).await {
+            return Ok((HashAndFormat::raw(hash), None));
+        }
+        let connection = self
+            .connection(hash)
+            .await
+            .map_err(local::keep_fetch_failed)?;
+        match self
+            .collection_on_connection(hash, connection.clone())
+            .await
+        {
+            Ok(source) => Ok((HashAndFormat::hash_seq(hash), source.connection)),
+            Err(HttpError(StatusCode::UNPROCESSABLE_ENTITY, _)) => {
+                Ok((HashAndFormat::raw(hash), Some(connection)))
+            }
+            Err(error) => Err(local::keep_fetch_failed(error)),
+        }
     }
 
     /// Returns the collection at `hash` from the store, if it is there.

@@ -8,7 +8,7 @@ use std::{
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
 use iroh_blobs::{BlobsProtocol, format::collection::Collection, store::mem::MemStore};
 use iroh_blobs_cache::{BlobCache, CacheConfig};
-use iroh_link_gateway::Gateway;
+use iroh_link_gateway::{Gateway, KeptKind};
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver};
 use n0_mainline::Dht;
 use reqwest::{Client, StatusCode, header};
@@ -18,6 +18,8 @@ use udp_addr_index::{Limits, Server};
 const BIG: usize = 6 * 1024 * 1024 + 123;
 /// A file that is only partly fetched.
 const PART: usize = 100 * 1024;
+/// A blob kept on its own. No multiple of 32 bytes, so no hash sequence.
+const RAW: usize = 50 * 1024 + 1;
 
 #[tokio::test]
 async fn stored_content_is_served_without_a_provider() {
@@ -61,6 +63,28 @@ async fn run() {
     .store(&provider_store)
     .await
     .unwrap();
+    // Kept for offline use: a site, of which only the page is served first,
+    // and one blob, of which only a range is served first.
+    let extra: Vec<u8> = big[..PART].iter().map(|byte| byte ^ 0x55).collect();
+    let extra_page = provider_store
+        .blobs()
+        .add_bytes(b"<p>kept</p>".to_vec())
+        .await
+        .unwrap();
+    let extra_file = provider_store
+        .blobs()
+        .add_bytes(extra.clone())
+        .await
+        .unwrap();
+    let kept_site = Collection::from_iter([
+        ("index.html", extra_page.hash),
+        ("extra.bin", extra_file.hash),
+    ])
+    .store(&provider_store)
+    .await
+    .unwrap();
+    let raw: Vec<u8> = big[PART..PART + RAW].to_vec();
+    let kept_raw = provider_store.blobs().add_bytes(raw.clone()).await.unwrap();
     let provider = Endpoint::builder(presets::Minimal)
         .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
         .unwrap()
@@ -100,12 +124,12 @@ async fn run() {
     let id = z32::encode(provider.id().as_bytes());
 
     // Online: a range first, then the whole file, which only needs the rest.
-    let base = serve(Gateway::with_cache(
+    let gateway = Gateway::with_cache(
         client_endpoint.clone(),
         Some(resolver.clone()),
         cache.clone(),
-    ))
-    .await;
+    );
+    let base = serve(gateway.clone()).await;
     let res = client
         .get(format!("{base}/blake3/{hash}/?provider={id}"))
         .send()
@@ -147,6 +171,39 @@ async fn run() {
     let usage = cache.evict().await.unwrap();
     assert_eq!(usage.blobs, 5, "{usage:?}");
 
+    // Keeping fetches what the store lacks, and pins it.
+    let site_hash = z32::encode(kept_site.hash().as_bytes());
+    let raw_hash = z32::encode(kept_raw.hash.as_bytes());
+    let res = client
+        .get(format!("{base}/blake3/{site_hash}/?provider={id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.bytes().await.unwrap().as_ref(), b"<p>kept</p>");
+    let res = client
+        .get(format!("{base}/blake3/{raw_hash}?provider={id}"))
+        .header(header::RANGE, "bytes=0-99")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.bytes().await.unwrap().as_ref(), &raw[..100]);
+    let site = gateway
+        .keep("site", kept_site.hash(), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(site.kind, KeptKind::Collection);
+    assert!(site.complete, "{site:?}");
+    let mut last = None;
+    let blob = gateway
+        .keep("blob", kept_raw.hash, |progress| last = Some(progress))
+        .await
+        .unwrap();
+    assert_eq!(blob.kind, KeptKind::Blob);
+    assert!(blob.complete, "{blob:?}");
+    assert_eq!(blob.bytes, RAW as u64);
+    let last = last.expect("no progress");
+    assert_eq!((last.have, last.total), (RAW as u64, Some(RAW as u64)));
+
     // Offline: the provider is gone, and a new gateway has no memory of it.
     provider_router.shutdown().await.unwrap();
     provider.close().await;
@@ -184,6 +241,38 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    // Kept content is all there, and a complete blob is kept again offline.
+    let res = client
+        .get(format!("{base}/blake3/{site_hash}/extra.bin"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.bytes().await.unwrap().as_ref(), extra.as_slice());
+    let res = client
+        .get(format!("{base}/blake3/{raw_hash}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.bytes().await.unwrap().as_ref(), raw.as_slice());
+    let again = gateway.keep("blob", kept_raw.hash, |_| {}).await.unwrap();
+    assert_eq!((again.kind, again.complete), (KeptKind::Blob, true));
+    let mut kept = gateway.kept().await.unwrap();
+    kept.sort_by(|a, b| a.name.cmp(&b.name));
+    let kept: Vec<_> = kept
+        .iter()
+        .map(|kept| (kept.name.as_str(), kept.kind, kept.complete))
+        .collect();
+    assert_eq!(
+        kept,
+        [
+            ("blob", KeptKind::Blob, true),
+            ("site", KeptKind::Collection, true),
+        ]
+    );
+    gateway.unkeep("blob").await.unwrap();
+    assert_eq!(gateway.kept().await.unwrap().len(), 1);
 
     // Before any network: no resolver yet, and the stored site still loads.
     let base = serve(Gateway::with_cache(

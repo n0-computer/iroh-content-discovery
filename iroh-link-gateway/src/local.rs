@@ -95,6 +95,16 @@ impl Local {
         Some((size, prefix))
     }
 
+    /// Returns whether the store has all of `hash`, and it is no hash sequence.
+    ///
+    /// A hash sequence is a multiple of 32 bytes long, so other sizes are raw.
+    pub(crate) async fn has_raw(&self, hash: Hash) -> bool {
+        match self.store.observe(hash).await {
+            Ok(bitfield) => bitfield.is_complete() && bitfield.size() % 32 != 0,
+            Err(_) => false,
+        }
+    }
+
     /// Returns the collection at `hash` if it is in the store.
     pub(crate) async fn collection(&self, hash: Hash) -> Option<Collection> {
         if !self.store.observe(hash).await.ok()?.is_complete() {
@@ -292,8 +302,10 @@ impl Local {
         Ok(kept)
     }
 
-    /// Returns the size of `content` in bytes, root and children, if every
-    /// size is known or can be fetched over `connection`.
+    /// Returns the size of `content` in bytes, root and children.
+    ///
+    /// Returns `None` unless every size is known or can be fetched over
+    /// `connection`.
     async fn total(
         &self,
         gateway: &Gateway,
@@ -317,8 +329,10 @@ impl Local {
         Some(total)
     }
 
-    /// Removes the pin `name`. Its blobs go with the next garbage
-    /// collection, unless they are cached or pinned otherwise.
+    /// Removes the pin `name`.
+    ///
+    /// Its blobs go with the next garbage collection, unless they are cached
+    /// or pinned otherwise.
     pub(crate) async fn unkeep(&self, name: &str) -> Result<(), KeepError> {
         self.cache.unpin(name).await.map_err(keep_store_failed)
     }
@@ -344,7 +358,10 @@ impl Local {
         Ok(Kept {
             name,
             hash: content.hash,
-            collection: content.format == BlobFormat::HashSeq,
+            kind: match content.format {
+                BlobFormat::Raw => KeptKind::Blob,
+                BlobFormat::HashSeq => KeptKind::Collection,
+            },
             bytes: local.local_bytes(),
             complete: local.is_complete(),
         })
@@ -369,12 +386,22 @@ pub struct Kept {
     pub name: String,
     /// Its root.
     pub hash: Hash,
-    /// Whether it is a collection, kept with all its files.
-    pub collection: bool,
+    /// Whether it is one blob or a collection with all its files.
+    pub kind: KeptKind,
     /// Bytes of it in the store.
     pub bytes: u64,
     /// Whether all of it is in the store.
     pub complete: bool,
+}
+
+/// What a pin of [`Gateway::keep`] keeps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum KeptKind {
+    /// One blob.
+    Blob,
+    /// A collection, with all its files.
+    Collection,
 }
 
 /// Failure of [`Gateway::keep`], [`Gateway::unkeep`] or [`Gateway::kept`].
