@@ -169,7 +169,7 @@ async fn run() {
 
     // Served blobs are cached: the collection root, its names, the files.
     let usage = cache.evict().await.unwrap();
-    assert_eq!(usage.blobs, 5, "{usage:?}");
+    assert_eq!(usage.entries, 5, "{usage:?}");
 
     // Keeping fetches what the store lacks, and pins it.
     let site_hash = z32::encode(kept_site.hash().as_bytes());

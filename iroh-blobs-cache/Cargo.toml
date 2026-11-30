@@ -17,13 +17,14 @@ iroh-blobs.workspace = true
 n0-error.workspace = true
 n0-future.workspace = true
 postcard.workspace = true
+redb = "4"
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
 tempfile = "3"
-tokio = { workspace = true, features = ["full", "test-util"] }
+tokio = { workspace = true, features = ["full"] }
 
 [lints]
 workspace = true

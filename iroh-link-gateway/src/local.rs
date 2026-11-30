@@ -66,9 +66,7 @@ impl Local {
 
     /// Records a use of `hash`, so the cache keeps it over older blobs.
     async fn touch(&self, hash: Hash) {
-        if let Err(error) = self.cache.touch(hash).await {
-            warn!(%error, %hash, "cannot record blob use");
-        }
+        self.cache.touch(hash, None);
     }
 
     /// Returns the verified size of `hash` if the store can prove it.
@@ -160,7 +158,7 @@ impl Local {
     ) -> Result<impl Stream<Item = std::io::Result<Bytes>> + Send, HttpError> {
         // Keeps a partial download through garbage collection, and the blob
         // out of eviction while it is read.
-        let pin = self.cache.temp_pin(hash).await.map_err(store_failed)?;
+        let pin = self.cache.temp_protect(hash);
         self.touch(hash).await;
         let mut fetcher = Fetcher {
             store: self.store.clone(),
@@ -290,8 +288,9 @@ impl Local {
                 }
             }
         }
-        self.cache
-            .pin(name, content)
+        self.store
+            .tags()
+            .set(pin_tag(name), content)
             .await
             .map_err(keep_store_failed)?;
         let kept = self.kept(name.to_owned(), content).await?;
@@ -334,12 +333,30 @@ impl Local {
     /// Its blobs go with the next garbage collection, unless they are cached
     /// or pinned otherwise.
     pub(crate) async fn unkeep(&self, name: &str) -> Result<(), KeepError> {
-        self.cache.unpin(name).await.map_err(keep_store_failed)
+        self.store
+            .tags()
+            .delete(pin_tag(name))
+            .await
+            .map_err(keep_store_failed)?;
+        Ok(())
     }
 
     /// Returns every pin, with how much of it is in the store.
     pub(crate) async fn kept_all(&self) -> Result<Vec<Kept>, KeepError> {
-        let pins = self.cache.pins().await.map_err(keep_store_failed)?;
+        let mut tags = self
+            .store
+            .tags()
+            .list_prefix(PIN_PREFIX)
+            .await
+            .map_err(keep_store_failed)?;
+        let mut pins = Vec::new();
+        while let Some(tag) = tags.next().await {
+            let tag = tag.map_err(keep_store_failed)?;
+            let name = String::from_utf8_lossy(tag.name.as_ref());
+            if let Some(name) = name.strip_prefix(PIN_PREFIX) {
+                pins.push((name.to_owned(), tag.hash_and_format()));
+            }
+        }
         let mut kept = Vec::with_capacity(pins.len());
         for (name, content) in pins {
             kept.push(self.kept(name, content).await?);
@@ -428,6 +445,14 @@ pub enum KeepError {
 /// Turns the answer to a request into a [`KeepError`].
 pub(crate) fn keep_fetch_failed(error: HttpError) -> KeepError {
     e!(KeepError::Fetch { reason: error.1 })
+}
+
+/// Tag prefix of kept content.
+const PIN_PREFIX: &str = "pin/";
+
+/// Returns the tag of the kept content `name`.
+fn pin_tag(name: &str) -> String {
+    format!("{PIN_PREFIX}{name}")
 }
 
 /// Turns a failure of the store into a [`KeepError`].

@@ -1,0 +1,493 @@
+//! The state of a cache in memory.
+//!
+//! Every change happens under one lock and without an await, so a dropped
+//! future cannot leave the state half changed.
+
+use std::{
+    collections::{HashMap, HashSet, hash_map},
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+
+use iroh_blobs::{Hash, HashAndFormat, store::ProtectOutcome};
+
+use crate::Usage;
+
+/// Group id of an entry that no use named a group for.
+pub(crate) const NO_GROUP: u32 = 0;
+
+/// A blob in the cache.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Entry {
+    /// Last use, in milliseconds since the Unix epoch.
+    pub(crate) last_used_ms: u64,
+    /// Number of uses, up to 255.
+    pub(crate) uses: u8,
+    /// Group of the last use that named one, or [`NO_GROUP`].
+    pub(crate) group: u32,
+    /// Bytes that evicting the entry frees, as the last pass measured them.
+    pub(crate) bytes: u64,
+    /// Bytes the blob takes in the store's database, if it is stored there.
+    ///
+    /// Known only for complete blobs, which do not change.
+    pub(crate) inline: Option<u64>,
+}
+
+impl Entry {
+    /// Returns an entry first used at `last_used_ms`.
+    pub(crate) fn new(last_used_ms: u64) -> Self {
+        Self {
+            last_used_ms,
+            uses: 1,
+            group: NO_GROUP,
+            bytes: 0,
+            inline: None,
+        }
+    }
+}
+
+/// Group names, interned to small ids.
+#[derive(Debug, Default)]
+pub(crate) struct Groups {
+    ids: HashMap<String, u32>,
+    names: HashMap<u32, String>,
+    /// The largest id in use, or [`NO_GROUP`].
+    last: u32,
+}
+
+impl Groups {
+    /// Adds a group read from disk.
+    pub(crate) fn insert(&mut self, id: u32, name: String) {
+        self.last = self.last.max(id);
+        self.ids.insert(name.clone(), id);
+        self.names.insert(id, name);
+    }
+
+    /// Returns the name of group `id`.
+    pub(crate) fn name(&self, id: u32) -> Option<&str> {
+        self.names.get(&id).map(String::as_str)
+    }
+
+    /// Returns the id of `name`, and whether it is new.
+    ///
+    /// Returns `None` once every id is taken. Ids are not reused until
+    /// [`Self::clear`], so that a removed group's entries do not move to
+    /// another group.
+    fn intern(&mut self, name: &str) -> Option<(u32, bool)> {
+        if let Some(id) = self.ids.get(name) {
+            return Some((*id, false));
+        }
+        let id = self.last.checked_add(1)?;
+        self.insert(id, name.to_owned());
+        Some((id, true))
+    }
+
+    /// Removes group `name`, and returns its id.
+    fn remove(&mut self, name: &str) -> Option<u32> {
+        let id = self.ids.remove(name)?;
+        self.names.remove(&id);
+        Some(id)
+    }
+
+    fn clear(&mut self) {
+        *self = Self::default();
+    }
+}
+
+/// What the store's named tags keep, as a pass last measured it.
+#[derive(Debug, Default)]
+pub(crate) struct Tagged {
+    /// The content the tags name.
+    pub(crate) roots: HashSet<HashAndFormat>,
+    /// Every tagged blob, with its size if it is complete.
+    ///
+    /// These are the roots and the children of hash sequence roots.
+    pub(crate) hashes: HashMap<Hash, Option<u64>>,
+    /// Whether every tagged blob was complete, so that the set cannot grow.
+    pub(crate) complete: bool,
+    /// When the tags were measured, or `None` before the first time.
+    pub(crate) measured_at: Option<Instant>,
+}
+
+/// A blob that eviction released, and garbage collection has not deleted yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Reclaim {
+    /// Bytes deleting it frees.
+    pub(crate) bytes: u64,
+    /// Garbage collection runs that started their sweep since the release.
+    pub(crate) gc_runs: u8,
+}
+
+/// Changes not yet written to the state database.
+#[derive(Debug, Default)]
+pub(crate) struct Changes {
+    pub(crate) entries: HashSet<Hash>,
+    pub(crate) groups: HashSet<u32>,
+    /// Whether every entry and group was removed before the changes above.
+    pub(crate) cleared: bool,
+}
+
+/// One write to the state database.
+#[derive(Debug, Default)]
+pub(crate) struct Batch {
+    pub(crate) cleared: bool,
+    /// Entries to write, or to remove if `None`.
+    pub(crate) entries: Vec<(Hash, Option<Entry>)>,
+    /// Groups to write, or to remove if `None`.
+    pub(crate) groups: Vec<(u32, Option<String>)>,
+}
+
+impl Batch {
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.cleared && self.entries.is_empty() && self.groups.is_empty()
+    }
+}
+
+/// The state of a cache, behind one lock.
+#[derive(Debug, Default)]
+pub(crate) struct State {
+    /// Whether the entries are loaded, so that garbage collection may run.
+    pub(crate) loaded: bool,
+    pub(crate) entries: HashMap<Hash, Entry>,
+    pub(crate) groups: Groups,
+    /// Number of temp protections per blob.
+    pub(crate) temp_protected: HashMap<Hash, usize>,
+    pub(crate) tagged: Tagged,
+    pub(crate) reclaiming: HashMap<Hash, Reclaim>,
+    pub(crate) changes: Changes,
+    /// The time of the last use, which every use moves forward.
+    clock_ms: u64,
+    /// The state after the last pass, kept up to date by removals.
+    pub(crate) usage: Usage,
+    /// When garbage collection last started a sweep.
+    pub(crate) last_gc: Option<Instant>,
+}
+
+impl State {
+    /// Takes the entries and groups read from disk.
+    ///
+    /// `changed` lists the entries that are not on disk yet.
+    pub(crate) fn load(
+        &mut self,
+        entries: HashMap<Hash, Entry>,
+        groups: Vec<(u32, String)>,
+        changed: impl IntoIterator<Item = Hash>,
+    ) {
+        self.clock_ms = entries
+            .values()
+            .map(|entry| entry.last_used_ms)
+            .max()
+            .unwrap_or(0);
+        self.entries = entries;
+        for (id, name) in groups {
+            self.groups.insert(id, name);
+        }
+        self.changes.entries.extend(changed);
+        self.loaded = true;
+    }
+
+    /// Records a use of `hash` under `group`, adding an entry if there is none.
+    pub(crate) fn touch(&mut self, hash: Hash, group: Option<&str>) {
+        // Strictly increasing, so that uses keep their order even within one
+        // millisecond or when the clock steps back. Wall clock time, since
+        // the order has to survive restarts.
+        self.clock_ms = now_ms().max(self.clock_ms + 1);
+        let group = group.and_then(|name| {
+            let (id, new) = self.groups.intern(name)?;
+            if new {
+                self.changes.groups.insert(id);
+            }
+            Some(id)
+        });
+        match self.entries.entry(hash) {
+            hash_map::Entry::Occupied(mut occupied) => {
+                let entry = occupied.get_mut();
+                entry.last_used_ms = self.clock_ms;
+                entry.uses = entry.uses.saturating_add(1);
+                if let Some(group) = group {
+                    entry.group = group;
+                }
+            }
+            hash_map::Entry::Vacant(vacant) => {
+                let mut entry = Entry::new(self.clock_ms);
+                entry.group = group.unwrap_or(NO_GROUP);
+                vacant.insert(entry);
+                self.usage.entries += 1;
+                // Back in the cache, so garbage collection keeps it.
+                if let Some(reclaim) = self.reclaiming.remove(&hash) {
+                    self.usage.reclaiming = self.usage.reclaiming.saturating_sub(reclaim.bytes);
+                }
+            }
+        }
+        self.changes.entries.insert(hash);
+    }
+
+    /// Counts a new temp protection of `hash`.
+    pub(crate) fn add_temp_protection(&mut self, hash: Hash) {
+        *self.temp_protected.entry(hash).or_default() += 1;
+    }
+
+    /// Counts a temp protection of `hash` as gone.
+    pub(crate) fn remove_temp_protection(&mut self, hash: Hash) {
+        if let hash_map::Entry::Occupied(mut count) = self.temp_protected.entry(hash) {
+            *count.get_mut() -= 1;
+            if *count.get() == 0 {
+                count.remove();
+            }
+        }
+    }
+
+    /// Returns whether eviction leaves `hash` alone: tagged or temp-protected.
+    pub(crate) fn is_protected(&self, hash: &Hash) -> bool {
+        self.tagged.hashes.contains_key(hash) || self.temp_protected.contains_key(hash)
+    }
+
+    /// Removes the entry of `hash`, and returns it.
+    ///
+    /// Unless something else holds the blob, it then waits for garbage
+    /// collection, and counts as reclaiming.
+    pub(crate) fn remove(&mut self, hash: Hash) -> Option<Entry> {
+        let entry = self.entries.remove(&hash)?;
+        self.changes.entries.insert(hash);
+        self.usage.entries = self.usage.entries.saturating_sub(1);
+        if !self.is_protected(&hash) {
+            self.usage.cached = self.usage.cached.saturating_sub(entry.bytes);
+            self.usage.reclaiming += entry.bytes;
+            self.reclaiming.insert(
+                hash,
+                Reclaim {
+                    bytes: entry.bytes,
+                    gc_runs: 0,
+                },
+            );
+        }
+        Some(entry)
+    }
+
+    /// Removes the entries whose last use was in group `name`, and the group.
+    ///
+    /// Returns the bytes the removed entries counted as cached.
+    pub(crate) fn forget(&mut self, name: &str) -> u64 {
+        let Some(id) = self.groups.remove(name) else {
+            return 0;
+        };
+        self.changes.groups.insert(id);
+        let hashes: Vec<Hash> = self
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.group == id)
+            .map(|(hash, _)| *hash)
+            .collect();
+        let mut bytes = 0;
+        for hash in hashes {
+            if let Some(entry) = self.remove(hash)
+                && !self.is_protected(&hash)
+            {
+                bytes += entry.bytes;
+            }
+        }
+        bytes
+    }
+
+    /// Removes every entry and group.
+    pub(crate) fn clear(&mut self) {
+        let hashes: Vec<Hash> = self.entries.keys().copied().collect();
+        for hash in hashes {
+            self.remove(hash);
+        }
+        self.groups.clear();
+        self.changes = Changes {
+            cleared: true,
+            ..Changes::default()
+        };
+        self.usage.cached = 0;
+    }
+
+    /// Adds what the cache holds to the live set of a garbage collection run.
+    ///
+    /// This is the store's protect callback. It runs after the mark phase,
+    /// right before the sweep, so it also tells the cache that a sweep starts.
+    pub(crate) fn protect(&mut self, live: &mut HashSet<Hash>) -> ProtectOutcome {
+        if !self.loaded {
+            // Without the entries, the sweep would delete the whole cache.
+            return ProtectOutcome::Abort;
+        }
+        live.extend(self.entries.keys());
+        live.extend(self.temp_protected.keys());
+        for reclaim in self.reclaiming.values_mut() {
+            reclaim.gc_runs = reclaim.gc_runs.saturating_add(1);
+        }
+        self.last_gc = Some(Instant::now());
+        ProtectOutcome::Continue
+    }
+
+    /// Takes the changes since the last write.
+    pub(crate) fn take_changes(&mut self) -> Batch {
+        let changes = std::mem::take(&mut self.changes);
+        Batch {
+            cleared: changes.cleared,
+            entries: changes
+                .entries
+                .into_iter()
+                .map(|hash| (hash, self.entries.get(&hash).copied()))
+                .collect(),
+            groups: changes
+                .groups
+                .into_iter()
+                .map(|id| (id, self.groups.name(id).map(str::to_owned)))
+                .collect(),
+        }
+    }
+
+    /// Marks the changes of a batch that could not be written as not written.
+    ///
+    /// The next write takes their values from the state as it is then.
+    pub(crate) fn restore_changes(&mut self, batch: Batch) {
+        self.changes.cleared |= batch.cleared;
+        self.changes
+            .entries
+            .extend(batch.entries.into_iter().map(|(hash, _)| hash));
+        self.changes
+            .groups
+            .extend(batch.groups.into_iter().map(|(id, _)| id));
+    }
+}
+
+/// Returns the time in milliseconds since the Unix epoch.
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hash(seed: u8) -> Hash {
+        Hash::new([seed])
+    }
+
+    fn loaded() -> State {
+        let mut state = State::default();
+        state.load(HashMap::new(), Vec::new(), []);
+        state
+    }
+
+    #[test]
+    fn uses_keep_their_order_within_one_millisecond() {
+        let mut state = loaded();
+        for seed in 0..100 {
+            state.touch(hash(seed), None);
+        }
+        let mut order: Vec<(u64, u8)> = (0..100)
+            .map(|seed| (state.entries[&hash(seed)].last_used_ms, seed))
+            .collect();
+        order.sort_unstable();
+        let seeds: Vec<u8> = order.into_iter().map(|(_, seed)| seed).collect();
+        assert_eq!(seeds, (0..100).collect::<Vec<u8>>());
+    }
+
+    #[test]
+    fn gc_is_aborted_before_the_entries_are_loaded() {
+        let mut state = State::default();
+        state.temp_protected.insert(hash(1), 1);
+        let mut live = HashSet::new();
+        assert!(matches!(state.protect(&mut live), ProtectOutcome::Abort));
+    }
+
+    #[test]
+    fn gc_protects_entries_and_temp_protections() {
+        let mut state = loaded();
+        state.touch(hash(1), None);
+        state.add_temp_protection(hash(2));
+        let mut live = HashSet::new();
+        assert!(matches!(state.protect(&mut live), ProtectOutcome::Continue));
+        assert_eq!(live, HashSet::from([hash(1), hash(2)]));
+        state.remove_temp_protection(hash(2));
+        let mut live = HashSet::new();
+        state.protect(&mut live);
+        assert_eq!(live, HashSet::from([hash(1)]));
+    }
+
+    #[test]
+    fn a_removed_entry_is_reclaiming_until_used_again() {
+        let mut state = loaded();
+        state.touch(hash(1), None);
+        state.entries.get_mut(&hash(1)).unwrap().bytes = 100;
+        state.usage.cached = 100;
+        state.remove(hash(1));
+        assert_eq!(state.usage.reclaiming, 100);
+        assert_eq!(state.usage.cached, 0);
+        state.touch(hash(1), None);
+        assert_eq!(state.usage.reclaiming, 0);
+        assert!(state.reclaiming.is_empty());
+    }
+
+    #[test]
+    fn a_protected_entry_is_not_reclaiming_when_removed() {
+        let mut state = loaded();
+        state.touch(hash(1), None);
+        state.add_temp_protection(hash(1));
+        state.remove(hash(1));
+        assert!(state.reclaiming.is_empty());
+    }
+
+    #[test]
+    fn groups_are_interned_once() {
+        let mut state = loaded();
+        state.touch(hash(1), Some("a"));
+        state.touch(hash(2), Some("a"));
+        state.touch(hash(3), Some("b"));
+        state.touch(hash(3), None);
+        let a = state.entries[&hash(1)].group;
+        assert_ne!(a, NO_GROUP);
+        assert_eq!(state.entries[&hash(2)].group, a);
+        let b = state.entries[&hash(3)].group;
+        assert_ne!(b, a);
+        assert_eq!(state.groups.name(b), Some("b"));
+        let batch = state.take_changes();
+        assert_eq!(batch.groups.len(), 2);
+        assert_eq!(batch.entries.len(), 3);
+    }
+
+    #[test]
+    fn forget_removes_the_entries_last_used_in_a_group() {
+        let mut state = loaded();
+        state.touch(hash(1), Some("a"));
+        state.touch(hash(2), Some("a"));
+        state.touch(hash(2), Some("b"));
+        state.touch(hash(3), None);
+        state.forget("a");
+        assert_eq!(state.entries.len(), 2);
+        assert!(!state.entries.contains_key(&hash(1)));
+        assert_eq!(state.forget("a"), 0);
+        let batch = state.take_changes();
+        assert!(batch.groups.contains(&(1, None)));
+    }
+
+    #[test]
+    fn failed_writes_are_written_again() {
+        let mut state = loaded();
+        state.touch(hash(1), Some("a"));
+        let batch = state.take_changes();
+        assert!(state.take_changes().is_empty());
+        state.restore_changes(batch);
+        let batch = state.take_changes();
+        assert_eq!(batch.entries.len(), 1);
+        assert_eq!(batch.groups.len(), 1);
+    }
+
+    #[test]
+    fn clear_removes_entries_and_groups() {
+        let mut state = loaded();
+        state.touch(hash(1), Some("a"));
+        state.clear();
+        assert!(state.entries.is_empty());
+        assert_eq!(state.groups.name(1), None);
+        let batch = state.take_changes();
+        assert!(batch.cleared);
+        assert!(batch.entries.is_empty());
+        assert!(state.reclaiming.contains_key(&hash(1)));
+    }
+}
