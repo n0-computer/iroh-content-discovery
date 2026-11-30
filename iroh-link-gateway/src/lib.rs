@@ -327,6 +327,8 @@ impl Gateway {
                         header::ETAG,
                     ]),
             )
+            // Outside the CORS layer, to remove what it adds.
+            .layer(from_fn(without_cors_for_private))
             .layer(axum::middleware::from_fn(log_request))
     }
 
@@ -702,7 +704,28 @@ impl Gateway {
 }
 
 async fn cache_page(State(gateway): State<Gateway>, headers: HeaderMap) -> Response {
-    debug_page::cache(&gateway, &headers)
+    let mut response = debug_page::cache(&gateway, &headers);
+    response.extensions_mut().insert(Private);
+    response
+}
+
+/// Marks a response that pages of other origins must not read.
+#[derive(Debug, Clone, Copy)]
+struct Private;
+
+/// Removes the CORS headers from responses marked [`Private`].
+///
+/// Without them a browser does not let a page of another origin read the
+/// response, whatever headers the request had.
+async fn without_cors_for_private(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if response.extensions().get::<Private>().is_some() {
+        let headers = response.headers_mut();
+        headers.remove(header::ACCESS_CONTROL_ALLOW_ORIGIN);
+        headers.remove(header::ACCESS_CONTROL_EXPOSE_HEADERS);
+        headers.remove(header::ACCESS_CONTROL_ALLOW_CREDENTIALS);
+    }
+    response
 }
 
 async fn log_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {

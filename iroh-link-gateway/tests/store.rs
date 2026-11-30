@@ -81,8 +81,18 @@ async fn served_content_is_cached_and_served_offline() {
         assert_eq!(sites[0].site, Site::Content(site));
         assert!(sites[0].last_used.is_some(), "{sites:?}");
         // The cache page lists the site, but not to a page that asks.
-        let page = get(&format!("{base}/debug/cache")).await;
-        assert!(String::from_utf8_lossy(&page).contains(&hash));
+        let res = client()
+            .get(format!("{base}/debug/cache"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        // Without CORS headers, no other origin can read it.
+        assert!(
+            !res.headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        assert!(String::from_utf8_lossy(&res.bytes().await.unwrap()).contains(&hash));
         let res = client()
             .get(format!("{base}/debug/cache"))
             .header(header::ORIGIN, "http://example.blake3.localhost")

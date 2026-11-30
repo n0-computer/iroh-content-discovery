@@ -612,7 +612,9 @@ where
 ///
 /// A request with an `Origin` header, or one that a browser marks as sent
 /// from a site, gets 403: pages the gateway serves could otherwise read
-/// which sites the user visited. Typing the URL sends neither.
+/// which sites the user visited. Typing the URL sends neither. The response
+/// also has no CORS headers, so a page cannot read it if a client sends
+/// neither header.
 pub(crate) fn cache(gateway: &Gateway, headers: &HeaderMap) -> Response {
     let from_page = headers.contains_key(header::ORIGIN)
         || headers
