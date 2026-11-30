@@ -17,8 +17,6 @@ use crate::{GroupUsage, Stats, Usage};
 pub(crate) const PREFIX: &str = "cache/";
 /// The first tag name after every name that starts with [`PREFIX`].
 pub(crate) const PREFIX_END: &str = "cache0";
-/// Group id of the membership of a blob used without a group.
-const NO_GROUP: u32 = 0;
 /// Number of evicted hashes kept to count refetches, 128 KiB.
 const EVICTED_RING: usize = 4096;
 
@@ -79,10 +77,10 @@ fn unescape(group: &str) -> Result<String, ()> {
 }
 
 /// A group that a blob was used in, and so has a membership tag for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Membership {
-    /// The group id, or [`NO_GROUP`].
-    pub(crate) group: u32,
+    /// The group, or `None` for a use without a group.
+    pub(crate) group: Option<String>,
     /// Last use in this group, in milliseconds since the Unix epoch.
     pub(crate) last_used_ms: u64,
 }
@@ -107,7 +105,7 @@ pub(crate) struct Entry {
 }
 
 impl Entry {
-    fn new(last_used_ms: u64, groups: impl IntoIterator<Item = u32>) -> Self {
+    fn new(last_used_ms: u64, groups: impl IntoIterator<Item = Option<String>>) -> Self {
         Self {
             last_used_ms,
             uses: 1,
@@ -124,40 +122,12 @@ impl Entry {
         }
     }
 
-    fn membership(&mut self, group: u32) -> Option<&mut Membership> {
-        self.groups.iter_mut().find(|m| m.group == group)
+    fn membership(&mut self, group: Option<&str>) -> Option<&mut Membership> {
+        self.groups.iter_mut().find(|m| m.group.as_deref() == group)
     }
 
-    fn has(&self, group: u32) -> bool {
-        self.groups.iter().any(|m| m.group == group)
-    }
-}
-
-/// Group names, interned to small ids.
-#[derive(Debug, Default)]
-pub(crate) struct Groups {
-    ids: HashMap<String, u32>,
-    names: HashMap<u32, String>,
-    /// The largest id given out. Ids are not reused until a clear, so a
-    /// removed group's entries do not move to another group.
-    last: u32,
-}
-
-impl Groups {
-    /// Returns the name of group `id`, or `None` for [`NO_GROUP`].
-    fn name(&self, id: u32) -> Option<&str> {
-        self.names.get(&id).map(String::as_str)
-    }
-
-    /// Returns the id of `name`, and gives it one if it has none.
-    fn intern(&mut self, name: &str) -> u32 {
-        if let Some(id) = self.ids.get(name) {
-            return *id;
-        }
-        self.last += 1;
-        self.ids.insert(name.to_owned(), self.last);
-        self.names.insert(self.last, name.to_owned());
-        self.last
+    fn has(&self, group: Option<&str>) -> bool {
+        self.groups.iter().any(|m| m.group.as_deref() == group)
     }
 }
 
@@ -270,7 +240,6 @@ pub(crate) type Observed = HashMap<Hash, Vec<Option<String>>>;
 #[derive(Debug, Default)]
 pub(crate) struct State {
     pub(crate) entries: HashMap<Hash, Entry>,
-    groups: Groups,
     /// Number of temp protections per blob.
     pub(crate) temp_protected: HashMap<Hash, usize>,
     pub(crate) tagged: Tagged,
@@ -292,9 +261,7 @@ impl State {
     /// may be one of them: a touch returns only once its tag is in the store.
     pub(crate) fn touch_existing(&mut self, hash: Hash, group: Option<&str>) -> bool {
         let known = self.ops.is_empty()
-            && self.entries.get(&hash).is_some_and(|entry| {
-                group.is_none_or(|name| self.groups.ids.get(name).is_some_and(|id| entry.has(*id)))
-            });
+            && (self.entries.get(&hash)).is_some_and(|entry| group.is_none() || entry.has(group));
         if known {
             self.touch(hash, group);
         }
@@ -311,26 +278,27 @@ impl State {
         // the order survives restarts.
         let now = now_ms().max(self.clock_ms + 1);
         self.clock_ms = now;
-        let group = group.map(|name| self.groups.intern(name));
-        let added = match self.entries.entry(hash) {
+        match self.entries.entry(hash) {
             hash_map::Entry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
                 entry.last_used_ms = now;
                 entry.uses = entry.uses.saturating_add(1);
-                let Some(id) = group else { return };
-                if let Some(membership) = entry.membership(id) {
+                if group.is_none() {
+                    return;
+                }
+                if let Some(membership) = entry.membership(group) {
                     membership.last_used_ms = now;
                     return;
                 }
+                let group = group.map(str::to_owned);
+                let last_used_ms = now;
                 entry.groups.push(Membership {
-                    group: id,
-                    last_used_ms: now,
+                    group,
+                    last_used_ms,
                 });
-                id
             }
             hash_map::Entry::Vacant(vacant) => {
-                let id = group.unwrap_or(NO_GROUP);
-                vacant.insert(Entry::new(now, [id]));
+                vacant.insert(Entry::new(now, [group.map(str::to_owned)]));
                 self.usage.entries += 1;
                 if self.evicted.take(&hash) {
                     self.stats.refetched += 1;
@@ -338,11 +306,9 @@ impl State {
                 if let Some(reclaim) = self.reclaiming.remove(&hash) {
                     self.usage.reclaiming = self.usage.reclaiming.saturating_sub(reclaim.bytes);
                 }
-                id
             }
-        };
-        let name = tag_name(self.groups.name(added), hash);
-        self.ops.push_back(TagOp::Set(name, hash));
+        }
+        self.ops.push_back(TagOp::Set(tag_name(group, hash), hash));
     }
 
     pub(crate) fn add_temp_protection(&mut self, hash: Hash) {
@@ -381,7 +347,7 @@ impl State {
     pub(crate) fn remove(&mut self, hash: Hash) -> Option<Entry> {
         let entry = self.drop_entry(hash)?;
         for membership in &entry.groups {
-            let name = tag_name(self.groups.name(membership.group), hash);
+            let name = tag_name(membership.group.as_deref(), hash);
             self.ops.push_back(TagOp::Delete(name));
         }
         Some(entry)
@@ -426,36 +392,21 @@ impl State {
         candidates
     }
 
-    /// Removes the groups that no entry is in anymore.
-    ///
-    /// Group names are a browsing history, so they do not outlast their entries.
-    pub(crate) fn drop_unused_groups(&mut self) {
-        let used: HashSet<u32> = self
-            .entries
-            .values()
-            .flat_map(|entry| entry.groups.iter().map(|m| m.group))
-            .collect();
-        self.groups.names.retain(|id, _| used.contains(id));
-        self.groups.ids.retain(|_, id| used.contains(id));
-    }
-
     /// Returns every group with its entries, bytes, and last use, most recent first.
     pub(crate) fn group_usages(&self) -> Vec<GroupUsage> {
-        let mut usages: HashMap<u32, GroupUsage> = HashMap::new();
+        let mut usages: HashMap<&str, GroupUsage> = HashMap::new();
         for entry in self.entries.values() {
             for membership in &entry.groups {
-                let Some(name) = self.groups.name(membership.group) else {
+                let Some(name) = membership.group.as_deref() else {
                     continue;
                 };
                 let last_used = UNIX_EPOCH + Duration::from_millis(membership.last_used_ms);
-                let usage = usages
-                    .entry(membership.group)
-                    .or_insert_with(|| GroupUsage {
-                        name: name.to_owned(),
-                        entries: 0,
-                        bytes: 0,
-                        last_used,
-                    });
+                let usage = usages.entry(name).or_insert_with(|| GroupUsage {
+                    name: name.to_owned(),
+                    entries: 0,
+                    bytes: 0,
+                    last_used,
+                });
                 usage.entries += 1;
                 usage.bytes += entry.bytes;
                 usage.last_used = usage.last_used.max(last_used);
@@ -470,18 +421,20 @@ impl State {
     ///
     /// Returns the bytes the removed entries counted as cached.
     pub(crate) fn forget(&mut self, name: &str) -> u64 {
-        let Some(id) = self.groups.ids.remove(name) else {
-            return 0;
-        };
-        self.groups.names.remove(&id);
-        self.ops.push_back(TagOp::DeletePrefix(group_prefix(name)));
+        let mut found = false;
         let mut emptied = Vec::new();
         for (hash, entry) in &mut self.entries {
-            entry.groups.retain(|m| m.group != id);
+            let before = entry.groups.len();
+            entry.groups.retain(|m| m.group.as_deref() != Some(name));
+            found |= entry.groups.len() != before;
             if entry.groups.is_empty() {
                 emptied.push(*hash);
             }
         }
+        if !found {
+            return 0;
+        }
+        self.ops.push_back(TagOp::DeletePrefix(group_prefix(name)));
         let mut bytes = 0;
         for hash in emptied {
             let protected = self.is_protected(&hash);
@@ -502,7 +455,6 @@ impl State {
         for hash in hashes {
             self.drop_entry(hash);
         }
-        self.groups = Groups::default();
         // Hashes of evicted content are a browsing history too.
         self.evicted = Evicted::default();
         self.usage.cached = 0;
@@ -515,22 +467,20 @@ impl State {
     /// one. Call it only while no tag change is queued or running. Returns
     /// the number of entries added and removed.
     pub(crate) fn reconcile(&mut self, observed: Observed) -> (usize, usize) {
-        let mut tagged: HashMap<Hash, HashSet<u32>> = HashMap::new();
+        let mut tagged: HashMap<Hash, HashSet<Option<String>>> = HashMap::new();
         for (hash, groups) in observed {
-            let ids = tagged.entry(hash).or_default();
-            for group in groups {
-                ids.insert(group.map_or(NO_GROUP, |name| self.groups.intern(&name)));
-            }
+            tagged.entry(hash).or_default().extend(groups);
         }
         let mut emptied = Vec::new();
         for (hash, entry) in &mut self.entries {
-            let ids = tagged.remove(hash).unwrap_or_default();
-            entry.groups.retain(|m| ids.contains(&m.group));
-            for id in ids {
-                if !entry.has(id) {
+            let groups = tagged.remove(hash).unwrap_or_default();
+            entry.groups.retain(|m| groups.contains(&m.group));
+            for group in groups {
+                if !entry.has(group.as_deref()) {
+                    let last_used_ms = 0;
                     entry.groups.push(Membership {
-                        group: id,
-                        last_used_ms: 0,
+                        group,
+                        last_used_ms,
                     });
                 }
             }
@@ -543,8 +493,8 @@ impl State {
             self.drop_entry(hash);
         }
         let added = tagged.len();
-        for (hash, ids) in tagged {
-            self.entries.insert(hash, Entry::new(0, ids));
+        for (hash, groups) in tagged {
+            self.entries.insert(hash, Entry::new(0, groups));
             self.usage.entries += 1;
         }
         (added, removed)
@@ -762,14 +712,8 @@ mod tests {
             .collect();
         assert_eq!(summary, vec![("b", 2, 25), ("a", 2, 30)]);
         // The last use of blob 2 in "a", not its later use in "b".
-        let a = state.groups.ids["a"];
-        let last = state
-            .entries
-            .get_mut(&hash(2))
-            .unwrap()
-            .membership(a)
-            .unwrap()
-            .last_used_ms;
+        let entry = state.entries.get_mut(&hash(2)).unwrap();
+        let last = entry.membership(Some("a")).unwrap().last_used_ms;
         assert_eq!(
             usages[1].last_used,
             UNIX_EPOCH + Duration::from_millis(last)

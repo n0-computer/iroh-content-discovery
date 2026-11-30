@@ -932,7 +932,6 @@ impl Inner {
     fn account(&self, disk: &Disk, temp_protected: u64) -> (Usage, u64) {
         let max_bytes = self.max_bytes.load(Ordering::Relaxed);
         let mut state = self.lock();
-        state.drop_unused_groups();
         let State {
             entries,
             temp_protected: protections,
