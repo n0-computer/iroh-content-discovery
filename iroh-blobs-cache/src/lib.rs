@@ -93,10 +93,7 @@ pub struct CacheConfig {
     /// Zero makes them always go first. One makes eviction least recently
     /// used first, without regard to the number of uses.
     pub probation_share: f64,
-    /// Interval of eviction passes when nothing asks for one sooner.
-    ///
-    /// Passes come further apart when they take long, so that they take at
-    /// most a tenth of the time.
+    /// Interval of eviction passes, longer if passes take more than a tenth of the time.
     pub eviction_interval: Duration,
     /// How often the order of use is saved, if [`Self::state_dir`] is set.
     pub save_interval: Duration,
@@ -172,10 +169,7 @@ impl CacheConfig {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Usage {
-    /// Bytes of cached content, which count against the limit.
-    ///
-    /// It is what evicting every entry would free. Entries of tagged or
-    /// temp-protected blobs do not count here.
+    /// Bytes of cached content, which count against the limit: what evicting every entry frees.
     pub cached: u64,
     /// Bytes of content that named tags keep.
     pub tagged: u64,
@@ -207,9 +201,7 @@ pub struct Stats {
     pub evicted: u64,
     /// Bytes that the entries in [`Self::evicted`] counted.
     pub evicted_bytes: u64,
-    /// Uses of one of the last 4096 evicted blobs.
-    ///
-    /// Many refetches mean that the limit is too small for what is used.
+    /// Uses of one of the last 4096 evicted blobs: many mean the limit is too small.
     pub refetched: u64,
 }
 
@@ -323,10 +315,7 @@ struct Inner {
     shut_down: AtomicBool,
 }
 
-/// Keeps a blob from garbage collection and eviction until dropped.
-///
-/// It holds an iroh-blobs temp tag. The blob does not count against the
-/// cache limit meanwhile.
+/// Keeps a blob from garbage collection and eviction with an iroh-blobs temp tag until dropped.
 #[must_use = "the blob is only protected while the TempProtection lives"]
 pub struct TempProtection {
     state: Arc<Mutex<State>>,
@@ -351,10 +340,8 @@ impl Drop for TempProtection {
 impl BlobCache {
     /// Creates a cache over `store`, and starts its eviction task.
     ///
-    /// Turn the store's garbage collection on, or evicted blobs stay. The
-    /// entries come from the membership tags in the store, and their order
-    /// from `cache-state` in [`CacheConfig::state_dir`]. Call it within a
-    /// Tokio runtime.
+    /// Turn the store's garbage collection on, or evicted blobs stay. Call it
+    /// within a Tokio runtime.
     ///
     /// # Errors
     ///
@@ -409,10 +396,8 @@ impl BlobCache {
     /// Records a use of `hash` in `group`, and adds an entry if it has none.
     ///
     /// Call it when a blob was stored or read, while a [`TempProtection`]
-    /// keeps it. `group` labels the entry, for example with the site the
-    /// blob was served for. A use without a group adds no group to an entry
-    /// that has one. Once this returns, the entry's tag is in the store, and
-    /// the protection may go.
+    /// keeps it. A use without a group adds no group to an entry that has
+    /// one. Once this returns, the entry's tag is in the store.
     ///
     /// # Errors
     ///
@@ -431,11 +416,9 @@ impl BlobCache {
 
     /// Keeps `hash` from garbage collection and eviction, without an entry.
     ///
-    /// The protection lasts while the returned [`TempProtection`] lives. Take
-    /// it before fetching a blob into the store, or garbage collection may
-    /// delete a partial download, and while reading one. Content that is
-    /// only temp-protected, such as a download, is deleted by garbage
-    /// collection after the protection is dropped.
+    /// Take it before fetching a blob into the store, or garbage collection
+    /// may delete a partial download, and while reading one. Content that
+    /// only a protection keeps goes with garbage collection after it.
     ///
     /// A blob that eviction released, and that is not deleted yet, can still
     /// be lost. iroh-blobs garbage collection lists the temp tags before the
@@ -662,11 +645,9 @@ impl Inner {
         self.flush_locked().await
     }
 
-    /// Applies the queued tag changes, in order. Hold `tag_writes` to call it.
+    /// Applies the queued tag changes in order, each one idempotent. Hold `tag_writes` to call it.
     ///
-    /// A change leaves the queue only once the store applied it, so a
-    /// dropped future or an error leaves it for the next flush. Every change
-    /// can be applied twice.
+    /// A change leaves the queue only once the store applied it.
     async fn flush_locked(&self) -> Result<(), CacheError> {
         loop {
             let Some(op) = self.lock().next_op() else {
@@ -895,10 +876,7 @@ impl Inner {
         Ok(())
     }
 
-    /// Counts cached, tagged and reclaiming bytes, and computes the limit.
-    ///
-    /// Returns the usage, and the bytes to release to get down to the low
-    /// water mark.
+    /// Returns the usage, with the limit, and the bytes to release to get to the low water mark.
     fn account(&self, disk: &Disk, temp_protected: u64) -> (Usage, u64) {
         let max_bytes = self.max_bytes.load(Ordering::Relaxed);
         let mut state = self.lock();
@@ -992,10 +970,7 @@ impl Inner {
         usage
     }
 
-    /// Saves the order of use, if there is a state directory.
-    ///
-    /// The save runs on a blocking thread and finishes even if this future
-    /// is dropped. Saves run one at a time, in order.
+    /// Saves the order of use, if there is a state directory, on a blocking thread.
     async fn save(&self) -> Result<(), CacheError> {
         let Some(snapshot) = self.snapshot.clone() else {
             return Ok(());
@@ -1026,9 +1001,6 @@ enum Event {
 }
 
 /// The eviction task: passes, and saves of the order of use.
-///
-/// A pass runs every [`CacheConfig::eviction_interval`], or one pause after
-/// something wakes the task.
 async fn run(inner: Arc<Inner>) {
     let mut next_pass = tokio::time::Instant::now();
     let first_save = tokio::time::Instant::now() + inner.config.save_interval;

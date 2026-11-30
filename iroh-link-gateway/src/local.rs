@@ -174,8 +174,7 @@ impl Local {
 
     /// Stores a collection read from a provider, unless it encodes differently.
     ///
-    /// Its root and name list are cached, without its files: those are
-    /// cached as they are served, and evicted on their own.
+    /// Its files are cached as they are served, and evicted on their own.
     pub(crate) async fn keep_collection(
         &self,
         hash: Hash,

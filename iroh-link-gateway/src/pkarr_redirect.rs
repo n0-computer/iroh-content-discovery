@@ -218,9 +218,10 @@ pub(crate) async fn redirect(
 /// What a lookup is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    /// A request: after [`KEPT_RECORD_WAIT`], the newest stored record whose content is complete answers.
+    /// A request: after [`KEPT_RECORD_WAIT`], a stored record answers.
     ///
-    /// The lookup goes on in the background for later requests.
+    /// That is the newest whose content is complete. The lookup goes on in
+    /// the background for later requests.
     Serve,
     /// A save: waits for the whole lookup, and uses the newest stored record if it fails.
     Save,

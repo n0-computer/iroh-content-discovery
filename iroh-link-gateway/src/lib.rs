@@ -457,10 +457,7 @@ impl Gateway {
         Ok(connection)
     }
 
-    /// Returns the size and MIME type of `hash`, a file of the content `root`.
-    ///
-    /// Reads from the store if it has the start of the file, and from
-    /// `connection` or a provider of `root` otherwise.
+    /// Returns the size and MIME type of `hash`, a file of `root`, from the store or a provider.
     async fn file_source(
         &self,
         connection: Option<Connection>,
@@ -519,10 +516,7 @@ impl Gateway {
         Ok(source)
     }
 
-    /// Returns the verified size of `hash`.
-    ///
-    /// The size comes from memory or the store if it is there, and is fetched
-    /// over `connection` otherwise.
+    /// Returns the verified size of `hash`, from memory, the store, or `connection`.
     async fn size(&self, hash: Hash, connection: Option<&Connection>) -> n0_error::Result<u64> {
         if let Some(source) = self.0.cache.lock().expect("poisoned").peek(&hash) {
             return Ok(source.size);
@@ -567,9 +561,7 @@ impl Gateway {
             .await
     }
 
-    /// Returns the collection at `hash`, from memory, the store, or a provider.
-    ///
-    /// Records a use of its root and name list in `group`.
+    /// Returns the collection at `hash`, from memory, the store, or a provider, and records a use.
     async fn collection(
         &self,
         hash: Hash,
@@ -582,10 +574,9 @@ impl Gateway {
         self.collection_on_connection(hash, connection, group).await
     }
 
-    /// Returns the collection at `hash` if memory or the store has it.
+    /// Returns the collection at `hash` if memory or the store has it, and records a use.
     ///
-    /// Records a use of its root and name list in `group`. Otherwise
-    /// returns what the store knows about the root.
+    /// Otherwise returns what the store knows about the root.
     async fn known_collection(
         &self,
         hash: Hash,
@@ -647,9 +638,7 @@ impl Gateway {
             })
     }
 
-    /// Reads the collection at `hash` over `connection`, and stores it.
-    ///
-    /// Records a use of its root and name list in `group`.
+    /// Reads the collection at `hash` over `connection`, stores it, and records a use.
     async fn read_collection_on(
         &self,
         hash: Hash,
@@ -1479,10 +1468,7 @@ fn html_escape(value: &str) -> String {
     out
 }
 
-/// Serves `hash`, a file of the content `root_hash` (or `root_hash` itself).
-///
-/// `download` is the file name to save the body as. A download is not
-/// cached: garbage collection deletes what it fetched after the response.
+/// Serves `hash`, a file of `root_hash`, or as a download named `download`, which is not cached.
 async fn serve_blob(
     gateway: &Gateway,
     root: &Root,

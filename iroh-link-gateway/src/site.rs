@@ -107,7 +107,7 @@ pub struct SiteInfo {
     pub version: Option<Hash>,
     /// Whether the site is available offline.
     pub offline: Offline,
-    /// Bytes in the store of the content the site is served from offline, else of [`Self::version`].
+    /// Bytes in the store of the content served offline, else of [`Self::version`].
     pub bytes: u64,
     /// The last time the gateway served the site, while the cache has some of its blobs.
     pub last_used: Option<SystemTime>,
