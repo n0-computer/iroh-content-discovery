@@ -1026,8 +1026,10 @@ impl Inner {
     /// Measures the entries that are not known to be complete.
     ///
     /// A complete blob does not change, so it is measured once. An entry of
-    /// a blob that is not in the store and not temp-protected is removed,
-    /// since there is nothing to keep.
+    /// a blob that two passes in a row find missing from the store, and not
+    /// temp-protected, is removed, since there is nothing to keep. One pass
+    /// is not enough: a reader touches a blob before its first fetch, and
+    /// its protection can end between the measure and the check.
     async fn measure_entries(&self) -> Result<(), CacheError> {
         let unknown: Vec<Hash> = self
             .lock()
@@ -1044,11 +1046,19 @@ impl Inner {
                     if let Some(entry) = state.entries.get_mut(&hash) {
                         entry.bytes = bytes;
                         entry.size = size;
+                        entry.missing = false;
                     }
                 }
                 None if !state.temp_protected.contains_key(&hash) => {
-                    state.remove_missing(hash);
-                    debug!(%hash, "dropped the entry of a blob not in the store");
+                    let Some(entry) = state.entries.get_mut(&hash) else {
+                        continue;
+                    };
+                    if entry.missing {
+                        state.remove_missing(hash);
+                        debug!(%hash, "dropped the entry of a blob not in the store");
+                    } else {
+                        entry.missing = true;
+                    }
                 }
                 None => {}
             }

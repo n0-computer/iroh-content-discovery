@@ -178,6 +178,20 @@ async fn wait_for_gc(cache: &BlobCache) {
     }
 }
 
+/// Waits until the pass that the eviction task runs at the start is done.
+///
+/// A test that counts passes needs this: a touch only wakes the task after
+/// a pause of a second.
+async fn wait_for_first_pass(cache: &BlobCache) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while cache.usage().limit == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("no first pass");
+}
+
 async fn has(cache: &BlobCache, hash: Hash) -> bool {
     cache.store().has(hash).await.unwrap()
 }
@@ -755,13 +769,36 @@ async fn forget_drops_the_entries_in_no_other_group() {
 async fn an_entry_of_a_blob_not_in_the_store_is_dropped() {
     let dir = tempfile::tempdir().unwrap();
     let cache = open(dir.path(), config(64 * MIB)).await;
+    wait_for_first_pass(&cache).await;
     cache.touch(Hash::new(b"never stored"), None).await.unwrap();
     let fetching = Hash::new(b"being fetched");
     let protection = cache.temp_protect(fetching).await.unwrap();
     cache.touch(fetching, None).await.unwrap();
-    assert_eq!(cache.evict().await.unwrap().entries, 1);
+    // One pass that finds a blob missing is not enough.
+    assert_eq!(cache.evict().await.unwrap().entries, 2);
     drop(protection);
+    assert_eq!(cache.evict().await.unwrap().entries, 1);
     assert_eq!(cache.evict().await.unwrap().entries, 0);
+    close(&cache).await;
+}
+
+/// Review B3: a blob whose first fetch ends between two passes keeps its entry.
+#[tokio::test]
+async fn a_blob_fetched_after_a_pass_found_it_missing_keeps_its_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
+    wait_for_first_pass(&cache).await;
+    let bytes = data(1, MIB);
+    let hash = Hash::new(&bytes);
+    // A read touches the blob before its first bytes arrive.
+    cache.touch(hash, Some("site")).await.unwrap();
+    assert_eq!(cache.evict().await.unwrap().entries, 1);
+    // The fetch completes, and the read's protection ends.
+    put(&cache, bytes).await;
+    assert_eq!(cache.evict().await.unwrap().entries, 1);
+    assert_eq!(cache.evict().await.unwrap().entries, 1);
+    wait_for_gc(&cache).await;
+    assert!(has(&cache, hash).await);
     close(&cache).await;
 }
 

@@ -48,6 +48,11 @@ pub(crate) struct Entry {
     pub(crate) size: Option<u64>,
     /// The groups of the entry, one per membership tag. Never empty.
     pub(crate) groups: Vec<Membership>,
+    /// Whether the last pass found the blob missing from the store.
+    ///
+    /// A blob can be missing while its first fetch runs, so an entry is
+    /// only dropped when two passes in a row find it missing.
+    pub(crate) missing: bool,
 }
 
 impl Entry {
@@ -62,6 +67,7 @@ impl Entry {
                 group,
                 last_used_ms,
             }],
+            missing: false,
         }
     }
 
