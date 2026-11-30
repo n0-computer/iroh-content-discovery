@@ -279,6 +279,19 @@ mod tests {
     }
 
     #[test]
+    fn use_counts_survive_a_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cache.redb");
+        let hash = Hash::new(b"a");
+        let state = state_with(&[hash, hash, hash]);
+        let (db, _) = Db::open(&path).unwrap();
+        db.write(&state, true).unwrap();
+        drop(db);
+        let (_db, loaded) = Db::open(&path).unwrap();
+        assert_eq!(loaded.entries[&hash].uses, 3);
+    }
+
+    #[test]
     fn a_corrupt_file_is_replaced() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("cache.redb");

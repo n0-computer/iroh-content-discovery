@@ -88,7 +88,7 @@ Garbage collection deletes everything else.
 
 | Term | Meaning | Counts against the limit | Evicted |
 | --- | --- | --- | --- |
-| entry | a blob the cache tracks, in `cache.redb` | yes | least recently used first |
+| entry | a blob the cache tracks, in `cache.redb` | yes | used once first, then least recently used |
 | group | a label on entries, such as the site | | |
 | tag | an iroh-blobs named tag, set through the store | no | never |
 | temp protection | in memory, while a fetch or response runs | no | never while held |
@@ -167,9 +167,23 @@ touched. It is untracked once the response ends, and the next GC deletes it.
 - A pass runs at most once a second after a use, and every 10 seconds
   otherwise. When the walk takes long, passes come further apart, so that
   the walk takes at most a tenth of the time.
-- Above 90% of the limit, a pass removes entries least recently used first,
-  until the cached bytes are at 70%. It removes entries only, so the target
-  can always be reached.
+- Above 90% of the limit, a pass removes entries until the cached bytes are
+  at 70%. It removes entries only, so the target can always be reached.
+- The order has two segments, as in SLRU, 2Q and S3-FIFO. An entry used
+  once is on probation. A second use moves it to the main segment. While
+  the entries on probation take more than `probation_share` of the limit
+  (10% by default), the least recently used of them go first. Then the
+  main segment goes, least recently used first, and then the rest of
+  probation.
+- So one visit to a large site, or a list that loads many thumbnails, does
+  not push out the sites used every day. Probation at 10% still gives a new
+  blob some time for its second use.
+- The use count is part of the entry in `cache.redb`, so it survives a
+  restart. Every touch counts, up to 255. The gateway touches a blob once
+  per response, so a video that a browser reads in many ranges leaves
+  probation at once. That costs little: it is then an ordinary LRU entry.
+- `probation_share` 1.0 turns the segments off: eviction is then least
+  recently used first.
 - The wide gap leaves room for the GC interval (30 seconds), since GC cannot
   be started on demand.
 - Uses have a logical clock: each use gets a time at least one millisecond

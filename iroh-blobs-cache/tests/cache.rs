@@ -265,7 +265,8 @@ async fn a_configuration_that_cannot_work_is_rejected() {
     let above = config(10 * MIB).with_watermarks(0.9, 2.0);
     let nan = config(10 * MIB).with_watermarks(f64::NAN, 0.5);
     let zero = config(10 * MIB).with_eviction_interval(Duration::ZERO);
-    for config in [above, nan, zero] {
+    let probation = config(10 * MIB).with_probation_share(1.5);
+    for config in [above, nan, zero, probation] {
         let error = BlobCache::load(dir.path(), config.clone())
             .await
             .unwrap_err();
@@ -628,5 +629,73 @@ async fn shutdown_twice_is_fine() {
     let dir = tempfile::tempdir().unwrap();
     let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
     cache.shutdown().await.unwrap();
+    cache.shutdown().await.unwrap();
+}
+
+/// Adds blobs `0..5` used twice, then blobs `5..10` used once, 1 MiB each.
+///
+/// The blobs used twice are the oldest.
+async fn add_used_twice_then_once(cache: &BlobCache) -> Vec<Hash> {
+    let mut blobs = Vec::new();
+    for seed in 0..5 {
+        let hash = add(cache, seed).await;
+        cache.touch(hash, None);
+        blobs.push(hash);
+    }
+    for seed in 5..10 {
+        blobs.push(add(cache, seed).await);
+    }
+    blobs
+}
+
+#[tokio::test]
+async fn blobs_used_once_go_before_blobs_used_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BlobCache::load(dir.path(), config(10 * MIB)).await.unwrap();
+    let blobs = add_used_twice_then_once(&cache).await;
+
+    // Down to 7 MiB: three or four of the blobs used once go, the oldest
+    // first. Each blob takes a little more than 1 MiB on disk.
+    cache.evict().await.unwrap();
+    wait_gone(&cache, blobs[5]).await;
+    wait_for_gc(&cache).await;
+    for hash in &blobs[..5] {
+        assert!(has(&cache, *hash).await);
+    }
+    assert!(!has(&cache, blobs[7]).await);
+    assert!(has(&cache, blobs[9]).await);
+    cache.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_probation_share_of_one_evicts_least_recently_used_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = config(10 * MIB).with_probation_share(1.0);
+    let cache = BlobCache::load(dir.path(), config).await.unwrap();
+    let blobs = add_used_twice_then_once(&cache).await;
+
+    cache.evict().await.unwrap();
+    wait_gone(&cache, blobs[0]).await;
+    wait_for_gc(&cache).await;
+    assert!(!has(&cache, blobs[2]).await);
+    for hash in &blobs[4..] {
+        assert!(has(&cache, *hash).await);
+    }
+    cache.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn use_counts_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BlobCache::load(dir.path(), config(10 * MIB)).await.unwrap();
+    let blobs = add_used_twice_then_once(&cache).await;
+    cache.shutdown().await.unwrap();
+    drop(cache);
+
+    let cache = BlobCache::load(dir.path(), config(10 * MIB)).await.unwrap();
+    cache.evict().await.unwrap();
+    wait_gone(&cache, blobs[5]).await;
+    wait_for_gc(&cache).await;
+    assert!(has(&cache, blobs[0]).await);
     cache.shutdown().await.unwrap();
 }

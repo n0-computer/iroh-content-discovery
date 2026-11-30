@@ -22,9 +22,10 @@ The cache counts and evicts its entries. Content under a tag or a temp
 protection is never counted or evicted. Garbage collection deletes
 everything else.
 
-- An entry is a blob that was touched. Above 90% of the limit, the least
-  recently used entries go until the cached bytes are at 70%, and the
-  store's garbage collection deletes them.
+- An entry is a blob that was touched. Above 90% of the limit, entries go
+  until the cached bytes are at 70%, and the store's garbage collection
+  deletes them. Entries used once go first while they take more than
+  10% of the limit (`probation_share`). Then the least recently used go.
 - A download fetched under a temp protection and never touched is not
   counted, and goes with the first garbage collection after the protection.
 - The cached bytes are what evicting the entries frees: allocated blocks of

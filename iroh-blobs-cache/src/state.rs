@@ -117,6 +117,56 @@ pub(crate) struct Reclaim {
     pub(crate) gc_runs: u8,
 }
 
+/// An entry that eviction may remove.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Candidate {
+    pub(crate) last_used_ms: u64,
+    pub(crate) hash: Hash,
+    pub(crate) bytes: u64,
+}
+
+/// The entries that eviction may remove, in two segments.
+///
+/// An entry used once is on probation. A second use moves it to the main
+/// segment. This is the segmented LRU of SLRU, 2Q and S3-FIFO: content that
+/// is used once, such as a single visit to a large site, does not push out
+/// content that is used again.
+#[derive(Debug, Default)]
+pub(crate) struct Candidates {
+    pub(crate) probation: Vec<Candidate>,
+    pub(crate) main: Vec<Candidate>,
+}
+
+impl Candidates {
+    /// Returns the candidates in the order eviction removes them.
+    ///
+    /// While the entries on probation take more than `allowance` bytes, the
+    /// least recently used of them go first. The main segment follows, least
+    /// recently used first, and then the rest of probation. This sorts, so
+    /// call it without the state lock.
+    pub(crate) fn into_order(self, allowance: u64) -> Vec<Candidate> {
+        let Self {
+            mut probation,
+            mut main,
+        } = self;
+        probation.sort_unstable();
+        main.sort_unstable();
+        let mut probation_bytes: u64 = probation.iter().map(|candidate| candidate.bytes).sum();
+        let mut first = 0;
+        for candidate in &probation {
+            if probation_bytes <= allowance {
+                break;
+            }
+            probation_bytes -= candidate.bytes;
+            first += 1;
+        }
+        let rest = probation.split_off(first);
+        probation.extend(main);
+        probation.extend(rest);
+        probation
+    }
+}
+
 /// Changes not yet written to the state database.
 #[derive(Debug, Default)]
 pub(crate) struct Changes {
@@ -261,6 +311,27 @@ impl State {
             );
         }
         Some(entry)
+    }
+
+    /// Returns the entries that eviction may remove: not tagged or temp-protected.
+    pub(crate) fn candidates(&self) -> Candidates {
+        let mut candidates = Candidates::default();
+        for (hash, entry) in &self.entries {
+            if self.is_protected(hash) {
+                continue;
+            }
+            let candidate = Candidate {
+                last_used_ms: entry.last_used_ms,
+                hash: *hash,
+                bytes: entry.bytes,
+            };
+            if entry.uses > 1 {
+                candidates.main.push(candidate);
+            } else {
+                candidates.probation.push(candidate);
+            }
+        }
+        candidates
     }
 
     /// Removes the entries whose last use was in group `name`, and the group.
@@ -489,5 +560,63 @@ mod tests {
         assert!(batch.cleared);
         assert!(batch.entries.is_empty());
         assert!(state.reclaiming.contains_key(&hash(1)));
+    }
+
+    fn candidate(last_used_ms: u64, bytes: u64) -> Candidate {
+        Candidate {
+            last_used_ms,
+            hash: hash(u8::try_from(last_used_ms).unwrap()),
+            bytes,
+        }
+    }
+
+    fn times(order: &[Candidate]) -> Vec<u64> {
+        order
+            .iter()
+            .map(|candidate| candidate.last_used_ms)
+            .collect()
+    }
+
+    #[test]
+    fn probation_goes_first_while_above_its_allowance() {
+        let candidates = Candidates {
+            probation: vec![candidate(5, 10), candidate(2, 10), candidate(8, 10)],
+            main: vec![candidate(4, 10), candidate(1, 10)],
+        };
+        // 30 bytes on probation, 15 allowed: two go first.
+        let order = candidates.into_order(15);
+        assert_eq!(times(&order), vec![2, 5, 1, 4, 8]);
+    }
+
+    #[test]
+    fn probation_within_its_allowance_goes_after_the_main_segment() {
+        let candidates = Candidates {
+            probation: vec![candidate(3, 10)],
+            main: vec![candidate(4, 10), candidate(1, 10)],
+        };
+        let order = candidates.into_order(10);
+        assert_eq!(times(&order), vec![1, 4, 3]);
+    }
+
+    #[test]
+    fn a_second_use_leaves_probation() {
+        let mut state = loaded();
+        state.touch(hash(1), None);
+        state.touch(hash(2), None);
+        state.touch(hash(2), None);
+        let candidates = state.candidates();
+        assert_eq!(candidates.probation.len(), 1);
+        assert_eq!(candidates.probation[0].hash, hash(1));
+        assert_eq!(candidates.main.len(), 1);
+        assert_eq!(candidates.main[0].hash, hash(2));
+    }
+
+    #[test]
+    fn protected_entries_are_no_candidates() {
+        let mut state = loaded();
+        state.touch(hash(1), None);
+        state.add_temp_protection(hash(1));
+        let candidates = state.candidates();
+        assert!(candidates.probation.is_empty() && candidates.main.is_empty());
     }
 }

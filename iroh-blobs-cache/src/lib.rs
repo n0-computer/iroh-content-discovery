@@ -7,9 +7,10 @@
 //!
 //! - **Entry**: a blob the cache tracks. [`BlobCache::touch`] records a use,
 //!   and adds an entry for a new blob. Entries count against the limit.
-//!   Above the high water mark, eviction removes the entries of the least
-//!   recently used blobs until the cached bytes are down to the low water
-//!   mark.
+//!   Above the high water mark, eviction removes entries until the cached
+//!   bytes are down to the low water mark. Entries used once go first while
+//!   they take more than [`CacheConfig::probation_share`] of the limit, then
+//!   the least recently used of all.
 //! - **Group**: a label on entries, chosen by the caller, such as the site a
 //!   blob was served for. [`BlobCache::forget`] removes a group's entries.
 //! - **Tag**: an iroh-blobs named tag, set through [`BlobCache::store`].
@@ -147,6 +148,12 @@ pub struct CacheConfig {
     pub high_water: f64,
     /// Share of the limit that eviction brings the cached content down to.
     pub low_water: f64,
+    /// Share of the limit that entries used once may take before they go first.
+    ///
+    /// Above it, eviction removes the least recently used of these entries
+    /// before any entry used twice or more. So one visit to a large site does
+    /// not push out what is used again.
+    pub probation_share: f64,
     /// Interval of the store's garbage collection, which deletes evicted blobs.
     pub gc_interval: Duration,
     /// Interval of eviction passes when nothing asks for one sooner.
@@ -164,8 +171,9 @@ impl CacheConfig {
     /// Returns a configuration with a limit of `max_bytes`.
     ///
     /// The other fields have defaults: 1 GiB kept free, eviction from 90%
-    /// down to 70%, garbage collection every 30 seconds, an eviction pass
-    /// every 10 seconds, and a durable write every 5 minutes.
+    /// down to 70%, 10% of the limit for entries used once, garbage
+    /// collection every 30 seconds, an eviction pass every 10 seconds, and a
+    /// durable write every 5 minutes.
     #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         Self {
@@ -173,6 +181,7 @@ impl CacheConfig {
             min_free_bytes: 1024 * 1024 * 1024,
             high_water: 0.9,
             low_water: 0.7,
+            probation_share: 0.1,
             gc_interval: Duration::from_secs(30),
             eviction_interval: Duration::from_secs(10),
             save_interval: Duration::from_secs(300),
@@ -191,6 +200,16 @@ impl CacheConfig {
     pub fn with_watermarks(mut self, high_water: f64, low_water: f64) -> Self {
         self.high_water = high_water;
         self.low_water = low_water;
+        self
+    }
+
+    /// Sets the share of the limit that entries used once may take.
+    ///
+    /// Zero makes them always go first. One makes eviction least recently
+    /// used first, without regard to the number of uses.
+    #[must_use]
+    pub fn with_probation_share(mut self, probation_share: f64) -> Self {
+        self.probation_share = probation_share;
         self
     }
 
@@ -225,6 +244,12 @@ impl CacheConfig {
             self.low_water > 0.0 && self.low_water <= self.high_water && self.high_water <= 1.0,
             CacheError::Config {
                 reason: "watermarks must satisfy 0 < low_water <= high_water <= 1"
+            }
+        );
+        ensure!(
+            (0.0..=1.0).contains(&self.probation_share),
+            CacheError::Config {
+                reason: "probation_share must be between 0 and 1"
             }
         );
         ensure!(
@@ -696,7 +721,7 @@ impl Inner {
         if account.need == 0 {
             return Ok(account.usage);
         }
-        Ok(self.release(account.need))
+        Ok(self.release(account.need, account.usage.limit))
     }
 
     /// Returns the content that the store's named tags name.
@@ -933,32 +958,29 @@ impl Inner {
         }
     }
 
-    /// Releases least recently used entries until `need` bytes are released.
-    fn release(&self, need: u64) -> Usage {
-        let mut candidates: Vec<(u64, Hash)> = {
-            let state = self.lock();
-            state
-                .entries
-                .iter()
-                .filter(|(hash, _)| !state.is_protected(hash))
-                .map(|(hash, entry)| (entry.last_used_ms, *hash))
-                .collect()
-        };
+    /// Removes entries until `need` bytes are released.
+    ///
+    /// Entries used once go first while they take more than
+    /// [`CacheConfig::probation_share`] of `limit`. Then entries go least
+    /// recently used first.
+    fn release(&self, need: u64, limit: u64) -> Usage {
+        let candidates = self.lock().candidates();
         // Sorted outside the lock, which every use takes: at 100k entries
         // the sort takes about 16 ms.
-        candidates.sort_unstable();
+        let order = candidates.into_order(share(limit, self.config.probation_share));
         let mut state = self.lock();
         let mut released = 0;
         let mut count = 0usize;
-        for (last_used_ms, hash) in candidates {
+        for candidate in order {
             if released >= need {
                 break;
             }
+            let hash = candidate.hash;
             // Used or protected since the sort: keep it.
             let unchanged = state
                 .entries
                 .get(&hash)
-                .is_some_and(|entry| entry.last_used_ms == last_used_ms);
+                .is_some_and(|entry| entry.last_used_ms == candidate.last_used_ms);
             if !unchanged || state.is_protected(&hash) {
                 continue;
             }
@@ -973,7 +995,7 @@ impl Inner {
             entries = count,
             cached = state.usage.cached,
             limit = state.usage.limit,
-            "evicted least recently used blobs"
+            "evicted blobs"
         );
         state.usage
     }
