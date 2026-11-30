@@ -14,13 +14,13 @@ let config = CacheConfig::new(512 * 1024 * 1024)
     .with_state_dir(&dir);
 let cache = BlobCache::new(store.clone(), config).await?;
 
-// While fetching into the store and reading: keeps the blob from garbage
-// collection and eviction.
-let protection = cache.temp_protect(hash).await?;
+// While fetching into the store and reading: an iroh-blobs temp tag keeps the
+// blob from garbage collection and eviction.
+let temp_tag = store.tags().temp_tag(HashAndFormat::raw(hash)).await?;
 store.remote().fetch(connection, hash).complete().await?;
 // Records the use in a group: the blob is cached from now on.
 cache.touch(hash, Some("example.org")).await?;
-drop(protection);
+drop(temp_tag);
 
 // Never evicted, and not counted. A hash sequence tag keeps its blobs too.
 store.tags().set("offline/my-site", HashAndFormat::hash_seq(root)).await?;
@@ -28,15 +28,23 @@ store.tags().set("offline/my-site", HashAndFormat::hash_seq(root)).await?;
 
 ## Design
 
-The cache counts and evicts its entries. Content under another tag or a
-temp protection is never counted or evicted. Garbage collection deletes
-everything else.
+The cache counts and evicts only what it can free. An entry of a blob that
+something else also keeps is never counted or evicted, since its eviction
+frees nothing. Garbage collection deletes everything that nothing keeps.
 
 - An entry is a blob that was touched. It has a raw tag in the store per
-  group: `cache/<group>/<hash>`, or `cache/<hash>` without a group. `%` and
-  `/` in group names are escaped. The tags keep the entry from garbage
-  collection, and decide what is in the cache. On start and every 5
-  minutes, the entries are compared with the tags.
+  group: `<prefix><group>/<hash>`, or `<prefix><hash>` without a group. The
+  prefix is `cache/` by default. `%` and `/` in group names are escaped. The
+  tags keep the entry from garbage collection, and decide what is in the
+  cache. On start and every 5 minutes, the entries are compared with the
+  tags.
+- Every other named tag keeps its content, and so does every temp tag, of
+  any scope. A hash sequence keeps its children too. An eviction pass lists
+  both kinds of tag once.
+- Caches can share a store with different prefixes, such as `cache/` and
+  `media/`. Each counts the other's tags as named tags. A prefix is one name
+  and a `/`, so no prefix is the start of another. The cache owns every tag
+  under its prefix, and deletes the ones it did not set.
 - Tag changes are queued with the change to the entries, under one lock and
   without an await, and applied in order. A dropped future leaves them
   queued for the next pass.
@@ -44,9 +52,12 @@ everything else.
   Entries used once go first while they take more than 10% of the limit
   (`probation_share`), as in SLRU and S3-FIFO. Then the least recently used
   go. One visit to a large site thus does not push out what is used again.
-- A temp protection holds an iroh-blobs temp tag. A download fetched under
-  one and never touched is not counted, and goes with the next garbage
-  collection after the protection.
+- Readers keep a blob with a temp tag while they fetch and read it. A
+  download fetched under one and never touched is not counted, and goes
+  with the next garbage collection after the temp tag. iroh-blobs garbage
+  collection lists the temp tags before the named tags. A temp tag taken
+  between the two lists, of a blob whose membership tag is already gone,
+  does not keep it. The fix belongs in iroh-blobs.
 - The cached bytes are what the store reports for the entries: the bytes
   present, and the outboard. Tagged content, including the children of hash
   sequence tags, is measured too, and not counted. With `store_dir`,

@@ -214,11 +214,12 @@ impl Local {
     ) -> Result<impl Stream<Item = std::io::Result<Bytes>> + Send + use<>, HttpError> {
         // Keeps a partial download through garbage collection, and the blob
         // out of eviction while it is read.
-        let protection = self
-            .cache
-            .temp_protect(hash)
+        let temp_tag = self
+            .store()
+            .tags()
+            .temp_tag(HashAndFormat::raw(hash))
             .await
-            .map_err(|error| store_failed("temp_protect", hash, error))?;
+            .map_err(|error| store_failed("temp_tag", hash, error))?;
         if group.is_some() {
             self.touch(hash, group).await;
         }
@@ -236,7 +237,7 @@ impl Local {
         }
         let store = self.store().clone();
         Ok(async_stream::try_stream! {
-            let _protection = protection;
+            let _temp_tag = temp_tag;
             while let Some(current) = window {
                 let mut data = store.export_ranges(hash, current.clone()).stream();
                 let mut offset = current.start;

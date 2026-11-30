@@ -678,7 +678,6 @@ pub(crate) fn cache(gateway: &Gateway, headers: &HeaderMap) -> Response {
         ("cached", format_size(usage.cached)),
         ("limit", format_size(usage.limit)),
         ("tagged", format_size(usage.tagged)),
-        ("temp-protected", format_size(usage.temp_protected)),
         ("reclaiming", format_size(usage.reclaiming)),
         ("overhead", format_size(usage.overhead)),
         ("entries", usage.entries.to_string()),
