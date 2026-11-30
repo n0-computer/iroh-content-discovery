@@ -202,14 +202,31 @@ Each request resolves the key anew, so a page loaded before the name moved
 fetches its later files from the new content. A single-page app that loads
 chunks with hashed names on demand would then get `404`s. So the gateway
 remembers, per key and in memory, the last three contents it served before
-the current one. A path missing from the current content is looked up in
-those, newest first, unless the request is a navigation
-(`Sec-Fetch-Mode: navigate`). Only the newest of them may be fetched from the
-network, for at most five seconds; the others must be in the store. Such
-responses carry `iroh-link-version: <hash>`. Lookup failures and timeouts
-are not retried this way. Files that keep their name across versions, such as
-an unhashed `/app.js`, still come from the new content, so an old page can
-mix versions there. The `?debug` page of a key lists its previous contents.
+the current one. A file missing from the current content is looked up in
+those, newest first. Such responses carry `iroh-link-version: <hash>`.
+
+The fallback has these limits:
+
+- It covers files only. A directory of an old content answers with no
+  listing and no redirect.
+- It skips navigations (`Sec-Fetch-Mode: navigate`), so a page shown on its
+  own comes from the current content only.
+- Old contents must be in memory or in the store, which needs no network.
+  If the newest of them is not, the gateway fetches it in the background
+  for later requests, and tries again after two minutes at the earliest.
+  The request itself gets the `404` at once.
+- Only a `404` of the current content falls back. If an old content has the
+  file but fails to serve it, the response is that error.
+
+Offline, the same history applies. A name served from its saved record adds
+that content to it, and old contents count only if the store has them.
+They do not have to be saved for offline use. A client without
+`Sec-Fetch-*` headers, such as `curl`, gets the fallback for every path.
+So a file that the publisher removed stays reachable under the name while
+its old content is among the last three and in the store. Files that keep
+their name across versions, such as an unhashed `/app.js`, still come from
+the new content, so an old page can mix versions there. The `?debug` page
+of a key lists its previous contents, unless another page sent the request.
 
 ## Discovery
 

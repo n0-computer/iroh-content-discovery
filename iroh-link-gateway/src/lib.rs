@@ -1031,6 +1031,7 @@ fn parse_path_hash(encoded: &str) -> Result<Hash, HttpError> {
 }
 
 /// The parts of a request that serving content looks at.
+#[derive(Clone)]
 pub(crate) struct Incoming {
     pub(crate) query: Option<String>,
     pub(crate) method: Method,
@@ -1154,8 +1155,37 @@ pub(crate) async fn serve_path(
         tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash, Some(&root.group)))
             .await
             .map_err(HttpError::timeout)??;
-    let path = format!("/{}", path.strip_prefix('/').unwrap_or(&path));
-    collection_entry(&gateway, &root, hash, collection, &path, &incoming).await
+    collection_entry(
+        &gateway,
+        &root,
+        hash,
+        collection,
+        &url_path(&path),
+        &incoming,
+    )
+    .await
+}
+
+/// Returns the URL path of `path` in a collection, which starts with `/`.
+///
+/// `path` may start with one `/`, such as a decoded `%2F`.
+pub(crate) fn url_path(path: &str) -> String {
+    format!("/{}", path.strip_prefix('/').unwrap_or(path))
+}
+
+/// Returns the file that [`collection_entry`] serves at `path`, if it serves one.
+///
+/// `path` has no leading `/`. A name that is also the prefix of other names
+/// is a directory, not a file.
+pub(crate) fn collection_file(collection: &Collection, path: &str) -> Option<Hash> {
+    let prefix = format!("{path}/");
+    if collection.iter().any(|(name, _)| name.starts_with(&prefix)) {
+        return None;
+    }
+    collection
+        .iter()
+        .find(|(name, _)| name == path)
+        .map(|(_, hash)| *hash)
 }
 
 /// Returns the collection at `hash` if it is one.
@@ -1218,18 +1248,8 @@ async fn collection_entry(
     let path = url_path.strip_prefix('/').unwrap_or(url_path).to_owned();
     // A name can be both a file and the prefix of other names. Serve the
     // directory then, with or without a trailing slash, so its entries stay
-    // reachable; the file keeps its own name only when nothing is below it.
-    let prefix = format!("{path}/");
-    let directory = collection.iter().any(|(name, _)| name.starts_with(&prefix));
-    let file = (!directory)
-        .then(|| {
-            collection
-                .iter()
-                .find(|(name, _)| *name == path)
-                .map(|(_, hash)| *hash)
-        })
-        .flatten();
-    if let Some(hash) = file {
+    // reachable. The file keeps its own name only when nothing is below it.
+    if let Some(hash) = collection_file(&collection, &path) {
         let source = tokio::time::timeout(
             LOOKUP_TIMEOUT,
             gateway.file_source(connection, root_hash, hash, Some(&path)),
