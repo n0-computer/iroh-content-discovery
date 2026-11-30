@@ -149,7 +149,7 @@ pub(crate) async fn pkarr(
             let lookup = async {
                 let mut answers = gateway
                     .resolver_now()
-                    .ok_or_else(|| crate::NOT_CONNECTED.1.to_owned())?
+                    .ok_or_else(|| crate::NOT_CONNECTED.message.into_owned())?
                     .dht()
                     .get_mutable(&key, None, None)
                     .await
@@ -347,7 +347,7 @@ async fn providers_section(
     let lookup = async {
         let mut batches = gateway
             .resolver_now()
-            .ok_or_else(|| crate::NOT_CONNECTED.1.to_owned())?
+            .ok_or_else(|| crate::NOT_CONNECTED.message.into_owned())?
             .dht()
             .get_peers(infohash.into())
             .await
