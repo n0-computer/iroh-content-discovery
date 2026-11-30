@@ -12,8 +12,8 @@ use std::{
 use clap::Parser;
 use data_encoding::HEXLOWER_PERMISSIVE;
 use iroh::endpoint::presets;
-use iroh_blobs_cache::BlobCache;
-use iroh_link_gateway::{Gateway, validate_listen_addr};
+use iroh_blobs_cache::{BlobCache, CacheConfig};
+use iroh_link_gateway::{Gateway, STORE_GC_INTERVAL, open_cache, validate_listen_addr};
 use iroh_mainline_endpoint_discovery::{
     AddrIndex, AddrIndexBuilder, Resolver, decode_signed_packet, encode_signed_packet,
 };
@@ -43,14 +43,14 @@ struct Args {
     /// Local Mainline UDP port; zero selects an available port.
     #[arg(long, default_value_t = 0)]
     dht_port: u16,
-    /// Directory of an iroh-blobs store that keeps verified content and Pkarr records.
+    /// Directory of the store for verified content and Pkarr records.
     ///
     /// The gateway serves them from the store, also offline.
     #[arg(long)]
     store: Option<PathBuf>,
     /// Upper bound for cached content on disk, in MiB.
     ///
-    /// The least recently used content goes first. Content kept offline does
+    /// The least recently used content goes first. Sites available offline do
     /// not count against it.
     #[arg(long, default_value_t = 1024)]
     store_max_mib: u64,
@@ -94,7 +94,7 @@ async fn main() -> Result<()> {
     let cache = match &args.store {
         Some(dir) => {
             let max_bytes = args.store_max_mib.saturating_mul(1024 * 1024);
-            Some(iroh_link_gateway::open_cache(dir, max_bytes).await?)
+            Some(open_cache(dir, CacheConfig::new(max_bytes), STORE_GC_INTERVAL).await?)
         }
         None => None,
     };

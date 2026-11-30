@@ -259,24 +259,46 @@ dropping the HTTP body drops the upstream request.
 
 ## Store
 
-Without a store, the gateway keeps no content: every request asks a provider.
-`Gateway::with_cache` (or `--store <DIR>` and `--store-max-mib`, default
-1024, on the command line) adds an iroh-blobs store, bounded by
+Without a cache, the gateway stores no content: every request asks a
+provider. `Gateway::with_cache` (or `--store <DIR>` and `--store-max-mib`,
+default 1024, on the command line) adds an iroh-blobs store, bounded by
 [`iroh-blobs-cache`](../iroh-blobs-cache):
 
 - Requests are served from the store. Chunks it lacks are fetched from a
   provider, Bao-verified into the store, then served, in steps that grow
   from 256 KiB to 4 MiB, so large files stream while they arrive.
-- A provider is dialled only when something is missing. Content that is fully
+- A provider is dialed only when something is missing. Content that is fully
   in the store works offline and after a restart.
 - It is keyed by hash, so the same file under different names or Pkarr keys
   is stored once, and a transfer that broke off continues where it stopped.
-- Collections are kept as the blobs they are, and the newest verified Pkarr
-  record of each name is kept under a `pkarr/<key>` tag, used when a lookup
-  fails or finds an older one.
-- Over its size limit, the store drops the least recently used blobs, each
-  file on its own. Fetches and responses temp-pin their blob meanwhile. See
+- Collections are stored as the blobs they are, and the newest verified
+  Pkarr record of each name is stored under a `pkarr/<key>` tag, used when a
+  lookup fails or finds an older one.
+- Over its size limit, the cache evicts the least recently used blobs, each
+  file on its own. Every blob served for a site is cached in the site's
+  group, its host label (`<z32>.blake3` or `<z32>.pkarr`). Fetches and
+  responses temp-protect their blob meanwhile. See
   [docs/store-cache.md](docs/store-cache.md).
+- `?download` responses are not cached: garbage collection deletes what they
+  fetched once the response is done, unless the blob was cached before.
+
+A `Site` is content named by its hash, or a Pkarr name. The gateway's site
+calls cover what an app shows for one:
+
+| Call | Does |
+| --- | --- |
+| `site(&site)`, `sites()` | Bytes stored, the version a name points at, and whether it is available offline. |
+| `set_offline(&site, true)` | Saves all of it, in the background, outside the cache limit. `watch_site` reports the progress. |
+| `set_offline(&site, false)` | Stops that. Blobs served for it stay cached. |
+| `forget(&site)` | Also removes its cached blobs and, for a name, its record. |
+| `clear()` | Removes all cached content. Sites available offline stay. |
+| `storage()` | Cached bytes, offline bytes, and the limit, for a settings page. |
+| `set_auto_update(bool)` | Whether names available offline follow their records (on by default). |
+
+A save that fails or stops keeps what it fetched and continues on the next
+start. A name available offline keeps its old version until the new one is
+complete, and offline it serves the newest version that is complete. See
+[docs/offline-sites.md](docs/offline-sites.md).
 
 Not done yet:
 

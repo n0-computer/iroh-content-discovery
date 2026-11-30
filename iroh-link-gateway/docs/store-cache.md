@@ -83,9 +83,9 @@ own means: named tags keep its entries, temp tags keep blobs in use, and the
 store's status and bitfields give the sizes. It adds what iroh-blobs lacks:
 an order of use, groups, eviction, and counters.
 
-The gateway opens both with `open_cache(dir, max_bytes)`: a file store in
-`dir` with garbage collection every 30 seconds, and a cache with its state
-in `dir`. It touches every blob it stores or serves, temp-protects a blob
+The gateway opens both with `open_cache(dir, config, gc_interval)`: a file
+store in `dir` with garbage collection every `gc_interval`, and a cache with
+its state in `dir`. The gateway binary uses `STORE_GC_INTERVAL`, 30 seconds. It touches every blob it stores or serves, temp-protects a blob
 while it fetches or serves it, and tags content that is available offline.
 
 ### Terms
