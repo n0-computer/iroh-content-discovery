@@ -156,7 +156,7 @@ pub(crate) async fn redirect(
         let host = subdomain
             .as_ref()
             .and_then(|_| headers.get(header::HOST)?.to_str().ok());
-        return Ok(crate::debug_page::pkarr(&gateway, &key, encoded, host).await);
+        return Ok(crate::debug_page::pkarr(&gateway, &key, encoded, host, &headers).await);
     }
     let started = std::time::Instant::now();
     debug!(key = encoded, "resolving Pkarr record");

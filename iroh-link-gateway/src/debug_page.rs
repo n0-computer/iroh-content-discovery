@@ -121,17 +121,24 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
 ///
 /// `host` is the request's `Host` header when it came in on a Pkarr
 /// subdomain, used to link to the content's debug page on the same port.
+/// The content served before is left out when a page sent the request, see
+/// [`from_page`].
 pub(crate) async fn pkarr(
     gateway: &Gateway,
     key: &[u8; 32],
     encoded: &str,
     host: Option<&str>,
+    headers: &HeaderMap,
 ) -> Response {
     let gateway = gateway.clone();
     let key = *key;
     let encoded = encoded.to_owned();
     let host = host.map(str::to_owned);
-    let previous = gateway.0.pkarr.lock().expect("poisoned").previous(&key);
+    let previous = if from_page(headers) {
+        Vec::new()
+    } else {
+        gateway.0.pkarr.lock().expect("poisoned").previous(&key)
+    };
     streamed_page(
         &format!("Pkarr {encoded}"),
         move |mut snapshots| async move {
@@ -250,34 +257,34 @@ impl PkarrPage<'_> {
                     .and_then(|authority| pkarr_redirect::content_hash(&authority));
             }
         }
+        // A subdomain request links to the content's own origin on the same
+        // port. A path request stays on this origin.
+        let port = host.map_or(String::new(), |host| {
+            host.rsplit_once(':')
+                .map_or(String::new(), |(_, port)| format!(":{port}"))
+        });
+        let link = |hash: &str| match host {
+            Some(_) => format!("http://{hash}.blake3.localhost{port}/?debug"),
+            None => format!("/blake3/{hash}/?debug"),
+        };
         if let Some(hash) = content {
             let hash = z32::encode(hash.as_bytes());
-            // A subdomain request links to the content's own origin on the same
-            // port; a path request stays on this origin.
-            let link = match host {
-                Some(host) => {
-                    let port = host
-                        .rsplit_once(':')
-                        .map_or(String::new(), |(_, port)| format!(":{port}"));
-                    format!("http://{hash}.blake3.localhost{port}/?debug")
-                }
-                None => format!("/blake3/{hash}/?debug"),
-            };
             body.push_str(&format!(
                 "<p><a href=\"{}\">Providers of {hash}</a></p>\n",
-                html_escape(&link)
+                html_escape(&link(&hash))
             ));
         }
         if !previous.is_empty() {
             // Pages loaded before the name moved still get their files from these.
-            let hashes: Vec<_> = previous
-                .iter()
-                .map(|hash| z32::encode(hash.as_bytes()))
-                .collect();
-            body.push_str(&format!(
-                "<h1>Served before</h1>\n<pre>{}</pre>\n",
-                hashes.join("\n")
-            ));
+            body.push_str("<h1>Served before</h1>\n<ul>\n");
+            for hash in previous {
+                let hash = z32::encode(hash.as_bytes());
+                body.push_str(&format!(
+                    "<li><a href=\"{}\">{hash}</a></li>\n",
+                    html_escape(&link(&hash))
+                ));
+            }
+            body.push_str("</ul>\n");
         }
         body
     }
@@ -625,19 +632,25 @@ where
         .into_response()
 }
 
+/// Returns whether a page sent the request, not the user by typing the URL.
+///
+/// That is a request with an `Origin` header, or one that a browser marks
+/// as sent from a site. The gateway allows any origin to read its answers,
+/// so pages it serves could otherwise read which sites the user visited.
+fn from_page(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::ORIGIN)
+        || headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site.as_bytes() != b"none")
+}
+
 /// Renders the cache page.
 ///
-/// A request with an `Origin` header, or one that a browser marks as sent
-/// from a site, gets 403: pages the gateway serves could otherwise read
-/// which sites the user visited. Typing the URL sends neither. The response
+/// A request that a page sent gets 403, see [`from_page`]. The response
 /// also has no CORS headers, so a page cannot read it if a client sends
 /// neither header.
 pub(crate) fn cache(gateway: &Gateway, headers: &HeaderMap) -> Response {
-    let from_page = headers.contains_key(header::ORIGIN)
-        || headers
-            .get("sec-fetch-site")
-            .is_some_and(|site| site.as_bytes() != b"none");
-    if from_page {
+    if from_page(headers) {
         return (StatusCode::FORBIDDEN, "open this page directly").into_response();
     }
     let Some(local) = &gateway.0.local else {
