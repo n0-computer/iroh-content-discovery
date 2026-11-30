@@ -281,6 +281,9 @@ default 1024, on the command line) adds an iroh-blobs store, bounded by
   [docs/store-cache.md](docs/store-cache.md).
 - `?download` responses are not cached: garbage collection deletes what they
   fetched once the response is done, unless the blob was cached before.
+- `http://localhost:<port>/debug/cache` shows the cache's usage, its hit and
+  miss counters, and the sites it holds blobs for. It answers only when
+  opened directly, not to requests from a page.
 
 A `Site` is content named by its hash, or a Pkarr name. The gateway's site
 calls cover what an app shows for one:

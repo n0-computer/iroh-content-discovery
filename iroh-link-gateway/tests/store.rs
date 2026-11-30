@@ -80,6 +80,16 @@ async fn served_content_is_cached_and_served_offline() {
         assert_eq!(sites.len(), 1, "{sites:?}");
         assert_eq!(sites[0].site, Site::Content(site));
         assert!(sites[0].last_used.is_some(), "{sites:?}");
+        // The cache page lists the site, but not to a page that asks.
+        let page = get(&format!("{base}/debug/cache")).await;
+        assert!(String::from_utf8_lossy(&page).contains(&hash));
+        let res = client()
+            .get(format!("{base}/debug/cache"))
+            .header(header::ORIGIN, "http://example.blake3.localhost")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
         // Offline: the provider is gone, and a new gateway has no memory of it.
         provider.shutdown().await;

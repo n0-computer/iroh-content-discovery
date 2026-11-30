@@ -306,6 +306,7 @@ impl Gateway {
             .route("/blake3/{hash}", get(blob))
             .route("/blake3/{hash}/", get(collection_root))
             .route("/blake3/{hash}/{*path}", get(collection_path))
+            .route("/debug/cache", get(cache_page))
             .with_state(self.clone());
         // The rewrite has to happen before routing, so it wraps the routes as
         // the fallback of an otherwise empty router.
@@ -698,6 +699,10 @@ impl Gateway {
             .put(hash, source.clone());
         Ok(source)
     }
+}
+
+async fn cache_page(State(gateway): State<Gateway>, headers: HeaderMap) -> Response {
+    debug_page::cache(&gateway, &headers)
 }
 
 async fn log_request(request: axum::extract::Request, next: axum::middleware::Next) -> Response {

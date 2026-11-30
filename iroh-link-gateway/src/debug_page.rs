@@ -12,6 +12,10 @@
 //!
 //! Both pages stream: they show what has been found so far while the lookups
 //! run, and end with the complete page.
+//!
+//! `/debug/cache`: the cache's usage, its counters, and the sites it holds
+//! blobs for. It lists what the user browsed, so it answers only requests
+//! that a browser did not send on behalf of a page.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -23,7 +27,7 @@ use std::{
 
 use axum::{
     body::Body,
-    http::header,
+    http::{HeaderMap, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
@@ -37,7 +41,7 @@ use simple_dns::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::{Gateway, LISTING_CSS, html_escape, pkarr_redirect};
+use crate::{Gateway, LISTING_CSS, Site, format_size, html_escape, pkarr_redirect};
 
 /// How long to keep collecting answers from Mainline.
 const MAINLINE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -602,6 +606,85 @@ where
         Body::from_stream(body),
     )
         .into_response()
+}
+
+/// Renders the cache page.
+///
+/// A request with an `Origin` header, or one that a browser marks as sent
+/// from a site, gets 403: pages the gateway serves could otherwise read
+/// which sites the user visited. Typing the URL sends neither.
+pub(crate) fn cache(gateway: &Gateway, headers: &HeaderMap) -> Response {
+    let from_page = headers.contains_key(header::ORIGIN)
+        || headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site.as_bytes() != b"none");
+    if from_page {
+        return (StatusCode::FORBIDDEN, "open this page directly").into_response();
+    }
+    let Some(local) = &gateway.0.local else {
+        return (StatusCode::NOT_FOUND, "the gateway has no cache").into_response();
+    };
+    let cache = local.cache();
+    let usage = cache.usage();
+    let stats = cache.stats();
+    let rows = |rows: &[(&str, String)]| {
+        let mut html = String::from("<table>\n");
+        for (name, value) in rows {
+            html.push_str(&format!(
+                "<tr><td>{name}</td><td class=\"size\">{}</td></tr>\n",
+                html_escape(value)
+            ));
+        }
+        html.push_str("</table>\n");
+        html
+    };
+    let mut html = String::from("<h2>Usage</h2>\n");
+    html.push_str(&rows(&[
+        ("cached", format_size(usage.cached)),
+        ("limit", format_size(usage.limit)),
+        ("tagged", format_size(usage.tagged)),
+        ("temp-protected", format_size(usage.temp_protected)),
+        ("reclaiming", format_size(usage.reclaiming)),
+        ("overhead", format_size(usage.overhead)),
+        ("entries", usage.entries.to_string()),
+    ]));
+    html.push_str("<h2>Counters</h2>\n");
+    html.push_str(&rows(&[
+        ("hits", stats.hits.to_string()),
+        ("hit bytes", format_size(stats.hit_bytes)),
+        ("misses", stats.misses.to_string()),
+        ("miss bytes", format_size(stats.miss_bytes)),
+        ("evicted", stats.evicted.to_string()),
+        ("evicted bytes", format_size(stats.evicted_bytes)),
+        ("refetched", stats.refetched.to_string()),
+    ]));
+    html.push_str(
+        "<h2>Sites</h2>\n<table>\n<tr><th>Site</th><th class=\"size\">Entries</th>\
+         <th class=\"size\">Bytes</th><th class=\"size\">Last use</th></tr>\n",
+    );
+    let now = SystemTime::now();
+    for group in cache.groups() {
+        let name = html_escape(&group.name);
+        let label = match group.name.parse::<Site>() {
+            Ok(_) => format!("<a href=\"http://{name}.localhost/\">{name}</a>"),
+            Err(_) => name,
+        };
+        let age = now
+            .duration_since(group.last_used)
+            .unwrap_or_default()
+            .as_secs();
+        html.push_str(&format!(
+            "<tr><td>{label}</td><td class=\"size\">{}</td><td class=\"size\">{}</td>\
+             <td class=\"size\">{} ago</td></tr>\n",
+            group.entries,
+            format_size(group.bytes),
+            format_age(age),
+        ));
+    }
+    html.push_str("</table>\n");
+    streamed_page("Cache", move |mut snapshots| async move {
+        snapshots.show(html).await;
+    })
 }
 
 fn format_age(seconds: u64) -> String {

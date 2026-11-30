@@ -274,7 +274,8 @@ touched. It is untracked once the response ends, and the next GC deletes it.
 - In the gateway, the hook is `Fetcher::fill`. It computes the chunks of a
   window that the store lacks. If none are missing, it calls `record_hit`
   with the window's length. After a fetch that worked, it calls
-  `record_miss` with the window's length. Downloads count too.
+  `record_miss` with the window's length. Downloads count too. The page
+  `/debug/cache` shows the counters, the usage, and the groups.
 - A refetch is a use of one of the last 4096 evicted blobs. The ring holds
   hashes only, 128 KiB, in memory. This is the ghost queue of S3-FIFO, used
   only to count. Many refetches mean the limit is too small, or the order
