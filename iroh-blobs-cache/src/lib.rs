@@ -12,7 +12,8 @@
 //!   they take more than [`CacheConfig::probation_share`] of the limit, then
 //!   the least recently used of all.
 //! - **Group**: a label on entries, chosen by the caller, such as the site a
-//!   blob was served for. [`BlobCache::forget`] removes a group's entries.
+//!   blob was served for. [`BlobCache::groups`] lists them with their size,
+//!   and [`BlobCache::forget`] removes a group's entries.
 //! - **Tag**: an iroh-blobs named tag, set through [`BlobCache::store`].
 //!   Tagged content is never evicted and does not count against the limit.
 //!   A hash sequence tag keeps the blobs it names too.
@@ -92,7 +93,7 @@ use std::{
         Arc, Mutex, Weak,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 
 /// The iroh-blobs crate, whose types appear in this crate's API.
@@ -325,6 +326,22 @@ pub struct Stats {
     /// Only the last 4096 evicted blobs are known. Many refetches mean that
     /// the limit is too small for what is used.
     pub refetched: u64,
+}
+
+/// A group, as [`BlobCache::groups`] returns it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct GroupUsage {
+    /// The name of the group.
+    pub name: String,
+    /// Number of entries in the group.
+    pub entries: usize,
+    /// Bytes of the entries, as the last eviction pass measured them.
+    ///
+    /// Entries of tagged or temp-protected blobs count here too.
+    pub bytes: u64,
+    /// The last use of an entry in the group.
+    pub last_used: SystemTime,
 }
 
 /// A named tag, as [`BlobCache::tagged`] returns it.
@@ -603,6 +620,15 @@ impl BlobCache {
             });
         }
         Ok(usages)
+    }
+
+    /// Returns every group that has entries, most recently used first.
+    ///
+    /// A group goes once it has no entries, at the latest with the next
+    /// eviction pass.
+    #[must_use]
+    pub fn groups(&self) -> Vec<GroupUsage> {
+        self.inner.lock().group_usages()
     }
 
     /// Removes the entries whose last use was in `group`, and the group.
@@ -905,6 +931,7 @@ impl Inner {
     fn account(&self, disk: &Disk) -> Account {
         let max_bytes = self.max_bytes.load(Ordering::Relaxed);
         let mut state = self.lock();
+        state.drop_unused_groups();
         let State {
             entries,
             temp_protected,

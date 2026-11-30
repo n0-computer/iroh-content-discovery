@@ -5,12 +5,12 @@
 
 use std::{
     collections::{HashMap, HashSet, VecDeque, hash_map},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use iroh_blobs::{Hash, HashAndFormat, store::ProtectOutcome};
 
-use crate::{Stats, Usage};
+use crate::{GroupUsage, Stats, Usage};
 
 /// Group id of an entry that no use named a group for.
 pub(crate) const NO_GROUP: u32 = 0;
@@ -90,6 +90,22 @@ impl Groups {
         let id = self.ids.remove(name)?;
         self.names.remove(&id);
         Some(id)
+    }
+
+    /// Removes the groups whose id is not in `used`, and returns their ids.
+    fn retain(&mut self, used: &HashSet<u32>) -> Vec<u32> {
+        let unused: Vec<u32> = self
+            .names
+            .keys()
+            .filter(|id| !used.contains(id))
+            .copied()
+            .collect();
+        for id in &unused {
+            if let Some(name) = self.names.remove(id) {
+                self.ids.remove(&name);
+            }
+        }
+        unused
     }
 
     fn clear(&mut self) {
@@ -389,6 +405,39 @@ impl State {
             }
         }
         candidates
+    }
+
+    /// Removes the groups that no entry is in anymore.
+    ///
+    /// Group names are a browsing history, so they do not stay longer than
+    /// their entries.
+    pub(crate) fn drop_unused_groups(&mut self) {
+        let used: HashSet<u32> = self.entries.values().map(|entry| entry.group).collect();
+        let unused = self.groups.retain(&used);
+        self.changes.groups.extend(unused);
+    }
+
+    /// Returns every group with its entries, bytes, and last use.
+    pub(crate) fn group_usages(&self) -> Vec<GroupUsage> {
+        let mut usages: HashMap<u32, GroupUsage> = HashMap::new();
+        for entry in self.entries.values() {
+            let Some(name) = self.groups.name(entry.group) else {
+                continue;
+            };
+            let last_used = UNIX_EPOCH + Duration::from_millis(entry.last_used_ms);
+            let usage = usages.entry(entry.group).or_insert_with(|| GroupUsage {
+                name: name.to_owned(),
+                entries: 0,
+                bytes: 0,
+                last_used,
+            });
+            usage.entries += 1;
+            usage.bytes += entry.bytes;
+            usage.last_used = usage.last_used.max(last_used);
+        }
+        let mut usages: Vec<GroupUsage> = usages.into_values().collect();
+        usages.sort_unstable_by(|a, b| b.last_used.cmp(&a.last_used).then(a.name.cmp(&b.name)));
+        usages
     }
 
     /// Removes the entries whose last use was in group `name`, and the group.
@@ -717,5 +766,47 @@ mod tests {
             evicted.push(Hash::new(index.to_le_bytes()));
         }
         assert!(evicted.take(&again));
+    }
+
+    #[test]
+    fn groups_without_entries_are_dropped() {
+        let mut state = loaded();
+        state.touch(hash(1), Some("a"));
+        state.touch(hash(2), Some("b"));
+        state.take_changes();
+        state.remove(hash(1));
+        state.drop_unused_groups();
+        let names: Vec<String> = state
+            .group_usages()
+            .into_iter()
+            .map(|usage| usage.name)
+            .collect();
+        assert_eq!(names, vec!["b".to_owned()]);
+        let batch = state.take_changes();
+        assert!(batch.groups.contains(&(1, None)));
+    }
+
+    #[test]
+    fn group_usages_sum_their_entries() {
+        let mut state = loaded();
+        state.touch(hash(1), Some("a"));
+        state.touch(hash(2), Some("a"));
+        state.touch(hash(3), Some("b"));
+        state.touch(hash(4), None);
+        for (seed, bytes) in [(1, 10), (2, 20), (3, 5), (4, 7)] {
+            state.entries.get_mut(&hash(seed)).unwrap().bytes = bytes;
+        }
+        let usages = state.group_usages();
+        // Most recently used first.
+        assert_eq!(usages.len(), 2);
+        assert_eq!(usages[0].name, "b");
+        assert_eq!((usages[0].entries, usages[0].bytes), (1, 5));
+        assert_eq!(usages[1].name, "a");
+        assert_eq!((usages[1].entries, usages[1].bytes), (2, 30));
+        let last = state.entries[&hash(2)].last_used_ms;
+        assert_eq!(
+            usages[1].last_used,
+            UNIX_EPOCH + Duration::from_millis(last)
+        );
     }
 }

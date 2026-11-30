@@ -727,3 +727,57 @@ async fn stats_count_reads_evictions_and_refetches() {
     assert_eq!(cache.stats().refetched, 1);
     cache.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn groups_report_their_entries_and_survive_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    add_in(&cache, 1, MIB, "a").await;
+    add_in(&cache, 2, MIB, "a").await;
+    add_in(&cache, 3, MIB, "b").await;
+    cache.evict().await.unwrap();
+    let groups = cache.groups();
+    let summary: Vec<(&str, usize)> = groups
+        .iter()
+        .map(|group| (group.name.as_str(), group.entries))
+        .collect();
+    assert_eq!(summary, vec![("b", 1), ("a", 2)]);
+    assert!(groups[1].bytes >= 2 * MIB, "{groups:?}");
+    assert!(groups[0].last_used >= groups[1].last_used);
+    cache.shutdown().await.unwrap();
+    drop(cache);
+
+    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    assert_eq!(cache.groups(), groups);
+    cache.clear().await.unwrap();
+    assert!(cache.groups().is_empty());
+    cache.shutdown().await.unwrap();
+    drop(cache);
+
+    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    assert!(cache.groups().is_empty());
+    cache.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_group_goes_with_its_last_entry() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BlobCache::load(dir.path(), config(4 * MIB)).await.unwrap();
+    add_in(&cache, 1, MIB, "old").await;
+    for seed in 2..5 {
+        add_in(&cache, seed, MIB, "new").await;
+    }
+    // Down to 2.8 MiB: the blob of "old" and one of "new" go.
+    cache.evict().await.unwrap();
+    cache.evict().await.unwrap();
+    let names: Vec<String> = cache.groups().into_iter().map(|group| group.name).collect();
+    assert_eq!(names, vec!["new".to_owned()]);
+    cache.shutdown().await.unwrap();
+    drop(cache);
+
+    // The name is gone from disk too.
+    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let names: Vec<String> = cache.groups().into_iter().map(|group| group.name).collect();
+    assert_eq!(names, vec!["new".to_owned()]);
+    cache.shutdown().await.unwrap();
+}

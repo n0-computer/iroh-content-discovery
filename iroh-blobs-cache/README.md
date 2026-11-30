@@ -37,7 +37,8 @@ everything else.
   bytes count as reclaiming until a collection has deleted them.
 - The entries live in `cache.redb` in the store directory. Uses are written
   every few seconds, and durably every `save_interval` and on `shutdown`.
-- `forget(group)` removes a group's entries, and `clear()` removes all.
+- `groups()` lists the groups with their entries, bytes, and last use.
+  `forget(group)` removes a group's entries, and `clear()` removes all.
 - `stats()` counts hits, misses, evictions, and refetches of evicted blobs.
   Readers report hits and misses with `record_hit` and `record_miss`.
 

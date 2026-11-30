@@ -201,7 +201,15 @@ touched. It is untracked once the response ends, and the next GC deletes it.
 ### Groups
 
 - A use can name a group. The entry keeps the group of its last use that
-  named one.
+  named one. Group names are interned: `cache.redb` stores each name once,
+  in `groups`, and an entry holds the id.
+- `groups()` lists every group with its number of entries, their bytes as
+  the last pass measured them, and the last use. Most recently used come
+  first. The bytes include entries of tagged content, so a site that is
+  available offline shows what it stores.
+- A group goes once its last entry goes, at the latest with the next pass.
+  Group names are a browsing history, so they stay no longer than the
+  content.
 - `forget(group)` removes the entries whose last use was in that group.
   Files that another group used since stay. `clear()` removes every entry
   and group. Both write durably before they return, since "remove site
