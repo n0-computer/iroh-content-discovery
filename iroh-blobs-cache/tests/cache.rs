@@ -13,6 +13,7 @@ use std::{
 
 use iroh_blobs::{
     Hash, HashAndFormat,
+    api::TempTag,
     hashseq::HashSeq,
     protocol::{ChunkRanges, ChunkRangesExt},
     store::{
@@ -102,13 +103,19 @@ async fn put(cache: &BlobCache, data: Vec<u8>) -> Hash {
         .hash()
 }
 
+/// Takes a temp tag of the raw blob `hash`, as a reader does before it fetches.
+async fn hold(cache: &BlobCache, hash: Hash) -> TempTag {
+    let tags = cache.store().tags();
+    tags.temp_tag(HashAndFormat::raw(hash)).await.unwrap()
+}
+
 /// Stores a distinct blob of `len` bytes as a reader does, and records its use in `group`.
 async fn add_in(cache: &BlobCache, seed: u32, len: u64, group: Option<&str>) -> Hash {
     let hash = Hash::new(data(seed, len));
-    let protection = cache.temp_protect(hash).await.unwrap();
+    let temp_tag = hold(cache, hash).await;
     assert_eq!(put(cache, data(seed, len)).await, hash);
     cache.touch(hash, group).await.unwrap();
-    drop(protection);
+    drop(temp_tag);
     hash
 }
 
@@ -125,10 +132,10 @@ async fn tag(cache: &BlobCache, name: &str, content: HashAndFormat) {
 /// Stores a distinct 1 MiB blob and tags it as `tag-<seed>`, without caching it.
 async fn add_tagged(cache: &BlobCache, seed: u32) -> Hash {
     let hash = Hash::new(data(seed, MIB));
-    let protection = cache.temp_protect(hash).await.unwrap();
+    let temp_tag = hold(cache, hash).await;
     put(cache, data(seed, MIB)).await;
     tag(cache, &format!("tag-{seed}"), HashAndFormat::raw(hash)).await;
-    drop(protection);
+    drop(temp_tag);
     hash
 }
 
@@ -243,30 +250,37 @@ async fn a_mem_store_works_without_directories() {
 }
 
 #[tokio::test]
-async fn tagged_and_temp_protected_blobs_stay() {
+async fn tagged_and_temp_tagged_blobs_stay() {
     // 4 MiB besides the held blobs, over the high water mark of 2.7 MiB.
     let (_dir, cache) = temp(config(FILL)).await;
     let tagged = add(&cache, 1).await;
-    let temp_protected = add(&cache, 2).await;
+    let temp_tagged = add(&cache, 2).await;
     let plain = add(&cache, 3).await;
     for seed in 4..7 {
         add(&cache, seed).await;
     }
     tag(&cache, "site", HashAndFormat::raw(tagged)).await;
-    let _protection = cache.temp_protect(temp_protected).await.unwrap();
-    // Like a download in progress: temp-protected, but not cached.
-    let _download = cache.temp_protect(Hash::new(b"not stored")).await.unwrap();
+    let temp_tag = hold(&cache, temp_tagged).await;
+    // Like a download in progress: temp-tagged, but not cached.
+    let _download = hold(&cache, Hash::new(b"not stored")).await;
 
     cache.set_max_bytes(3 * MIB);
     let usage = cache.evict().await.unwrap();
     assert!(usage.tagged >= MIB, "{usage:?}");
-    assert!(usage.temp_protected >= MIB, "{usage:?}");
+    assert!(usage.cached < 3 * MIB, "{usage:?}");
     wait_gone(&cache, plain).await;
     wait_for_gc(&cache).await;
     assert!(has(&cache, tagged).await);
-    assert!(has(&cache, temp_protected).await);
+    assert!(has(&cache, temp_tagged).await);
     // Eviction skipped them, rather than counting bytes GC would not free.
     assert_eq!(cache.evict().await.unwrap().entries, 4);
+
+    // Without the temp tag, the blob counts again.
+    cache.set_max_bytes(FILL);
+    let before = cache.evict().await.unwrap().cached;
+    drop(temp_tag);
+    let usage = cache.evict().await.unwrap();
+    assert!(usage.cached >= before + MIB, "{usage:?}");
     close(&cache).await;
 }
 
@@ -293,11 +307,14 @@ async fn overlapping_passes_release_the_excess_once() {
 
 #[tokio::test]
 async fn a_configuration_that_cannot_work_is_rejected() {
-    let broken: [fn(&mut CacheConfig); 4] = [
+    let broken: [fn(&mut CacheConfig); 7] = [
         |config| config.low_water = 2.0,
         |config| config.high_water = f64::NAN,
         |config| config.eviction_interval = Duration::ZERO,
         |config| config.probation_share = 1.5,
+        |config| config.tag_prefix = "cache".into(),
+        |config| config.tag_prefix = "/".into(),
+        |config| config.tag_prefix = "cache/media/".into(),
     ];
     for change in broken {
         let mut config = config(10 * MIB);
@@ -315,13 +332,10 @@ async fn a_configuration_that_cannot_work_is_rejected() {
 #[tokio::test]
 async fn debug_output_does_not_list_the_cache_and_shutdown_twice_is_fine() {
     let (_dir, cache) = temp(config(64 * MIB)).await;
-    let hash = add(&cache, 1).await;
-    let protection = cache.temp_protect(hash).await.unwrap();
+    add(&cache, 1).await;
     let other = add(&cache, 2).await;
-    for output in [format!("{cache:?}"), format!("{protection:?}")] {
-        assert!(!output.contains(&other.to_string()), "{output}");
-    }
-    drop(protection);
+    let output = format!("{cache:?}");
+    assert!(!output.contains(&other.to_string()), "{output}");
     cache.shutdown().await.unwrap();
     close(&cache).await;
 }
@@ -361,10 +375,10 @@ async fn a_hash_sequence_tag_keeps_its_children() {
     add(&cache, 4).await;
     let seq = HashSeq::from_iter([child]).into_inner().to_vec();
     let seq_hash = Hash::new(&seq);
-    let protection = cache.temp_protect(seq_hash).await.unwrap();
+    let temp_tag = hold(&cache, seq_hash).await;
     put(&cache, seq).await;
     tag(&cache, "site", HashAndFormat::hash_seq(seq_hash)).await;
-    drop(protection);
+    drop(temp_tag);
     let tagged = cache.tagged().await.unwrap();
     assert_eq!(tagged.len(), 1);
     assert_eq!(tagged[0].name, "site".into());
@@ -434,17 +448,17 @@ async fn many_small_blobs_keep_about_the_limit() {
     close(&cache).await;
 }
 
-/// Review B3: a temp protection taken after eviction keeps the blob through GC.
+/// Review B3: a temp tag taken after eviction keeps the blob through GC.
 #[tokio::test]
-async fn a_temp_protection_keeps_an_evicted_blob_through_gc() {
+async fn a_temp_tag_keeps_an_evicted_blob_through_gc() {
     let (_dir, cache) = temp(config(64 * MIB)).await;
     let hash = add(&cache, 1).await;
     cache.evict().await.unwrap();
     assert!(cache.forget("test").await.unwrap() >= MIB);
-    let protection = cache.temp_protect(hash).await.unwrap();
+    let temp_tag = hold(&cache, hash).await;
     wait_for_gc(&cache).await;
     assert!(has(&cache, hash).await);
-    drop(protection);
+    drop(temp_tag);
     wait_gone(&cache, hash).await;
     close(&cache).await;
 }
@@ -571,10 +585,10 @@ async fn partial_blobs_count_what_is_present() {
 
     let store = MemStore::new();
     let cache = BlobCache::new(store.clone(), config(FILL)).await.unwrap();
-    let protection = cache.temp_protect(hash).await.unwrap();
+    let temp_tag = hold(&cache, hash).await;
     store.import_bao_bytes(hash, ranges, bao).await.unwrap();
     cache.touch(hash, None).await.unwrap();
-    drop(protection);
+    drop(temp_tag);
     let usage = cache.evict().await.unwrap();
     // The present bytes and the outboard of the whole blob, 16 KiB.
     let expected = MIB + 16 * 1024..MIB + 64 * 1024;
@@ -619,10 +633,10 @@ async fn blobs_a_moved_tag_left_count_as_reclaiming() {
 
     // Same size, so the tagged total does not change.
     let new = Hash::new(data(2, MIB));
-    let protection = cache.temp_protect(new).await.unwrap();
+    let temp_tag = hold(&cache, new).await;
     put(&cache, data(2, MIB)).await;
     tag(&cache, "tag-1", HashAndFormat::raw(new)).await;
-    drop(protection);
+    drop(temp_tag);
     let usage = cache.evict().await.unwrap();
     assert!(usage.reclaiming >= MIB, "{usage:?}");
     assert!(usage.tagged >= MIB, "{usage:?}");
@@ -665,11 +679,11 @@ async fn an_entry_of_a_blob_not_in_the_store_is_dropped() {
     wait_for_first_pass(&cache).await;
     cache.touch(Hash::new(b"never stored"), None).await.unwrap();
     let fetching = Hash::new(b"being fetched");
-    let protection = cache.temp_protect(fetching).await.unwrap();
+    let temp_tag = hold(&cache, fetching).await;
     cache.touch(fetching, None).await.unwrap();
     // One pass that finds a blob missing is not enough.
     assert_eq!(cache.evict().await.unwrap().entries, 2);
-    drop(protection);
+    drop(temp_tag);
     assert_eq!(cache.evict().await.unwrap().entries, 1);
     assert_eq!(cache.evict().await.unwrap().entries, 0);
     close(&cache).await;
@@ -685,7 +699,7 @@ async fn a_blob_fetched_after_a_pass_found_it_missing_keeps_its_entry() {
     // A read touches the blob before its first bytes arrive.
     cache.touch(hash, Some("site")).await.unwrap();
     assert_eq!(cache.evict().await.unwrap().entries, 1);
-    // The fetch completes, and the read's protection ends.
+    // The fetch completes, and the read's temp tag ends.
     put(&cache, bytes).await;
     assert_eq!(cache.evict().await.unwrap().entries, 1);
     assert_eq!(cache.evict().await.unwrap().entries, 1);
@@ -805,4 +819,53 @@ async fn a_group_goes_with_its_last_entry() {
     let names: Vec<String> = cache.groups().into_iter().map(|group| group.name).collect();
     assert_eq!(names, ["new"]);
     close(&cache).await;
+}
+
+/// Lists the names of the tags under `prefix`.
+async fn tag_names(cache: &BlobCache, prefix: &str) -> Vec<String> {
+    let mut tags = cache.store().tags().list_prefix(prefix).await.unwrap();
+    let mut names = Vec::new();
+    while let Some(tag) = n0_future::StreamExt::next(&mut tags).await {
+        names.push(String::from_utf8(tag.unwrap().name.0.to_vec()).unwrap());
+    }
+    names
+}
+
+#[tokio::test]
+async fn two_caches_share_a_store_and_skip_what_both_keep() {
+    let store = MemStore::new_with_opts(mem::Options {
+        gc_config: gc(FAST_GC),
+    });
+    let one = BlobCache::new(store.clone(), config(FILL)).await.unwrap();
+    let media = config(FILL).with_tag_prefix("media/");
+    let two = BlobCache::new(store.clone(), media).await.unwrap();
+    // The oldest blob of both, so the first to go if either counted it.
+    let shared = add(&one, 0).await;
+    two.touch(shared, Some("test")).await.unwrap();
+    let mut own = [Vec::new(), Vec::new()];
+    for seed in 1..5 {
+        own[0].push(add(&one, seed).await);
+        own[1].push(add(&two, seed + 10).await);
+    }
+    assert_eq!(tag_names(&one, "cache/").await.len(), 5);
+    assert_eq!(tag_names(&two, "media/").await.len(), 5);
+
+    for cache in [&one, &two] {
+        let usage = cache.evict().await.unwrap();
+        // Four own blobs count. The other cache's five are tagged content.
+        assert!((4 * MIB..5 * MIB).contains(&usage.cached), "{usage:?}");
+        assert!(usage.tagged >= 5 * MIB, "{usage:?}");
+        assert_eq!(usage.entries, 5, "{usage:?}");
+    }
+    for (cache, own) in [(&one, &own[0]), (&two, &own[1])] {
+        // Down to 2.1 MiB: the two oldest own blobs go, not the shared one.
+        cache.set_max_bytes(3 * MIB);
+        cache.evict().await.unwrap();
+        wait_gone(cache, own[1]).await;
+        assert!(has(cache, own[2]).await);
+    }
+    wait_for_gc(&one).await;
+    assert!(has(&one, shared).await);
+    one.shutdown().await.unwrap();
+    close(&two).await;
 }

@@ -13,10 +13,6 @@ use iroh_blobs::{Hash, HashAndFormat, api::Tag};
 
 use crate::{GroupUsage, Stats, Usage};
 
-/// Prefix of every membership tag.
-pub(crate) const PREFIX: &str = "cache/";
-/// The first tag name after every name that starts with [`PREFIX`].
-pub(crate) const PREFIX_END: &str = "cache0";
 /// Number of evicted hashes kept to count refetches, 128 KiB.
 const EVICTED_RING: usize = 4096;
 
@@ -30,29 +26,60 @@ pub(crate) enum TagOp {
     DeletePrefix(Vec<u8>),
 }
 
-/// Returns the membership tag of `hash` in `group`, or without a group.
+/// The prefix of every membership tag of a cache, such as `cache/`.
 ///
-/// `%` and `/` in group names are escaped, so a group never reads as a hash
-/// or as another group.
-fn tag_name(group: Option<&str>, hash: Hash) -> Tag {
-    match group {
-        Some(group) => Tag::from(format!("{PREFIX}{}/{hash}", escape(group))),
-        None => Tag::from(format!("{PREFIX}{hash}")),
+/// It is one name segment and a `/`, so the prefixes of two caches are never
+/// prefixes of one another.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Prefix(String);
+
+impl Prefix {
+    /// Returns the prefix, or `None` if it is not one segment followed by `/`.
+    pub(crate) fn new(prefix: &str) -> Option<Self> {
+        let name = prefix.strip_suffix('/')?;
+        (!name.is_empty() && !name.contains('/')).then(|| Self(prefix.to_owned()))
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    /// Returns the first tag name after every name that starts with the prefix.
+    pub(crate) fn end(&self) -> String {
+        // `0` follows `/` in ASCII.
+        format!("{}0", &self.0[..self.0.len() - 1])
+    }
+
+    /// Returns the membership tag of `hash` in `group`, or without a group.
+    ///
+    /// `%` and `/` in group names are escaped, so a group never reads as a
+    /// hash or as another group.
+    pub(crate) fn tag_name(&self, group: Option<&str>, hash: Hash) -> Tag {
+        match group {
+            Some(group) => Tag::from(format!("{}{}/{hash}", self.0, escape(group))),
+            None => Tag::from(format!("{}{hash}", self.0)),
+        }
+    }
+
+    /// Returns the prefix of every membership tag of `group`.
+    fn group_prefix(&self, group: &str) -> Vec<u8> {
+        format!("{}{}/", self.0, escape(group)).into_bytes()
+    }
+
+    /// Returns the group of a membership tag, `None` for no group, or `Err` if it is none.
+    pub(crate) fn group_of(&self, name: &Tag) -> Result<Option<String>, ()> {
+        let rest = name.0.strip_prefix(self.0.as_bytes()).ok_or(())?;
+        let rest = std::str::from_utf8(rest).map_err(|_| ())?;
+        match rest.rsplit_once('/') {
+            Some((group, _)) => unescape(group).map(Some),
+            None => Ok(None),
+        }
     }
 }
 
-/// Returns the prefix of every membership tag of `group`.
-fn group_prefix(group: &str) -> Vec<u8> {
-    format!("{PREFIX}{}/", escape(group)).into_bytes()
-}
-
-/// Returns the group of a membership tag, `None` for no group, or `Err` if it is none.
-pub(crate) fn group_of(name: &Tag) -> Result<Option<String>, ()> {
-    let rest = name.0.strip_prefix(PREFIX.as_bytes()).ok_or(())?;
-    let rest = std::str::from_utf8(rest).map_err(|_| ())?;
-    match rest.rsplit_once('/') {
-        Some((group, _)) => unescape(group).map(Some),
-        None => Ok(None),
+impl Default for Prefix {
+    fn default() -> Self {
+        Self(crate::DEFAULT_TAG_PREFIX.to_owned())
     }
 }
 
@@ -239,9 +266,10 @@ pub(crate) type Observed = HashMap<Hash, Vec<Option<String>>>;
 /// The state of a cache, behind one lock.
 #[derive(Debug, Default)]
 pub(crate) struct State {
+    pub(crate) prefix: Prefix,
     pub(crate) entries: HashMap<Hash, Entry>,
-    /// Number of temp protections per blob.
-    pub(crate) temp_protected: HashMap<Hash, usize>,
+    /// Every blob that temp tags kept at the last pass, roots and children.
+    pub(crate) temp_tagged: HashSet<Hash>,
     pub(crate) tagged: Tagged,
     pub(crate) reclaiming: HashMap<Hash, Reclaim>,
     /// Membership tag changes not applied to the store yet, oldest first.
@@ -255,6 +283,13 @@ pub(crate) struct State {
 }
 
 impl State {
+    pub(crate) fn new(prefix: Prefix) -> Self {
+        Self {
+            prefix,
+            ..Self::default()
+        }
+    }
+
     /// Records a use of `hash` if that needs no new membership tag, and returns whether it did.
     ///
     /// Returns `false` while tag changes are queued, since the entry's tag
@@ -308,25 +343,16 @@ impl State {
                 }
             }
         }
-        self.ops.push_back(TagOp::Set(tag_name(group, hash), hash));
+        let name = self.prefix.tag_name(group, hash);
+        self.ops.push_back(TagOp::Set(name, hash));
     }
 
-    pub(crate) fn add_temp_protection(&mut self, hash: Hash) {
-        *self.temp_protected.entry(hash).or_default() += 1;
-    }
-
-    pub(crate) fn remove_temp_protection(&mut self, hash: Hash) {
-        if let hash_map::Entry::Occupied(mut count) = self.temp_protected.entry(hash) {
-            *count.get_mut() -= 1;
-            if *count.get() == 0 {
-                count.remove();
-            }
-        }
-    }
-
-    /// Returns whether eviction leaves `hash` alone: tagged or temp-protected.
+    /// Returns whether something else keeps `hash`: another named tag or a temp tag.
+    ///
+    /// Evicting the entry of such a blob frees nothing, so it does not count
+    /// and eviction leaves it alone.
     pub(crate) fn is_protected(&self, hash: &Hash) -> bool {
-        self.tagged.hashes.contains_key(hash) || self.temp_protected.contains_key(hash)
+        self.tagged.hashes.contains_key(hash) || self.temp_tagged.contains(hash)
     }
 
     /// Removes the entry of `hash` without touching its tags.
@@ -347,7 +373,7 @@ impl State {
     pub(crate) fn remove(&mut self, hash: Hash) -> Option<Entry> {
         let entry = self.drop_entry(hash)?;
         for membership in &entry.groups {
-            let name = tag_name(membership.group.as_deref(), hash);
+            let name = self.prefix.tag_name(membership.group.as_deref(), hash);
             self.ops.push_back(TagOp::Delete(name));
         }
         Some(entry)
@@ -371,7 +397,7 @@ impl State {
         }
     }
 
-    /// Returns the entries that eviction may remove: not tagged or temp-protected.
+    /// Returns the entries that eviction may remove: the ones nothing else keeps.
     pub(crate) fn candidates(&self) -> Candidates {
         let mut candidates = Candidates::default();
         for (hash, entry) in &self.entries {
@@ -434,7 +460,8 @@ impl State {
         if !found {
             return 0;
         }
-        self.ops.push_back(TagOp::DeletePrefix(group_prefix(name)));
+        self.ops
+            .push_back(TagOp::DeletePrefix(self.prefix.group_prefix(name)));
         let mut bytes = 0;
         for hash in emptied {
             let protected = self.is_protected(&hash);
@@ -449,8 +476,8 @@ impl State {
 
     /// Removes every entry and group, and queues the removal of every tag.
     pub(crate) fn clear(&mut self) {
-        self.ops
-            .push_back(TagOp::DeletePrefix(PREFIX.as_bytes().to_vec()));
+        let prefix = self.prefix.as_str().as_bytes().to_vec();
+        self.ops.push_back(TagOp::DeletePrefix(prefix));
         let hashes: Vec<Hash> = self.entries.keys().copied().collect();
         for hash in hashes {
             self.drop_entry(hash);
@@ -554,6 +581,10 @@ mod tests {
         Hash::new([seed])
     }
 
+    fn tag_name(group: Option<&str>, hash: Hash) -> Tag {
+        Prefix::default().tag_name(group, hash)
+    }
+
     /// Returns the queued tag changes, and applies them.
     fn drain_ops(state: &mut State) -> Vec<TagOp> {
         std::iter::from_fn(|| state.ops.pop_front()).collect()
@@ -626,7 +657,7 @@ mod tests {
         state.touch(hash(1), None);
         assert_eq!(state.usage.reclaiming, 0);
         assert!(state.reclaiming.is_empty());
-        state.add_temp_protection(hash(1));
+        state.temp_tagged.insert(hash(1));
         state.remove(hash(1));
         assert!(state.reclaiming.is_empty());
     }
@@ -722,16 +753,33 @@ mod tests {
 
     #[test]
     fn group_names_are_escaped_in_tags() {
+        let prefix = Prefix::default();
         let hash = hash(1);
         for group in ["a/b", "100%", "%2F", "", "/"] {
-            let tag = tag_name(Some(group), hash);
-            assert_eq!(group_of(&tag), Ok(Some(group.to_owned())), "{tag:?}");
-            assert!(tag.0.starts_with(&group_prefix(group)));
+            let tag = prefix.tag_name(Some(group), hash);
+            assert_eq!(prefix.group_of(&tag), Ok(Some(group.to_owned())), "{tag:?}");
+            assert!(tag.0.starts_with(&prefix.group_prefix(group)));
         }
-        assert_eq!(group_of(&tag_name(None, hash)), Ok(None));
-        assert_eq!(group_of(&Tag::from("offline/x")), Err(()));
+        assert_eq!(prefix.group_of(&prefix.tag_name(None, hash)), Ok(None));
+        assert_eq!(prefix.group_of(&Tag::from("offline/x")), Err(()));
         // A group prefix does not match a group that starts the same.
-        assert!(!tag_name(Some("ab"), hash).0.starts_with(&group_prefix("a")));
-        assert!(!tag_name(None, hash).0.starts_with(&group_prefix("a")));
+        let a = prefix.group_prefix("a");
+        assert!(!prefix.tag_name(Some("ab"), hash).0.starts_with(&a));
+        assert!(!prefix.tag_name(None, hash).0.starts_with(&a));
+    }
+
+    #[test]
+    fn a_prefix_is_one_segment_and_a_slash() {
+        for valid in ["cache/", "c/", "media-cache/"] {
+            let prefix = Prefix::new(valid).unwrap();
+            let end = prefix.end();
+            assert!(valid < end.as_str() && !end.starts_with(valid), "{end}");
+        }
+        for invalid in ["", "/", "cache", "a/cache/", "cache//", "/cache/"] {
+            assert_eq!(Prefix::new(invalid), None, "{invalid:?}");
+        }
+        // Another cache's tags are never this cache's.
+        let other = Prefix::new("cache2/").unwrap().tag_name(Some("a"), hash(1));
+        assert_eq!(Prefix::default().group_of(&other), Err(()));
     }
 }
