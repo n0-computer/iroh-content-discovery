@@ -6,9 +6,6 @@
 //! plain file, rewritten as a whole: `cache-state`, which holds a magic, a
 //! version byte, and the uses in postcard. A file that cannot be read, or
 //! has another version, is ignored with a warning.
-//!
-//! Earlier versions wrote the last uses to a file `recency`. It is read if
-//! there is no `cache-state`, and deleted after the first save.
 
 use std::{
     collections::HashMap,
@@ -19,7 +16,7 @@ use std::{
 
 use iroh_blobs::Hash;
 use serde::{Deserialize, Serialize};
-use tracing::{info, warn};
+use tracing::warn;
 
 use crate::state::State;
 
@@ -27,8 +24,6 @@ use crate::state::State;
 pub(crate) const FILE: &str = "cache-state";
 /// The snapshot file while it is written.
 const TEMP_FILE: &str = "cache-state.tmp";
-/// The use order file of earlier versions.
-const LEGACY_FILE: &str = "recency";
 /// The first bytes of a snapshot file.
 const MAGIC: &[u8; 4] = b"IBCS";
 /// The format of what follows [`MAGIC`].
@@ -41,12 +36,6 @@ pub(crate) type Uses = HashMap<Hash, (u64, u8)>;
 #[derive(Serialize, Deserialize)]
 struct Contents {
     entries: Vec<([u8; 32], u64, u8)>,
-}
-
-/// The use order of earlier versions.
-#[derive(Deserialize)]
-struct Legacy {
-    entries: Vec<([u8; 32], u64)>,
 }
 
 /// The snapshot file of one cache.
@@ -70,7 +59,7 @@ impl Snapshot {
         self.dir.join(FILE)
     }
 
-    /// Reads the saved uses, or the use order of an earlier version.
+    /// Reads the saved uses.
     ///
     /// Returns no uses if there is no file or it cannot be read. This
     /// blocks.
@@ -80,26 +69,9 @@ impl Snapshot {
                 warn!(path = %self.path().display(), "ignoring an unreadable cache state");
                 Uses::new()
             }),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => self.load_legacy(),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Uses::new(),
             Err(error) => {
                 warn!(%error, path = %self.path().display(), "cannot read the cache state");
-                Uses::new()
-            }
-        }
-    }
-
-    fn load_legacy(&self) -> Uses {
-        let Ok(bytes) = std::fs::read(self.dir.join(LEGACY_FILE)) else {
-            return Uses::new();
-        };
-        match postcard::from_bytes::<Legacy>(&bytes) {
-            Ok(legacy) => legacy
-                .entries
-                .into_iter()
-                .map(|(hash, used)| (Hash::from_bytes(hash), (used, 1)))
-                .collect(),
-            Err(error) => {
-                warn!(%error, "ignoring the unreadable use order of an earlier version");
                 Uses::new()
             }
         }
@@ -131,11 +103,6 @@ impl Snapshot {
         drop(file);
         std::fs::rename(&temp, self.path())?;
         sync_dir(&self.dir);
-        match std::fs::remove_file(self.dir.join(LEGACY_FILE)) {
-            Ok(()) => info!("moved the use order of an earlier version into the cache state"),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => warn!(%error, "cannot delete the use order of an earlier version"),
-        }
         Ok(())
     }
 }
@@ -203,26 +170,6 @@ mod tests {
         let mut other_version = MAGIC.to_vec();
         other_version.push(VERSION + 1);
         std::fs::write(snapshot.path(), other_version).unwrap();
-        assert!(snapshot.load().is_empty());
-    }
-
-    #[test]
-    fn the_order_of_an_earlier_version_is_read_once() {
-        #[derive(Serialize)]
-        struct Written {
-            entries: Vec<([u8; 32], u64)>,
-        }
-        let dir = tempfile::tempdir().unwrap();
-        let hash = Hash::new(b"a");
-        let written = Written {
-            entries: vec![(*hash.as_bytes(), 42)],
-        };
-        let legacy = dir.path().join(LEGACY_FILE);
-        std::fs::write(&legacy, postcard::to_stdvec(&written).unwrap()).unwrap();
-        let snapshot = Snapshot::new(dir.path().to_owned());
-        assert_eq!(snapshot.load()[&hash], (42, 1));
-        snapshot.save(&state_with(&[])).unwrap();
-        assert!(!legacy.exists());
         assert!(snapshot.load().is_empty());
     }
 }

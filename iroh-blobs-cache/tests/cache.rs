@@ -22,7 +22,6 @@ use iroh_blobs::{
     },
 };
 use iroh_blobs_cache::{BlobCache, CacheConfig, CacheError, Stats};
-use serde::Serialize;
 
 const MIB: u64 = 1024 * 1024;
 /// A limit that tests fill a cache under, before they lower it.
@@ -524,60 +523,6 @@ async fn cancelled_passes_leave_the_cache_consistent() {
     assert_eq!(present, usage.entries, "{usage:?}");
     assert!(usage.entries >= 2, "{usage:?}");
     close(&cache).await;
-}
-
-/// The use order file of earlier versions.
-#[derive(Serialize)]
-struct Recency {
-    entries: Vec<([u8; 32], u64)>,
-}
-
-/// Writes blobs with `cache/` tags and a use order, as earlier versions did.
-async fn write_legacy(dir: &Path, seeds: &[u32], used: &[u64]) -> Vec<Hash> {
-    let store = FsStore::load(dir).await.unwrap();
-    let mut hashes = Vec::new();
-    for seed in seeds {
-        let hash = Hash::new(data(*seed, MIB));
-        store
-            .add_bytes(data(*seed, MIB))
-            .with_named_tag(format!("cache/{hash}"))
-            .await
-            .unwrap();
-        hashes.push(hash);
-    }
-    let recency = Recency {
-        entries: hashes
-            .iter()
-            .zip(used)
-            .map(|(hash, used)| (*hash.as_bytes(), *used))
-            .collect(),
-    };
-    std::fs::write(dir.join("recency"), postcard::to_stdvec(&recency).unwrap()).unwrap();
-    store.shutdown().await.unwrap();
-    hashes
-}
-
-#[tokio::test]
-async fn the_use_order_of_earlier_versions_moves_into_the_state() {
-    let dir = tempfile::tempdir().unwrap();
-    // The second blob was used last.
-    let hashes = write_legacy(dir.path(), &[1, 2, 3], &[10, 30, 20]).await;
-
-    let cache = open(dir.path(), config(2 * MIB)).await;
-    // The old tags are the tags of entries without a group.
-    assert_eq!(cache_tags(&cache).await.len(), 3);
-    assert_eq!(cache.evict().await.unwrap().entries, 1);
-    wait_gone(&cache, hashes[0]).await;
-    wait_gone(&cache, hashes[2]).await;
-    assert!(has(&cache, hashes[1]).await);
-    assert_eq!(
-        cache_tags(&cache).await,
-        vec![format!("cache/{}", hashes[1])]
-    );
-    close(&cache).await;
-    // The first save takes over the old order.
-    assert!(!dir.path().join("recency").exists());
-    assert!(dir.path().join("cache-state").exists());
 }
 
 #[tokio::test]

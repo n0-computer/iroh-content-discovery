@@ -159,8 +159,6 @@ touched. It is untracked once the response ends, and the next GC deletes it.
 - Sizes are not saved. The first pass after a start asks the store once for
   each entry. The last use per group is not saved either: after a restart,
   a group's last use is the last use of its newest entry in any group.
-- Earlier versions wrote the use order to a file `recency`. If there is no
-  `cache-state`, it is read, and the first save deletes it.
 - Without a state directory, the order lives in memory only.
 
 ### Temp protection: iroh-blobs temp tags

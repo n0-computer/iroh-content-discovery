@@ -497,8 +497,7 @@ impl BlobCache {
     /// Turn the store's garbage collection on, or evicted blobs stay. The
     /// entries come from the membership tags in the store, and their order
     /// from `cache-state` in [`CacheConfig::state_dir`]. Entries without a
-    /// saved use count as the oldest. The use order file of earlier versions
-    /// is read if there is no `cache-state`. Call it within a Tokio runtime.
+    /// saved use count as the oldest. Call it within a Tokio runtime.
     ///
     /// # Errors
     ///

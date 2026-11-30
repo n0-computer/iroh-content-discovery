@@ -1,9 +1,7 @@
 //! The membership tags: one raw tag per blob and group.
 //!
 //! A blob used in group `g` has the tag `cache/<g>/<hash>`, and a blob used
-//! without a group has `cache/<hash>`. Earlier versions of the crate used the
-//! second form for every blob, so their tags are entries without a group.
-//! The tags are the source of truth for what the cache holds: they keep the
+//! without a group has `cache/<hash>`. The tags are the source of truth for what the cache holds: they keep the
 //! blobs from garbage collection, and they survive a lost state file.
 //!
 //! Group names may contain any character. `%` and `/` are escaped in tag
