@@ -27,10 +27,10 @@ use std::{
     fmt,
     str::FromStr,
     sync::{
-        Mutex,
+        Arc, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use axum::http::StatusCode;
@@ -38,7 +38,7 @@ use iroh::PublicKey;
 use iroh_blobs::{Hash, HashAndFormat};
 use n0_error::{AnyError, e, stack_error};
 use n0_future::{Stream, StreamExt, task::AbortOnDropHandle};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{OwnedMutexGuard, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::{
@@ -53,6 +53,12 @@ use crate::{
 
 /// Shortest pause between two items of [`Gateway::watch_site`].
 const WATCH_INTERVAL: Duration = Duration::from_millis(250);
+
+/// How long a failed update to a record is not tried again.
+///
+/// Lookups find the same record until the name moves on, and each one
+/// would otherwise start a save that fails the same way.
+const FOLLOW_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// A site: content named by its hash, or a Pkarr name.
 ///
@@ -175,9 +181,11 @@ pub enum Offline {
 pub struct Storage {
     /// Bytes of cached content, which count against the limit.
     pub cached: u64,
-    /// Bytes of content of sites available offline, outside the limit.
+    /// Bytes of tagged content, outside the limit.
     ///
-    /// This includes the stored Pkarr records, which are small.
+    /// This is mostly the content of sites available offline, and of saves
+    /// that are not done yet. It also includes the stored Pkarr records,
+    /// which are small, and content under any other tag of the store.
     pub offline: u64,
     /// The limit for cached content.
     pub limit: u64,
@@ -242,6 +250,12 @@ pub(crate) struct Sites {
     next_id: AtomicU64,
     /// The task that continues saves after a start.
     resume: Mutex<Option<AbortOnDropHandle<()>>>,
+    /// One lock per site, held while a save plans and while the site is turned off.
+    ///
+    /// A save that plans after the site was turned off thus sees its tags gone.
+    locks: Mutex<HashMap<Site, Arc<tokio::sync::Mutex<()>>>>,
+    /// The record sequence number and time of the last failed update of a name.
+    failed_follows: Mutex<HashMap<Site, (i64, Instant)>>,
 }
 
 impl Default for Sites {
@@ -252,6 +266,8 @@ impl Default for Sites {
             changes: watch::Sender::new(0),
             next_id: AtomicU64::new(0),
             resume: Mutex::default(),
+            locks: Mutex::default(),
+            failed_follows: Mutex::default(),
         }
     }
 }
@@ -270,6 +286,21 @@ struct Save {
     done: u64,
     total: Option<u64>,
     task: AbortOnDropHandle<()>,
+}
+
+/// Why a save starts.
+#[derive(Debug)]
+enum Start {
+    /// The user turned the site on, so the save tags its content.
+    User,
+    /// A lookup found this newer record of a name.
+    ///
+    /// The save only updates a site that is still on, or being saved.
+    Follow(n0_mainline::MutableItem),
+    /// The gateway continues a save after a start.
+    ///
+    /// The save only continues if the site is still on, or being saved.
+    Resume,
 }
 
 /// What a save fetches and then tags.
@@ -436,13 +467,25 @@ impl Gateway {
         let local = self.local()?;
         if offline {
             info!(%site, "making site available offline");
-            return match self.start_save(*site, None) {
+            return match self.start_save(*site, Start::User) {
                 Some(planned) => planned.await.unwrap_or(Ok(())),
                 // The running save saves the newest version it can find.
                 None => Ok(()),
             };
         }
         info!(%site, "site no longer available offline");
+        self.turn_off(local, site).await?;
+        Ok(())
+    }
+
+    /// Stops the save of `site` and removes its tags.
+    ///
+    /// Returns the site's lock: no save plans until the caller drops it.
+    async fn turn_off(&self, local: &Local, site: &Site) -> Result<OwnedMutexGuard<()>, SiteError> {
+        // A save holds the lock while it plans, so it is stopped first.
+        self.stop_save(site).await;
+        let guard = self.lock_site(site).await;
+        // A save that started meanwhile waits for the lock, or never needs it.
         self.stop_save(site).await;
         let tags = local.store().tags();
         tags.delete(offline_next_tag(site))
@@ -454,8 +497,25 @@ impl Gateway {
                 .await
                 .map_err(store_failed)?;
         }
+        self.0
+            .sites
+            .failed_follows
+            .lock()
+            .expect("poisoned")
+            .remove(site);
         self.0.sites.changed();
-        Ok(())
+        Ok(guard)
+    }
+
+    /// Returns the lock of `site`, once it is free.
+    async fn lock_site(&self, site: &Site) -> OwnedMutexGuard<()> {
+        let lock = {
+            let mut locks = self.0.sites.locks.lock().expect("poisoned");
+            // Drops the locks that nobody holds or waits for.
+            locks.retain(|_, lock| Arc::strong_count(lock) > 1);
+            locks.entry(*site).or_default().clone()
+        };
+        lock.lock_owned().await
     }
 
     /// Returns a stream of what the gateway stores for `site`.
@@ -490,19 +550,20 @@ impl Gateway {
 
     /// Removes everything the gateway stores for `site`.
     ///
-    /// Turns offline availability off, removes the cache entries whose last
-    /// use was for this site, and for a name, its stored record. Returns the
-    /// bytes the removed entries counted as cached. Garbage collection then
-    /// deletes the blobs, except those that another site used since, or
-    /// that another site available offline keeps.
+    /// Turns offline availability off, removes the cache entries that no
+    /// other site used, and for a name, its stored record. Returns the bytes
+    /// the removed entries counted as cached. Garbage collection then
+    /// deletes the blobs, except those that another site available offline
+    /// keeps.
     ///
     /// # Errors
     ///
     /// Returns [`SiteError::NoCache`] without a cache, and
     /// [`SiteError::Store`] if the store fails.
     pub async fn forget(&self, site: &Site) -> Result<u64, SiteError> {
-        self.set_offline(site, false).await?;
         let local = self.local()?;
+        info!(%site, "forgetting site");
+        let _guard = self.turn_off(local, site).await?;
         if let Site::Name(key) = site {
             local
                 .store()
@@ -602,6 +663,9 @@ impl Gateway {
     }
 
     /// Starts saving the name `key` at `record`, if automatic updates are on.
+    ///
+    /// Does nothing if the name is no longer available offline when the
+    /// save plans, or if an update to the same record failed recently.
     pub(crate) fn follow(&self, key: &[u8; 32], record: n0_mainline::MutableItem) {
         if !self.0.sites.auto_update.load(Ordering::Relaxed) {
             return;
@@ -609,9 +673,24 @@ impl Gateway {
         let Some(site) = Site::name(key) else {
             return;
         };
+        let failed = self
+            .0
+            .sites
+            .failed_follows
+            .lock()
+            .expect("poisoned")
+            .get(&site)
+            .copied();
+        if let Some((sequence, at)) = failed
+            && sequence == record.seq()
+            && at.elapsed() < FOLLOW_RETRY
+        {
+            debug!(%site, sequence, "update to this record failed recently; not trying again yet");
+            return;
+        }
         debug!(%site, sequence = record.seq(), "offline name has a newer record");
         // The receiver is not needed: the save logs its own failures.
-        drop(self.start_save(site, Some(record)));
+        drop(self.start_save(site, Start::Follow(record)));
     }
 
     /// Continues the saves that were running before the gateway started.
@@ -632,7 +711,7 @@ impl Gateway {
             };
             for site in sites {
                 debug!(%site, "continuing save");
-                drop(gateway.start_save(site, None));
+                drop(gateway.start_save(site, Start::Resume));
             }
         });
         *self.0.sites.resume.lock().expect("poisoned") = Some(AbortOnDropHandle::new(task));
@@ -685,12 +764,11 @@ impl Gateway {
     /// Starts a save of `site`, unless one runs.
     ///
     /// The receiver gets the result of the first step, which finds and tags
-    /// the content. `record` is a record of a name to save, which spares a
-    /// lookup.
+    /// the content.
     fn start_save(
         &self,
         site: Site,
-        record: Option<n0_mainline::MutableItem>,
+        start: Start,
     ) -> Option<oneshot::Receiver<Result<(), SiteError>>> {
         let mut saves = self.0.sites.saves.lock().expect("poisoned");
         if saves.contains_key(&site) {
@@ -701,7 +779,7 @@ impl Gateway {
         let (planned, receiver) = oneshot::channel();
         // The lock is held until the save is listed, so the task, which
         // takes the lock to remove itself, cannot end before that.
-        let task = n0_future::task::spawn(self.clone().save(site, id, record, planned));
+        let task = n0_future::task::spawn(self.clone().save(site, id, start, planned));
         saves.insert(
             site,
             Save {
@@ -729,12 +807,16 @@ impl Gateway {
         self,
         site: Site,
         id: u64,
-        record: Option<n0_mainline::MutableItem>,
+        start: Start,
         planned: oneshot::Sender<Result<(), SiteError>>,
     ) {
+        let followed = match &start {
+            Start::Follow(record) => Some(record.seq()),
+            Start::User | Start::Resume => None,
+        };
         let result = async {
             let local = self.local()?;
-            let plan = self.plan(local, &site, record).await;
+            let plan = self.plan(local, &site, start).await;
             let plan = match plan {
                 Ok(plan) => {
                     planned.send(Ok(())).ok();
@@ -764,9 +846,20 @@ impl Gateway {
         }
         .await;
         let result: Result<(), SiteError> = result;
-        if let Err(error) = result {
-            warn!(%site, %error, "save stopped; it continues on the next start");
+        let mut failed_follows = self.0.sites.failed_follows.lock().expect("poisoned");
+        match (result, followed) {
+            (Ok(()), _) => {
+                failed_follows.remove(&site);
+            }
+            (Err(error), Some(sequence)) => {
+                warn!(%site, %error, sequence, "update stopped; it is tried again later");
+                failed_follows.insert(site, (sequence, Instant::now()));
+            }
+            (Err(error), None) => {
+                warn!(%site, %error, "save stopped; it continues on the next start");
+            }
         }
+        drop(failed_follows);
         let mut saves = self.0.sites.saves.lock().expect("poisoned");
         if saves.get(&site).is_some_and(|save| save.id == id) {
             saves.remove(&site);
@@ -788,13 +881,35 @@ impl Gateway {
 
     /// Finds the content to save for `site`, and tags it as `offline-next/`.
     ///
-    /// Returns `None` if the site is available offline with that content.
+    /// Returns `None` if the site is available offline with that content,
+    /// or if `start` only updates a site that is on and the site is off.
     async fn plan(
         &self,
         local: &Local,
         site: &Site,
-        record: Option<n0_mainline::MutableItem>,
+        start: Start,
     ) -> Result<Option<Plan>, SiteError> {
+        let (only_if_on, record) = match start {
+            Start::User => (false, None),
+            Start::Follow(record) => (true, Some(record)),
+            Start::Resume => (true, None),
+        };
+        let (root, record) = match site {
+            Site::Content(hash) => (*hash, None),
+            Site::Name(key) => {
+                let record = match record {
+                    Some(record) => record,
+                    None => pkarr_redirect::lookup(self, *key.as_bytes(), Lookup::Save)
+                        .await
+                        .map_err(fetch_failed)?,
+                };
+                let root =
+                    pkarr_redirect::record_content(&record).ok_or(e!(SiteError::NotContent))?;
+                (root, Some(record))
+            }
+        };
+        // Held until the tag is set, so the site cannot turn off meanwhile.
+        let _guard = self.lock_site(site).await;
         let tags = local.store().tags();
         let current = tags.get(offline_tag(site)).await.map_err(store_failed)?;
         let next = tags
@@ -802,42 +917,28 @@ impl Gateway {
             .await
             .map_err(store_failed)?
             .map(|tag| tag.hash_and_format());
-        let label = site.to_string();
-        let (root, record) = match site {
-            Site::Content(hash) => {
-                if current.is_some() {
-                    // Content never changes.
-                    return Ok(None);
-                }
-                (*hash, None)
-            }
-            Site::Name(key) => {
+        if only_if_on && current.is_none() && next.is_none() {
+            debug!(%site, "site is no longer available offline; not saving it");
+            return Ok(None);
+        }
+        if current.is_some_and(|tag| tag.hash == root) {
+            // The same content, perhaps under a newer record.
+            if let (Site::Name(key), Some(record)) = (site, &record) {
                 let key = key.as_bytes();
-                let record = match record {
-                    Some(record) => record,
-                    None => pkarr_redirect::lookup(self, *key, Lookup::Save)
-                        .await
-                        .map_err(fetch_failed)?,
-                };
-                let root =
-                    pkarr_redirect::record_content(&record).ok_or(e!(SiteError::NotContent))?;
-                if current.is_some_and(|tag| tag.hash == root) {
-                    // The same content, perhaps under a newer record.
-                    let tag = offline_record_tag(key);
-                    let stored = local.record(&tag, key).await;
-                    if stored.is_none_or(|stored| stored.seq() < record.seq()) {
-                        local.write_record(&tag, &record).await;
-                    }
-                    if next.is_some() {
-                        tags.delete(offline_next_tag(site))
-                            .await
-                            .map_err(store_failed)?;
-                    }
-                    return Ok(None);
+                let tag = offline_record_tag(key);
+                let stored = local.record(&tag, key).await;
+                if stored.is_none_or(|stored| stored.seq() < record.seq()) {
+                    local.write_record(&tag, record).await;
                 }
-                (root, Some(record))
             }
-        };
+            if next.is_some() {
+                tags.delete(offline_next_tag(site))
+                    .await
+                    .map_err(store_failed)?;
+            }
+            return Ok(None);
+        }
+        let label = site.to_string();
         let content = match next {
             Some(next) if next.hash == root => next,
             _ => self.offline_content(local, root, &label).await?,
@@ -925,7 +1026,73 @@ async fn stored_content(local: &Local, root: Hash) -> HashAndFormat {
 
 #[cfg(test)]
 mod tests {
+    use iroh::{Endpoint, endpoint::presets};
+    use iroh_blobs::store::mem::MemStore;
+    use iroh_blobs_cache::{BlobCache, CacheConfig};
+    use iroh_mainline_endpoint_discovery::BLAKE3_DOMAIN;
+    use simple_dns::{
+        CLASS, Packet, ResourceRecord,
+        rdata::{HTTPS, RData, SVCB},
+    };
+
     use super::*;
+
+    /// Returns a record of `key` that points at the content `root`.
+    fn record(
+        key: &n0_mainline::SigningKey,
+        root: Hash,
+        sequence: i64,
+    ) -> n0_mainline::MutableItem {
+        let name = z32::encode(key.verifying_key().as_bytes());
+        let target = format!("{}.{BLAKE3_DOMAIN}", z32::encode(root.as_bytes()));
+        let mut packet = Packet::new_reply(0);
+        packet.answers.push(ResourceRecord::new(
+            name.as_str().try_into().unwrap(),
+            CLASS::IN,
+            300,
+            RData::HTTPS(HTTPS(SVCB::new(0, target.as_str().try_into().unwrap()))),
+        ));
+        let bytes = packet.build_bytes_vec_compressed().unwrap();
+        n0_mainline::MutableItem::new(key, &bytes, sequence, None)
+    }
+
+    #[tokio::test]
+    async fn a_lookup_that_ends_after_turning_off_does_not_save_the_name() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let store = MemStore::new();
+            let cache = BlobCache::new(store.clone(), CacheConfig::new(1 << 20))
+                .await
+                .unwrap();
+            let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+            let gateway = Gateway::with_cache(endpoint.clone(), None, cache.clone());
+            // A complete blob that cannot be a hash sequence needs no network.
+            let root = store.blobs().add_bytes(vec![1; 100]).await.unwrap().hash;
+            let key = n0_mainline::SigningKey::from_bytes(&[5; 32]);
+            let site = Site::name(key.verifying_key().as_bytes()).unwrap();
+
+            // The lookup started while the name was on, and ends now.
+            gateway.follow(key.verifying_key().as_bytes(), record(&key, root, 2));
+            while gateway
+                .0
+                .sites
+                .saves
+                .lock()
+                .expect("poisoned")
+                .contains_key(&site)
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(gateway.site(&site).await.unwrap().offline, Offline::Off);
+            let tags = store.tags();
+            assert!(tags.get(offline_next_tag(&site)).await.unwrap().is_none());
+            assert!(tags.get(offline_tag(&site)).await.unwrap().is_none());
+
+            cache.shutdown().await.unwrap();
+            endpoint.close().await;
+        })
+        .await
+        .expect("test timed out");
+    }
 
     #[test]
     fn labels_round_trip_and_reject_other_hosts() {
