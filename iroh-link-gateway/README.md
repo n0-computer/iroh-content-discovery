@@ -211,6 +211,10 @@ The fallback has these limits:
   listing and no redirect.
 - It skips navigations (`Sec-Fetch-Mode: navigate`), so a page shown on its
   own comes from the current content only.
+- A request with `Sec-Fetch-Site` must be `same-origin`. So other sites
+  cannot read files that the key no longer names. On the `/pkarr/<key>/`
+  path route, pages are sandboxed without an origin of their own, so
+  browsers mark their requests `cross-site` and the fallback does not apply.
 - Old contents must be in memory or in the store, which needs no network.
   If the newest of them is not, the gateway fetches it in the background
   for later requests, and tries again after two minutes at the earliest.

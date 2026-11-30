@@ -272,7 +272,7 @@ pub(crate) async fn redirect(
         }
         // A page shown before the name moved may ask for a file only its own
         // version has, such as a lazily loaded chunk with a hashed name.
-        let retry = (!previous.is_empty() && !is_navigation(&incoming.headers))
+        let retry = (!previous.is_empty() && from_own_page(&incoming.headers))
             .then(|| (url_path(&path), root.clone(), incoming.clone()));
         let served = serve_path(gateway.clone(), root, hash, path, incoming).await;
         return match (served, retry) {
@@ -300,13 +300,20 @@ pub(crate) async fn redirect(
         .into_response())
 }
 
-/// Returns whether the request is a navigation, not a request for a file a page uses.
+/// Returns whether a request is for a file that a page of the key uses.
 ///
-/// Without `Sec-Fetch-Mode`, the request counts as one for a file.
-fn is_navigation(headers: &HeaderMap) -> bool {
-    headers
+/// A navigation is not: a page shown on its own comes from the current
+/// content only. A browser that sends `Sec-Fetch-Site` must mark the request
+/// `same-origin`, so other sites cannot read files the key no longer names.
+/// Without these headers, the request counts as one from the key's own page.
+fn from_own_page(headers: &HeaderMap) -> bool {
+    let navigation = headers
         .get("sec-fetch-mode")
-        .is_some_and(|mode| mode == "navigate")
+        .is_some_and(|mode| mode == "navigate");
+    let other_site = headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin");
+    !navigation && !other_site
 }
 
 /// Serves the file at `url_path` from content the key named before.
@@ -806,6 +813,29 @@ mod tests {
         assert!(!cache.start_fetch(hash, now + PREVIOUS_RETRY / 2, task));
         assert!(cache.start_fetch(Hash::from_bytes([2; 32]), now, task));
         assert!(cache.start_fetch(hash, now + PREVIOUS_RETRY, task));
+    }
+
+    #[test]
+    fn only_requests_from_the_own_page_fall_back() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(*name, HeaderValue::from_static(value));
+            }
+            headers
+        };
+        assert!(from_own_page(&headers(&[])));
+        assert!(from_own_page(&headers(&[
+            ("sec-fetch-mode", "no-cors"),
+            ("sec-fetch-site", "same-origin"),
+        ])));
+        assert!(!from_own_page(&headers(&[("sec-fetch-mode", "navigate")])));
+        for site in ["same-site", "cross-site", "none"] {
+            assert!(!from_own_page(&headers(&[
+                ("sec-fetch-mode", "cors"),
+                ("sec-fetch-site", site),
+            ])));
+        }
     }
 
     #[test]
