@@ -15,6 +15,11 @@ use iroh_blobs_cache::{BlobCache, CacheConfig, CacheError, Stats};
 use serde::Serialize;
 
 const MIB: u64 = 1024 * 1024;
+/// A limit that tests fill a cache under, before they lower it.
+///
+/// Every touch wakes the eviction task. A test that filled a cache under its
+/// final limit could see a pass evict part of it while it fills.
+const FILL: u64 = 1024 * MIB;
 /// How long a test waits for garbage collection before it fails.
 const PATIENCE: Duration = Duration::from_secs(20);
 
@@ -128,7 +133,7 @@ async fn has(cache: &BlobCache, hash: Hash) -> bool {
 #[tokio::test]
 async fn least_recently_used_blobs_go_first() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(10 * MIB)).await.unwrap();
+    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
     let mut blobs = Vec::new();
     for seed in 0..10 {
         blobs.push(add(&cache, seed).await);
@@ -136,6 +141,7 @@ async fn least_recently_used_blobs_go_first() {
     // The oldest becomes the newest.
     cache.touch(blobs[0], None);
 
+    cache.set_max_bytes(10 * MIB);
     let usage = cache.evict().await.unwrap();
     assert!(usage.reclaiming >= 3 * MIB, "{usage:?}");
     assert!(usage.cached <= 7 * MIB + MIB / 10, "{usage:?}");
@@ -157,7 +163,7 @@ async fn least_recently_used_blobs_go_first() {
 async fn tagged_and_temp_protected_blobs_stay() {
     let dir = tempfile::tempdir().unwrap();
     // 4 MiB besides the held blobs, over the high water mark of 2.7 MiB.
-    let cache = BlobCache::load(dir.path(), config(3 * MIB)).await.unwrap();
+    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
     let tagged = add(&cache, 1).await;
     let temp_protected = add(&cache, 2).await;
     let plain = add(&cache, 3).await;
@@ -169,6 +175,7 @@ async fn tagged_and_temp_protected_blobs_stay() {
     // Like a download in progress: temp-protected, but not cached.
     let _download = cache.temp_protect(Hash::new(b"not stored yet"));
 
+    cache.set_max_bytes(3 * MIB);
     let usage = cache.evict().await.unwrap();
     assert!(usage.tagged >= MIB, "{usage:?}");
     assert!(usage.temp_protected >= MIB, "{usage:?}");
@@ -240,11 +247,12 @@ async fn clear_drops_everything_but_tags() {
 async fn overlapping_passes_release_the_excess_once() {
     let dir = tempfile::tempdir().unwrap();
     // No collection during the test, so that the reclaiming count stays.
-    let config = config(10 * MIB).with_gc_interval(Duration::from_secs(3600));
+    let config = config(FILL).with_gc_interval(Duration::from_secs(3600));
     let cache = BlobCache::load(dir.path(), config).await.unwrap();
     for seed in 0..10 {
         add(&cache, seed).await;
     }
+    cache.set_max_bytes(10 * MIB);
     let (first, second) = tokio::join!(cache.evict(), cache.evict());
     first.unwrap();
     second.unwrap();
@@ -308,7 +316,7 @@ async fn debug_output_does_not_list_the_cache() {
 async fn a_hash_sequence_pin_keeps_its_children() {
     let dir = tempfile::tempdir().unwrap();
     // 3 MiB besides the tagged child, over the high water mark of 2.7 MiB.
-    let cache = BlobCache::load(dir.path(), config(3 * MIB)).await.unwrap();
+    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
     // The oldest blob, so the first to go if the tag did not cover it.
     let child = add(&cache, 1).await;
     let plain = add(&cache, 2).await;
@@ -327,6 +335,7 @@ async fn a_hash_sequence_pin_keeps_its_children() {
     assert!(tagged[0].complete);
     assert_eq!(tagged[0].bytes, MIB + 32);
 
+    cache.set_max_bytes(3 * MIB);
     cache.evict().await.unwrap();
     wait_gone(&cache, plain).await;
     wait_for_gc(&cache).await;
@@ -338,13 +347,14 @@ async fn a_hash_sequence_pin_keeps_its_children() {
 #[tokio::test]
 async fn tagged_content_does_not_count_against_the_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(4 * MIB)).await.unwrap();
+    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
     for seed in 0..6 {
         add_tagged(&cache, seed).await;
     }
     add(&cache, 10).await;
     add(&cache, 11).await;
     // 8 MiB on disk, but only 2 MiB of it is cached.
+    cache.set_max_bytes(4 * MIB);
     let usage = cache.evict().await.unwrap();
     assert!(usage.tagged >= 6 * MIB, "{usage:?}");
     assert!((2 * MIB..3 * MIB).contains(&usage.cached), "{usage:?}");
@@ -356,13 +366,14 @@ async fn tagged_content_does_not_count_against_the_limit() {
 async fn untagged_content_does_not_push_out_the_cache() {
     let dir = tempfile::tempdir().unwrap();
     // No collection during the test: the untagged blobs stay on disk.
-    let config = config(4 * MIB).with_gc_interval(Duration::from_secs(3600));
+    let config = config(FILL).with_gc_interval(Duration::from_secs(3600));
     let cache = BlobCache::load(dir.path(), config).await.unwrap();
     for seed in 0..6 {
         add_tagged(&cache, seed).await;
     }
     add(&cache, 10).await;
     add(&cache, 11).await;
+    cache.set_max_bytes(4 * MIB);
     cache.evict().await.unwrap();
     for seed in 0..6 {
         untag(&cache, &format!("tag-{seed}")).await;
@@ -379,11 +390,12 @@ async fn untagged_content_does_not_push_out_the_cache() {
 #[tokio::test]
 async fn many_small_blobs_keep_about_the_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(MIB)).await.unwrap();
+    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
     // 3.2 MiB of blobs that the store keeps in its database.
     for seed in 0..400 {
         add_sized(&cache, seed, 8 * 1024).await;
     }
+    cache.set_max_bytes(MIB);
     let usage = cache.evict().await.unwrap();
     // Down to the low water mark of 0.7 MiB, not to nothing.
     assert!(
@@ -651,11 +663,12 @@ async fn add_used_twice_then_once(cache: &BlobCache) -> Vec<Hash> {
 #[tokio::test]
 async fn blobs_used_once_go_before_blobs_used_again() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(10 * MIB)).await.unwrap();
+    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
     let blobs = add_used_twice_then_once(&cache).await;
 
     // Down to 7 MiB: three or four of the blobs used once go, the oldest
     // first. Each blob takes a little more than 1 MiB on disk.
+    cache.set_max_bytes(10 * MIB);
     cache.evict().await.unwrap();
     wait_gone(&cache, blobs[5]).await;
     wait_for_gc(&cache).await;
@@ -670,10 +683,11 @@ async fn blobs_used_once_go_before_blobs_used_again() {
 #[tokio::test]
 async fn a_probation_share_of_one_evicts_least_recently_used_first() {
     let dir = tempfile::tempdir().unwrap();
-    let config = config(10 * MIB).with_probation_share(1.0);
+    let config = config(FILL).with_probation_share(1.0);
     let cache = BlobCache::load(dir.path(), config).await.unwrap();
     let blobs = add_used_twice_then_once(&cache).await;
 
+    cache.set_max_bytes(10 * MIB);
     cache.evict().await.unwrap();
     wait_gone(&cache, blobs[0]).await;
     wait_for_gc(&cache).await;
@@ -687,7 +701,7 @@ async fn a_probation_share_of_one_evicts_least_recently_used_first() {
 #[tokio::test]
 async fn use_counts_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(10 * MIB)).await.unwrap();
+    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
     let blobs = add_used_twice_then_once(&cache).await;
     cache.shutdown().await.unwrap();
     drop(cache);
@@ -703,7 +717,7 @@ async fn use_counts_survive_a_restart() {
 #[tokio::test]
 async fn stats_count_reads_evictions_and_refetches() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(10 * MIB)).await.unwrap();
+    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
     assert_eq!(cache.stats(), Stats::default());
     cache.record_hit(100);
     cache.record_hit(50);
@@ -712,6 +726,7 @@ async fn stats_count_reads_evictions_and_refetches() {
     for seed in 0..10 {
         blobs.push(add(&cache, seed).await);
     }
+    cache.set_max_bytes(10 * MIB);
     cache.evict().await.unwrap();
     let stats = cache.stats();
     assert_eq!((stats.hits, stats.hit_bytes), (2, 150));
@@ -762,12 +777,13 @@ async fn groups_report_their_entries_and_survive_a_restart() {
 #[tokio::test]
 async fn a_group_goes_with_its_last_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(4 * MIB)).await.unwrap();
+    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
     add_in(&cache, 1, MIB, "old").await;
     for seed in 2..5 {
         add_in(&cache, seed, MIB, "new").await;
     }
     // Down to 2.8 MiB: the blob of "old" and one of "new" go.
+    cache.set_max_bytes(4 * MIB);
     cache.evict().await.unwrap();
     cache.evict().await.unwrap();
     let names: Vec<String> = cache.groups().into_iter().map(|group| group.name).collect();
