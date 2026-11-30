@@ -121,8 +121,6 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
 ///
 /// `host` is the request's `Host` header when it came in on a Pkarr
 /// subdomain, used to link to the content's debug page on the same port.
-/// The content served before is left out when a page sent the request, see
-/// [`from_page`]. A page that lists it has no CORS headers.
 pub(crate) async fn pkarr(
     gateway: &Gateway,
     key: &[u8; 32],
@@ -640,9 +638,8 @@ where
 
 /// Returns whether a page sent the request, not the user by typing the URL.
 ///
-/// That is a request with an `Origin` header, or one that a browser marks
-/// as sent from a site. The gateway allows any origin to read its answers,
-/// so pages it serves could otherwise read which sites the user visited.
+/// Any origin may read the gateway's answers, so a page could otherwise
+/// learn which sites the user visited.
 fn from_page(headers: &HeaderMap) -> bool {
     headers.contains_key(header::ORIGIN)
         || headers

@@ -198,39 +198,18 @@ localhost; the extension also routes
 `https://<public-key>.pkarr.net/path?query` to
 `http://<public-key>.pkarr.localhost:<port>/path?query`.
 
-Each request resolves the key anew, so a page loaded before the name moved
-fetches its later files from the new content. A single-page app that loads
-chunks with hashed names on demand would then get `404`s. So the gateway
-remembers, per key and in memory, the last three contents it served before
-the current one. A file missing from the current content is looked up in
-those, newest first. Such responses carry `iroh-link-version: <hash>`.
-
-The fallback has these limits:
-
-- It covers files only. A directory of an old content answers with no
-  listing and no redirect.
-- It skips navigations (`Sec-Fetch-Mode: navigate`), so a page shown on its
-  own comes from the current content only.
-- A request with `Sec-Fetch-Site` must be `same-origin`. So other sites
-  cannot read files that the key no longer names. On the `/pkarr/<key>/`
-  path route, pages are sandboxed without an origin of their own, so
-  browsers mark their requests `cross-site` and the fallback does not apply.
-- Old contents must be in memory or in the store, which needs no network.
-  If the newest of them is not, the gateway fetches it in the background
-  for later requests, and tries again after two minutes at the earliest.
-  The request itself gets the `404` at once.
-- Only a `404` of the current content falls back. If an old content has the
-  file but fails to serve it, the response is that error.
-
-Offline, the same history applies. A name served from its saved record adds
-that content to it, and old contents count only if the store has them.
-They do not have to be saved for offline use. A client without
-`Sec-Fetch-*` headers, such as `curl`, gets the fallback for every path.
-So a file that the publisher removed stays reachable under the name while
-its old content is among the last three and in the store. Files that keep
-their name across versions, such as an unhashed `/app.js`, still come from
-the new content, so an old page can mix versions there. The `?debug` page
-of a key lists its previous contents, unless another page sent the request.
+A page loaded before its name moved still gets files that only its own
+version has, such as lazily loaded chunks with hashed names. The gateway
+remembers in memory the last three contents each key served before the
+current one. A file missing from the current content is served from the
+newest of them that has it, with `iroh-link-version: <hash>`. Directories,
+navigations (`Sec-Fetch-Mode: navigate`), and requests whose `Sec-Fetch-Site`
+is not `same-origin` get no fallback, so other sites cannot read files the
+key no longer names; sandboxed pages on the `/pkarr/<key>/` route are
+`cross-site`. A client without these headers, such as `curl`, gets it for
+every path. Earlier contents are read from memory or the store, so a miss
+needs no network; the newest is fetched in the background if missing. The
+key's `?debug` page lists them when opened directly.
 
 ## Discovery
 

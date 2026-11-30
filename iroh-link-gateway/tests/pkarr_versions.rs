@@ -7,7 +7,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use common::{Network, Provider, cache, client, serve};
+use common::{Network, Provider, cache, client, close, serve, within};
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets};
 use iroh_blobs::Hash;
 use iroh_link_gateway::{Gateway, iroh_blobs_cache::BlobCache};
@@ -21,13 +21,6 @@ use simple_dns::{
 
 /// Marks a response served from content the key named before.
 const VERSION: &str = "iroh-link-version";
-
-/// Runs `test` with a deadline, so a hang fails the test.
-async fn within(seconds: u64, test: impl Future<Output = ()>) {
-    tokio::time::timeout(Duration::from_secs(seconds), test)
-        .await
-        .expect("test timed out");
-}
 
 /// A Pkarr name served by a gateway, and a provider of its versions.
 struct Name {
@@ -138,8 +131,7 @@ impl Name {
 
     /// Returns a request for `path` under the name, as a page's script sends it.
     ///
-    /// The packet cache would answer with the record from before it moved, so
-    /// the request asks for the name as it is now.
+    /// `no-cache` skips the packet cache, which may hold the record from before.
     fn file(&self, path: &str) -> RequestBuilder {
         self.request(path, Some(("no-cors", "same-origin")))
             .header(header::CACHE_CONTROL, "no-cache")
@@ -180,9 +172,8 @@ impl Name {
 
     async fn shutdown(mut self) {
         self.stop_provider().await;
-        if let Some(cache) = self.cache {
-            cache.shutdown().await.unwrap();
-            cache.store().shutdown().await.unwrap();
+        if let Some(cache) = &self.cache {
+            close(cache).await;
         }
     }
 }

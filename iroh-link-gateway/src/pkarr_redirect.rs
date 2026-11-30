@@ -13,6 +13,7 @@ use axum::{
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use iroh_blobs::Hash;
 use n0_future::{StreamExt, task::AbortOnDropHandle};
 use simple_dns::{
     CLASS, Packet,
@@ -27,10 +28,9 @@ use crate::{
     Caching, DISCOVERY_TIMEOUT, Gateway, HttpError, Incoming, LOOKUP_TIMEOUT, PATH_NOT_FOUND, Root,
     Subdomain, collection_entry, collection_file,
     local::{Stored, offline_record_tag, record_tag},
-    parse_hash, parse_z32_bytes, serve_path, serve_root, url_path,
+    parse_hash, parse_z32_bytes, serve_path, serve_root,
 };
 
-use iroh_blobs::Hash;
 /// Targets under this domain name content this gateway can serve itself.
 use iroh_mainline_endpoint_discovery::{BLAKE3_DOMAIN, is_hostname};
 use tracing::{debug, warn};
@@ -52,14 +52,11 @@ const KEPT_RECORD_WAIT: Duration = Duration::from_secs(3);
 const PACKET_SLOTS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 
 /// Number of earlier contents kept per key, besides the current one.
-///
-/// A page loaded before the name moved can still load its files from these.
 const PREVIOUS_TARGETS: usize = 3;
 
 /// How long after a fetch of an earlier content starts it may start again.
 ///
-/// The fetch runs in the background. Content that no provider has then
-/// costs one lookup per interval, not one per request.
+/// Content that no provider has then costs one lookup per interval.
 const PREVIOUS_RETRY: Duration = Duration::from_secs(120);
 
 /// Earlier contents whose last fetch is remembered.
@@ -87,9 +84,7 @@ impl Default for Cache {
 }
 
 impl Cache {
-    /// Forgets the record of `key`, and the content it served.
-    ///
-    /// Stops the background fetches of that content.
+    /// Forgets the record of `key`, the content it served, and its fetches.
     pub(crate) fn remove(&mut self, key: &[u8; 32]) {
         self.packets.pop(key);
         for hash in self.served.pop(key).unwrap_or_default() {
@@ -109,8 +104,6 @@ impl Cache {
     }
 
     /// Records that `key` serves `hash`, and returns what it served before.
-    ///
-    /// The previous content comes newest first, at most [`PREVIOUS_TARGETS`].
     fn observe(&mut self, key: [u8; 32], hash: Hash) -> Vec<Hash> {
         let served = self.served.get_or_insert_mut(key, Vec::new);
         served.retain(|served| *served != hash);
@@ -128,9 +121,6 @@ impl Cache {
     }
 
     /// Starts `fetch` for `hash` unless one started within [`PREVIOUS_RETRY`].
-    ///
-    /// Returns whether it started. The task is aborted when this cache drops
-    /// it, with the gateway or when other fetches push it out.
     fn start_fetch(
         &mut self,
         hash: Hash,
@@ -278,11 +268,11 @@ pub(crate) async fn redirect(
         // A page shown before the name moved may ask for a file only its own
         // version has, such as a lazily loaded chunk with a hashed name.
         let retry = (!previous.is_empty() && from_own_page(&incoming.headers))
-            .then(|| (url_path(&path), root.clone(), incoming.clone()));
+            .then(|| (path.clone(), root.clone(), incoming.clone()));
         let served = serve_path(gateway.clone(), root, hash, path, incoming).await;
         return match (served, retry) {
-            (Err(error), Some((url_path, root, incoming))) if error == PATH_NOT_FOUND => {
-                serve_previous(&gateway, &root, &previous, &url_path, &incoming)
+            (Err(error), Some((path, root, incoming))) if error == PATH_NOT_FOUND => {
+                serve_previous(&gateway, &root, &previous, &path, &incoming)
                     .await?
                     .ok_or(error)
             }
@@ -307,10 +297,8 @@ pub(crate) async fn redirect(
 
 /// Returns whether a request is for a file that a page of the key uses.
 ///
-/// A navigation is not: a page shown on its own comes from the current
-/// content only. A browser that sends `Sec-Fetch-Site` must mark the request
-/// `same-origin`, so other sites cannot read files the key no longer names.
-/// Without these headers, the request counts as one from the key's own page.
+/// Not for navigations, and only `same-origin`, so other sites cannot read
+/// files the key no longer names. A request without these headers counts.
 fn from_own_page(headers: &HeaderMap) -> bool {
     let navigation = headers
         .get("sec-fetch-mode")
@@ -321,23 +309,19 @@ fn from_own_page(headers: &HeaderMap) -> bool {
     !navigation && !other_site
 }
 
-/// Serves the file at `url_path` from content the key named before.
+/// Serves the file at `path` from content the key named before, newest first.
 ///
-/// The contents are asked newest first. Only collections in memory or in
-/// the store are asked, so a miss needs no network. If the newest is not
-/// known, it is fetched in the background for later requests. Only a file
-/// counts, not a directory, which would answer with a listing or a redirect.
-///
-/// Returns `None` if no content has the file. If the newest content with
-/// the file cannot serve it, returns that error.
+/// Only collections in memory or the store are asked, so a miss needs no
+/// network. The newest is fetched in the background if it is missing.
 async fn serve_previous(
     gateway: &Gateway,
     root: &Root,
     previous: &[Hash],
-    url_path: &str,
+    path: &str,
     incoming: &Incoming,
 ) -> Result<Option<Response>, HttpError> {
-    let path = url_path.strip_prefix('/').unwrap_or(url_path);
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let url_path = format!("/{path}");
     for (index, &hash) in previous.iter().enumerate() {
         let collection = match gateway.known_collection(hash, Some(&root.group)).await {
             Ok(collection) => collection,
@@ -354,7 +338,7 @@ async fn serve_previous(
             continue;
         }
         let started = Instant::now();
-        match collection_entry(gateway, root, hash, collection, url_path, incoming).await {
+        match collection_entry(gateway, root, hash, collection, &url_path, incoming).await {
             Ok(mut response) => {
                 debug!(%hash, path, "serving a file from content the key named before");
                 let version = HeaderValue::from_str(&z32::encode(hash.as_bytes()))
@@ -379,9 +363,6 @@ async fn serve_previous(
 }
 
 /// Fetches the collection at `hash` in the background, for later requests.
-///
-/// Records a use of its root and name list in `group`. See
-/// [`PREVIOUS_RETRY`] for how often one hash is fetched.
 fn fetch_previous(gateway: &Gateway, hash: Hash, group: &str) {
     let fetch = || {
         let gateway = gateway.clone();

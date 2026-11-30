@@ -678,7 +678,7 @@ async fn cache_page(State(gateway): State<Gateway>, headers: HeaderMap) -> Respo
 
 /// Marks a response that pages of other origins must not read.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Private;
+struct Private;
 
 /// Removes the CORS headers from responses marked [`Private`].
 ///
@@ -1155,29 +1155,12 @@ pub(crate) async fn serve_path(
         tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash, Some(&root.group)))
             .await
             .map_err(HttpError::timeout)??;
-    collection_entry(
-        &gateway,
-        &root,
-        hash,
-        collection,
-        &url_path(&path),
-        &incoming,
-    )
-    .await
-}
-
-/// Returns the URL path of `path` in a collection, which starts with `/`.
-///
-/// `path` may start with one `/`, such as a decoded `%2F`.
-pub(crate) fn url_path(path: &str) -> String {
-    format!("/{}", path.strip_prefix('/').unwrap_or(path))
+    let path = format!("/{}", path.strip_prefix('/').unwrap_or(&path));
+    collection_entry(&gateway, &root, hash, collection, &path, &incoming).await
 }
 
 /// Returns the file that [`collection_entry`] serves at `path`, if it serves one.
-///
-/// `path` has no leading `/`. A name that is also the prefix of other names
-/// is a directory, not a file.
-pub(crate) fn collection_file(collection: &Collection, path: &str) -> Option<Hash> {
+fn collection_file(collection: &Collection, path: &str) -> Option<Hash> {
     let prefix = format!("{path}/");
     if collection.iter().any(|(name, _)| name.starts_with(&prefix)) {
         return None;
@@ -1248,7 +1231,7 @@ async fn collection_entry(
     let path = url_path.strip_prefix('/').unwrap_or(url_path).to_owned();
     // A name can be both a file and the prefix of other names. Serve the
     // directory then, with or without a trailing slash, so its entries stay
-    // reachable. The file keeps its own name only when nothing is below it.
+    // reachable; the file keeps its own name only when nothing is below it.
     if let Some(hash) = collection_file(&collection, &path) {
         let source = tokio::time::timeout(
             LOOKUP_TIMEOUT,
