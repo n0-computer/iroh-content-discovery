@@ -87,9 +87,14 @@ impl Default for Cache {
 }
 
 impl Cache {
-    /// Forgets the record of `key`.
+    /// Forgets the record of `key`, and the content it served.
+    ///
+    /// Stops the background fetches of that content.
     pub(crate) fn remove(&mut self, key: &[u8; 32]) {
         self.packets.pop(key);
+        for hash in self.served.pop(key).unwrap_or_default() {
+            self.fetches.pop(&hash);
+        }
     }
 
     fn get(&mut self, key: &[u8; 32], now: Instant) -> Option<n0_mainline::MutableItem> {
@@ -800,6 +805,30 @@ mod tests {
         // Each key has its own history.
         assert!(cache.observe([2; 32], hash(5)).is_empty());
         assert!(cache.previous(&[3; 32]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_forgets_the_content_a_key_served() {
+        let hash = |n: u8| Hash::from_bytes([n; 32]);
+        let (key, other) = ([1; 32], [2; 32]);
+        let now = Instant::now();
+        let mut cache = Cache::default();
+        let task = || AbortOnDropHandle::new(n0_future::task::spawn(async {}));
+        cache.observe(key, hash(1));
+        cache.observe(key, hash(2));
+        cache.observe(other, hash(3));
+        cache.observe(other, hash(4));
+        assert!(cache.start_fetch(hash(1), now, task));
+        assert!(cache.start_fetch(hash(3), now, task));
+        cache.remove(&key);
+        assert!(cache.previous(&key).is_empty());
+        // The first content is no longer served, so it does not fall back.
+        assert!(cache.observe(key, hash(5)).is_empty());
+        // Its fetch stopped, and can start again at once.
+        assert!(cache.start_fetch(hash(1), now, task));
+        // Other keys keep their history and their fetches.
+        assert_eq!(cache.previous(&other), [hash(3)]);
+        assert!(!cache.start_fetch(hash(3), now, task));
     }
 
     #[tokio::test]
