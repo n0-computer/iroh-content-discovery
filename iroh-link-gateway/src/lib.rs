@@ -23,6 +23,7 @@ use axum::{
     middleware::{Next, from_fn, map_request},
     response::{IntoResponse, Response},
     routing::get,
+    serve::ListenerExt,
 };
 use bao_tree::{ChunkNum, ChunkRanges, io::fsm::BaoContentItem};
 use bytes::Bytes;
@@ -346,6 +347,12 @@ impl Gateway {
     ) -> Result<(), ServeError> {
         validate_listen_addr(listener.local_addr()?)?;
         debug!(address = %listener.local_addr()?, endpoint = %self.0.endpoint.id(), "gateway listening");
+        // Without it, small responses wait about 40 ms for delayed ACKs.
+        let listener = listener.tap_io(|tcp| {
+            if let Err(error) = tcp.set_nodelay(true) {
+                debug!(%error, "cannot set TCP_NODELAY");
+            }
+        });
         axum::serve(listener, self.router())
             .with_graceful_shutdown(shutdown)
             .await?;
