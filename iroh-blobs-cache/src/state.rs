@@ -4,16 +4,20 @@
 //! future cannot leave the state half changed.
 
 use std::{
-    collections::{HashMap, HashSet, hash_map},
+    collections::{HashMap, HashSet, VecDeque, hash_map},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use iroh_blobs::{Hash, HashAndFormat, store::ProtectOutcome};
 
-use crate::Usage;
+use crate::{Stats, Usage};
 
 /// Group id of an entry that no use named a group for.
 pub(crate) const NO_GROUP: u32 = 0;
+/// Number of evicted hashes kept to count refetches.
+///
+/// 4096 hashes take 128 KiB plus the index.
+const EVICTED_RING: usize = 4096;
 
 /// A blob in the cache.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,6 +121,42 @@ pub(crate) struct Reclaim {
     pub(crate) gc_runs: u8,
 }
 
+/// The hashes of the last [`EVICTED_RING`] evicted blobs.
+///
+/// A use of one of them is a refetch: the blob was evicted too early. This is
+/// the ghost queue of S3-FIFO, used only for counting.
+#[derive(Debug, Default)]
+pub(crate) struct Evicted {
+    /// Evictions in order, each with its sequence number.
+    order: VecDeque<(u64, Hash)>,
+    /// The sequence number of the last eviction of each hash in `order`.
+    ///
+    /// A hash that was used again is not here, even while `order` still
+    /// lists it.
+    last: HashMap<Hash, u64>,
+    next: u64,
+}
+
+impl Evicted {
+    /// Adds `hash`, and drops the oldest eviction if the ring is full.
+    fn push(&mut self, hash: Hash) {
+        if self.order.len() == EVICTED_RING
+            && let Some((seq, old)) = self.order.pop_front()
+            && self.last.get(&old) == Some(&seq)
+        {
+            self.last.remove(&old);
+        }
+        self.order.push_back((self.next, hash));
+        self.last.insert(hash, self.next);
+        self.next += 1;
+    }
+
+    /// Removes `hash`, and returns whether it was there.
+    fn take(&mut self, hash: &Hash) -> bool {
+        self.last.remove(hash).is_some()
+    }
+}
+
 /// An entry that eviction may remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Candidate {
@@ -210,6 +250,9 @@ pub(crate) struct State {
     pub(crate) usage: Usage,
     /// When garbage collection last started a sweep.
     pub(crate) last_gc: Option<Instant>,
+    /// Counters since the cache was loaded.
+    pub(crate) stats: Stats,
+    pub(crate) evicted: Evicted,
 }
 
 impl State {
@@ -262,6 +305,9 @@ impl State {
                 entry.group = group.unwrap_or(NO_GROUP);
                 vacant.insert(entry);
                 self.usage.entries += 1;
+                if self.evicted.take(&hash) {
+                    self.stats.refetched += 1;
+                }
                 // Back in the cache, so garbage collection keeps it.
                 if let Some(reclaim) = self.reclaiming.remove(&hash) {
                     self.usage.reclaiming = self.usage.reclaiming.saturating_sub(reclaim.bytes);
@@ -311,6 +357,17 @@ impl State {
             );
         }
         Some(entry)
+    }
+
+    /// Removes the entry of `hash` to free space, and counts the eviction.
+    ///
+    /// Returns the bytes the entry counted.
+    pub(crate) fn evict(&mut self, hash: Hash) -> Option<u64> {
+        let entry = self.remove(hash)?;
+        self.stats.evicted += 1;
+        self.stats.evicted_bytes += entry.bytes;
+        self.evicted.push(hash);
+        Some(entry.bytes)
     }
 
     /// Returns the entries that eviction may remove: not tagged or temp-protected.
@@ -366,6 +423,8 @@ impl State {
             self.remove(hash);
         }
         self.groups.clear();
+        // Hashes of evicted content are a browsing history too.
+        self.evicted = Evicted::default();
         self.changes = Changes {
             cleared: true,
             ..Changes::default()
@@ -618,5 +677,45 @@ mod tests {
         state.add_temp_protection(hash(1));
         let candidates = state.candidates();
         assert!(candidates.probation.is_empty() && candidates.main.is_empty());
+    }
+
+    #[test]
+    fn a_use_after_eviction_is_a_refetch() {
+        let mut state = loaded();
+        state.touch(hash(1), None);
+        state.entries.get_mut(&hash(1)).unwrap().bytes = 100;
+        assert_eq!(state.evict(hash(1)), Some(100));
+        assert_eq!(state.stats.evicted, 1);
+        assert_eq!(state.stats.evicted_bytes, 100);
+        state.touch(hash(1), None);
+        state.touch(hash(1), None);
+        assert_eq!(state.stats.refetched, 1);
+    }
+
+    #[test]
+    fn the_evicted_ring_forgets_the_oldest() {
+        let mut evicted = Evicted::default();
+        let first = Hash::new(b"first");
+        evicted.push(first);
+        for index in 0..EVICTED_RING {
+            evicted.push(Hash::new(index.to_le_bytes()));
+        }
+        assert!(!evicted.take(&first));
+        assert!(evicted.take(&Hash::new(0usize.to_le_bytes())));
+        assert_eq!(evicted.last.len(), EVICTED_RING - 1);
+    }
+
+    #[test]
+    fn an_eviction_again_is_counted_again() {
+        let mut evicted = Evicted::default();
+        let again = Hash::new(b"again");
+        evicted.push(again);
+        assert!(evicted.take(&again));
+        evicted.push(again);
+        // The first push leaves the ring, and must not remove the second.
+        for index in 0..EVICTED_RING - 1 {
+            evicted.push(Hash::new(index.to_le_bytes()));
+        }
+        assert!(evicted.take(&again));
     }
 }

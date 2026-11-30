@@ -38,6 +38,8 @@ everything else.
 - The entries live in `cache.redb` in the store directory. Uses are written
   every few seconds, and durably every `save_interval` and on `shutdown`.
 - `forget(group)` removes a group's entries, and `clear()` removes all.
+- `stats()` counts hits, misses, evictions, and refetches of evicted blobs.
+  Readers report hits and misses with `record_hit` and `record_miss`.
 
 See [the design notes](https://github.com/n0-computer/iroh-content-discovery/blob/main/iroh-link-gateway/docs/store-cache.md)
 for the reasoning, measurements, and how [decdn](https://github.com/decdn/decdn)

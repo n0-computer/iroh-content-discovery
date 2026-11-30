@@ -11,7 +11,7 @@ use std::{
 };
 
 use iroh_blobs::{Hash, HashAndFormat, hashseq::HashSeq, store::fs::FsStore};
-use iroh_blobs_cache::{BlobCache, CacheConfig, CacheError};
+use iroh_blobs_cache::{BlobCache, CacheConfig, CacheError, Stats};
 use serde::Serialize;
 
 const MIB: u64 = 1024 * 1024;
@@ -697,5 +697,33 @@ async fn use_counts_survive_a_restart() {
     wait_gone(&cache, blobs[5]).await;
     wait_for_gc(&cache).await;
     assert!(has(&cache, blobs[0]).await);
+    cache.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn stats_count_reads_evictions_and_refetches() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = BlobCache::load(dir.path(), config(10 * MIB)).await.unwrap();
+    assert_eq!(cache.stats(), Stats::default());
+    cache.record_hit(100);
+    cache.record_hit(50);
+    cache.record_miss(1000);
+    let mut blobs = Vec::new();
+    for seed in 0..10 {
+        blobs.push(add(&cache, seed).await);
+    }
+    cache.evict().await.unwrap();
+    let stats = cache.stats();
+    assert_eq!((stats.hits, stats.hit_bytes), (2, 150));
+    assert_eq!((stats.misses, stats.miss_bytes), (1, 1000));
+    // Each blob takes a little more than 1 MiB on disk.
+    assert!((3..=4).contains(&stats.evicted), "{stats:?}");
+    assert!(stats.evicted_bytes >= stats.evicted * MIB, "{stats:?}");
+    assert_eq!(stats.refetched, 0);
+
+    // The oldest blob was evicted, and is used again.
+    cache.touch(blobs[0], None);
+    cache.touch(blobs[0], None);
+    assert_eq!(cache.stats().refetched, 1);
     cache.shutdown().await.unwrap();
 }

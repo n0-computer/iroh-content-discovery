@@ -207,6 +207,32 @@ touched. It is untracked once the response ends, and the next GC deletes it.
   and group. Both write durably before they return, since "remove site
   data" is a privacy action.
 
+### Counters
+
+`stats()` returns counters since the cache was loaded. They are not saved.
+
+| Counter | Counted by |
+| --- | --- |
+| `hits`, `hit_bytes` | the reader, with `record_hit(bytes)` |
+| `misses`, `miss_bytes` | the reader, with `record_miss(bytes)` |
+| `evicted`, `evicted_bytes` | eviction passes, not `forget` or `clear` |
+| `refetched` | a touch that adds an entry for a recently evicted blob |
+
+- The cache does not see reads. A touch says that a blob was used, not
+  whether its bytes were in the store. So readers report each read once.
+  `record_hit` means every byte was in the store. `record_miss` means some
+  were fetched. Both take the bytes of the whole read, so that
+  `hit_bytes / (hit_bytes + miss_bytes)` is the byte hit ratio.
+- In the gateway, the hook is `Fetcher::fill`. It already computes the
+  chunks of a window that the store lacks. If none are missing, it calls
+  `record_hit` with the window's length. After a fetch that worked, it
+  calls `record_miss` with the window's length. The fetcher needs a clone
+  of the `BlobCache` for that. The gateway does not report them yet.
+- A refetch is a use of one of the last 4096 evicted blobs. The ring holds
+  hashes only, 128 KiB, in memory. This is the ghost queue of S3-FIFO, used
+  only to count. Many refetches mean the limit is too small, or the order
+  is wrong for the load. `clear()` empties the ring.
+
 ### What stays out of reach
 
 These need changes upstream:

@@ -35,6 +35,11 @@
 //! [`CacheConfig::max_bytes`] to keep [`CacheConfig::min_free_bytes`] of the
 //! disk free.
 //!
+//! [`BlobCache::stats`] counts hits, misses, evictions, and refetches of
+//! evicted blobs since the cache was loaded. The cache does not see reads,
+//! so readers report them with [`BlobCache::record_hit`] and
+//! [`BlobCache::record_miss`].
+//!
 //! The entries live in memory and in `cache.redb` in the store directory.
 //! Uses are written every few seconds without an fsync, and durably every
 //! [`CacheConfig::save_interval`] and on [`BlobCache::shutdown`]. A crash
@@ -292,6 +297,34 @@ pub struct Usage {
     pub limit: u64,
     /// Number of entries.
     pub entries: usize,
+}
+
+/// Counters of a cache since it was loaded.
+///
+/// They are not saved, and start at zero with every load.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct Stats {
+    /// Reads that found all their bytes in the store.
+    pub hits: u64,
+    /// Bytes of the reads in [`Self::hits`].
+    pub hit_bytes: u64,
+    /// Reads that had to fetch some of their bytes.
+    pub misses: u64,
+    /// Bytes of the reads in [`Self::misses`], fetched or not.
+    pub miss_bytes: u64,
+    /// Entries that eviction removed.
+    ///
+    /// Removals through [`BlobCache::forget`] and [`BlobCache::clear`] do
+    /// not count.
+    pub evicted: u64,
+    /// Bytes that the entries in [`Self::evicted`] counted.
+    pub evicted_bytes: u64,
+    /// Evicted blobs that were used again.
+    ///
+    /// Only the last 4096 evicted blobs are known. Many refetches mean that
+    /// the limit is too small for what is used.
+    pub refetched: u64,
 }
 
 /// A named tag, as [`BlobCache::tagged`] returns it.
@@ -629,6 +662,34 @@ impl BlobCache {
         self.inner.lock().usage
     }
 
+    /// Returns the counters since the cache was loaded.
+    #[must_use]
+    pub fn stats(&self) -> Stats {
+        self.inner.lock().stats
+    }
+
+    /// Counts a read of `bytes` bytes that found all of them in the store.
+    ///
+    /// The cache does not see reads, so readers report them. Call it for each
+    /// range read from the store, and [`Self::record_miss`] for each range
+    /// that needed a fetch first. Neither records a use: call
+    /// [`Self::touch`] for that.
+    pub fn record_hit(&self, bytes: u64) {
+        let stats = &mut self.inner.lock().stats;
+        stats.hits += 1;
+        stats.hit_bytes += bytes;
+    }
+
+    /// Counts a read of `bytes` bytes that had to fetch some of them.
+    ///
+    /// `bytes` is the whole range read, not only the fetched part. See
+    /// [`Self::record_hit`].
+    pub fn record_miss(&self, bytes: u64) {
+        let stats = &mut self.inner.lock().stats;
+        stats.misses += 1;
+        stats.miss_bytes += bytes;
+    }
+
     /// Runs an eviction pass now and returns the state after it.
     ///
     /// The pass evicts only if the cached content is above the high water
@@ -958,7 +1019,7 @@ impl Inner {
         }
     }
 
-    /// Removes entries until `need` bytes are released.
+    /// Evicts entries until `need` bytes are released.
     ///
     /// Entries used once go first while they take more than
     /// [`CacheConfig::probation_share`] of `limit`. Then entries go least
@@ -984,10 +1045,10 @@ impl Inner {
             if !unchanged || state.is_protected(&hash) {
                 continue;
             }
-            if let Some(entry) = state.remove(hash) {
-                released += entry.bytes;
+            if let Some(bytes) = state.evict(hash) {
+                released += bytes;
                 count += 1;
-                debug!(%hash, bytes = entry.bytes, "evicted");
+                debug!(%hash, bytes, "evicted");
             }
         }
         info!(
