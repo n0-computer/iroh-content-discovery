@@ -378,6 +378,32 @@ async fn debug_output_does_not_list_the_cache() {
     close(&cache).await;
 }
 
+/// Review D3: listing skips the membership tags, and only those.
+#[tokio::test]
+async fn tagged_lists_every_tag_but_the_membership_tags() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
+    let hash = add(&cache, 1).await;
+    cache.touch(hash, Some("site")).await.unwrap();
+    // Names that sort right before, between, and after the `cache/` tags.
+    let names = ["cache", "cache.", "cache0", "cachez", "a", "z"];
+    for name in names {
+        tag(&cache, name, HashAndFormat::raw(hash)).await;
+    }
+    let mut listed: Vec<String> = cache
+        .tagged()
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|tagged| String::from_utf8(tagged.name.0.to_vec()).unwrap())
+        .collect();
+    listed.sort();
+    let mut expected: Vec<String> = names.iter().map(|name| name.to_string()).collect();
+    expected.sort();
+    assert_eq!(listed, expected);
+    close(&cache).await;
+}
+
 #[tokio::test]
 async fn a_hash_sequence_pin_keeps_its_children() {
     let dir = tempfile::tempdir().unwrap();

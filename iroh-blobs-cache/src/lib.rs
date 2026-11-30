@@ -108,7 +108,7 @@ use std::{
 pub use iroh_blobs;
 use iroh_blobs::{
     BlobFormat, Hash, HashAndFormat,
-    api::{Store, Tag, TempTag, proto::BlobStatus},
+    api::{Store, Tag, TempTag, proto::BlobStatus, tags::ListOptions},
     hashseq::HashSeq,
 };
 use n0_error::{AnyError, e, ensure, stack_error};
@@ -616,14 +616,7 @@ impl BlobCache {
     /// Returns [`CacheError::Store`] if the store cannot list the tags or
     /// their content.
     pub async fn tagged(&self) -> Result<Vec<TaggedUsage>, CacheError> {
-        let mut tags = self.inner.store.tags().list().await.map_err(store_failed)?;
-        let mut list = Vec::new();
-        while let Some(tag) = tags.next().await {
-            let tag = tag.map_err(store_failed)?;
-            if !tags::is_membership(&tag.name) {
-                list.push((tag.name.clone(), tag.hash_and_format()));
-            }
-        }
+        let list = self.inner.other_tags().await?;
         let mut usages = Vec::with_capacity(list.len());
         for (name, content) in list {
             let local = self
@@ -914,15 +907,29 @@ impl Inner {
 
     /// Returns the content that the store's named tags name, but for the cache's.
     async fn tag_roots(&self) -> Result<HashSet<HashAndFormat>, CacheError> {
-        let mut tags = self.store.tags().list().await.map_err(store_failed)?;
-        let mut roots = HashSet::new();
-        while let Some(tag) = tags.next().await {
-            let tag = tag.map_err(store_failed)?;
-            if !tags::is_membership(&tag.name) {
-                roots.insert(tag.hash_and_format());
+        let tags = self.other_tags().await?;
+        Ok(tags.into_iter().map(|(_, content)| content).collect())
+    }
+
+    /// Returns the store's named tags but the membership tags, with their content.
+    ///
+    /// The membership tags sort together, one per entry and group. The two
+    /// ranges around them are listed, so that a pass does not stream every
+    /// membership tag only to skip it.
+    async fn other_tags(&self) -> Result<Vec<(Tag, HashAndFormat)>, CacheError> {
+        let tags = self.store.tags();
+        let mut list = Vec::new();
+        for range in [
+            ListOptions::range(..tags::PREFIX),
+            ListOptions::range(tags::PREFIX_END..),
+        ] {
+            let mut range = tags.list_with_opts(range).await.map_err(store_failed)?;
+            while let Some(tag) = range.next().await {
+                let tag = tag.map_err(store_failed)?;
+                list.push((tag.name.clone(), tag.hash_and_format()));
             }
         }
-        Ok(roots)
+        Ok(list)
     }
 
     /// Returns the bytes `hash` takes in the store, and its size if complete.

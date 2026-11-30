@@ -11,6 +11,10 @@ use iroh_blobs::{Hash, api::Tag};
 
 /// Prefix of every membership tag.
 pub(crate) const PREFIX: &str = "cache/";
+/// The first tag name after every name that starts with [`PREFIX`].
+///
+/// `0` is the character after `/`.
+pub(crate) const PREFIX_END: &str = "cache0";
 
 /// A change to the membership tags, applied in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -46,11 +50,6 @@ pub(crate) fn group_of(name: &Tag) -> Result<Option<String>, ()> {
         Some((group, _)) => unescape(group).map(Some),
         None => Ok(None),
     }
-}
-
-/// Returns whether `name` is a membership tag, by its prefix.
-pub(crate) fn is_membership(name: &Tag) -> bool {
-    name.0.starts_with(PREFIX.as_bytes())
 }
 
 fn escape(group: &str) -> String {
