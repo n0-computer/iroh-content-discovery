@@ -257,6 +257,57 @@ dropping the HTTP body drops the upstream request.
   `application/octet-stream`; no filename extension is necessary.
 - CORS permits GET/HEAD from browser pages and exposes range metadata.
 
+## Store
+
+Without a cache, the gateway stores no content: every request asks a
+provider. `Gateway::with_cache` (or `--store <DIR>` and `--store-max-mib`,
+default 1024, on the command line) adds an iroh-blobs store, bounded by
+[`iroh-blobs-cache`](../iroh-blobs-cache):
+
+- Requests are served from the store. Chunks it lacks are fetched from a
+  provider, Bao-verified into the store, then served, in steps that grow
+  from 256 KiB to 4 MiB. A provider is dialed only when something is
+  missing, so content that is fully in the store works offline.
+- The store is keyed by hash, so the same file under two names is stored
+  once, and a transfer that broke off continues where it stopped.
+- The newest verified Pkarr record of each name is stored under
+  `pkarr/<key>`, and used when a lookup fails or finds an older one.
+- Every blob served for a site is cached in the site's group, its host
+  label (`<z32>.blake3` or `<z32>.pkarr`). `?download` responses are not
+  cached: garbage collection deletes what they fetched.
+- `http://localhost:<port>/debug/cache` shows the cache's usage, counters,
+  and sites. It answers only when opened directly, not to a page.
+
+A `Site` is content named by its hash, or a Pkarr name. `site`, `sites`,
+`set_offline`, `watch_site`, `forget`, `clear`, `storage`, and
+`set_auto_update` cover what an app shows for one.
+
+### Sites available offline
+
+A site available offline has its content under named tags. The cache never
+counts or evicts tagged content.
+
+| Tag | Content |
+| --- | --- |
+| `offline/<label>` | what the site is served from offline, set once it is complete |
+| `offline-next/<label>` | what a save fetches, the first time or for an update |
+| `offline-record/<key>` | for a name, the record that points at `offline/<label>` |
+
+`set_offline(&site, true)` finds the root, and for a name its record, tags
+it `offline-next/`, and returns. A background task fetches the rest, then
+renames the tag to `offline/` in one step. A save that fails or stops keeps
+what it fetched, and continues on the next start.
+
+Online, a name serves its newest record. Offline, or when the lookup takes
+more than 3 seconds, it serves the newest of `pkarr/<key>` and
+`offline-record/<key>` whose content is complete. With automatic updates on,
+a lookup that finds a newer record of a name available offline saves its
+content. The old version stays tagged until the new one is complete.
+
+Not done yet: each missing step of a read is a separate request to the
+provider. One request for the whole missing range would save a round trip
+per step.
+
 ## Collections
 
 iroh-blobs collections are browsed under the root hash:
