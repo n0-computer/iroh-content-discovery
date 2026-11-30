@@ -9,7 +9,7 @@
 //! - Over the high water mark, the least recently used blobs lose their tags
 //!   until the cached content gets down to the low water mark, and the next
 //!   garbage collection deletes them.
-//! - [`BlobCache::hold`] keeps a blob from garbage collection and eviction
+//! - [`BlobCache::temp_pin`] keeps a blob from garbage collection and eviction
 //!   while it is being fetched or read, also before it has a tag.
 //! - [`BlobCache::pin`] sets a tag `pin/<name>` that eviction never drops. A
 //!   hash sequence pin keeps the blobs it names too.
@@ -42,11 +42,11 @@
 //! let hash = Hash::new(data);
 //! // Taken before the blob is stored, so that garbage collection cannot
 //! // delete a partial download.
-//! let hold = cache.hold(hash).await?;
+//! let pin = cache.temp_pin(hash).await?;
 //! cache.store().add_slice(data).temp_tag().await?;
 //! // Records the use, and keeps the blob cached from now on.
 //! cache.touch(hash).await?;
-//! drop(hold);
+//! drop(pin);
 //! // Never evicted.
 //! cache.pin("my-site", HashAndFormat::raw(hash)).await?;
 //! cache.shutdown().await?;
@@ -263,8 +263,8 @@ struct Inner {
 struct State {
     /// Last use of every cached blob, in milliseconds since the Unix epoch.
     used: HashMap<Hash, u64>,
-    /// Number of holds per blob.
-    held: HashMap<Hash, usize>,
+    /// Number of temp pins per blob.
+    temp_pins: HashMap<Hash, usize>,
     /// Whether `used` changed since it was written.
     dirty: bool,
     usage: Usage,
@@ -294,28 +294,28 @@ struct Stored {
 }
 
 /// Keeps a blob from garbage collection and eviction until dropped.
-#[must_use = "the blob is only kept while the Hold lives"]
-pub struct Hold {
+#[must_use = "the blob is only kept while the TempPin lives"]
+pub struct TempPin {
     inner: Arc<Inner>,
     hash: Hash,
     _tag: TempTag,
 }
 
-impl fmt::Debug for Hold {
+impl fmt::Debug for TempPin {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Hold")
+        f.debug_struct("TempPin")
             .field("hash", &self.hash)
             .finish_non_exhaustive()
     }
 }
 
-impl Drop for Hold {
+impl Drop for TempPin {
     fn drop(&mut self) {
         let mut state = self.inner.state.lock().expect("poisoned");
-        if let Some(count) = state.held.get_mut(&self.hash) {
+        if let Some(count) = state.temp_pins.get_mut(&self.hash) {
             *count -= 1;
             if *count == 0 {
-                state.held.remove(&self.hash);
+                state.temp_pins.remove(&self.hash);
             }
         }
     }
@@ -406,10 +406,10 @@ impl BlobCache {
 
     /// Keeps `hash` from garbage collection and eviction.
     ///
-    /// The protection lasts while the returned [`Hold`] lives. Take it before
-    /// fetching a blob into the store, or garbage collection may delete a
-    /// partial download, and while reading one.
-    pub async fn hold(&self, hash: Hash) -> Result<Hold, CacheError> {
+    /// The protection lasts while the returned [`TempPin`] lives. Take it
+    /// before fetching a blob into the store, or garbage collection may delete
+    /// a partial download, and while reading one.
+    pub async fn temp_pin(&self, hash: Hash) -> Result<TempPin, CacheError> {
         let tag = self
             .inner
             .store
@@ -422,10 +422,10 @@ impl BlobCache {
             .state
             .lock()
             .expect("poisoned")
-            .held
+            .temp_pins
             .entry(hash)
             .or_default() += 1;
-        Ok(Hold {
+        Ok(TempPin {
             inner: self.inner.clone(),
             hash,
             _tag: tag,
@@ -498,7 +498,7 @@ impl BlobCache {
 
     /// Drops every cached blob.
     ///
-    /// Garbage collection deletes them, except pinned and held ones.
+    /// Garbage collection deletes them, except pinned and temp-pinned ones.
     pub async fn clear(&self) -> Result<(), CacheError> {
         info!("clearing the blob cache");
         self.inner
@@ -641,12 +641,12 @@ impl Inner {
                 }
                 let bytes = self.stored(hash).await.bytes;
                 // Garbage collection reads temp tags before named ones, so it
-                // can miss a blob whose cache tag goes while a hold comes.
+                // can miss a blob whose cache tag goes while a temp pin comes.
                 if self
                     .state
                     .lock()
                     .expect("poisoned")
-                    .held
+                    .temp_pins
                     .contains_key(&hash)
                 {
                     continue;
@@ -657,17 +657,17 @@ impl Inner {
                     warn!(%error, %hash, "cannot drop cache tag");
                     continue;
                 }
-                let held_again = {
+                let pinned_again = {
                     let mut state = self.state.lock().expect("poisoned");
-                    let held = state.held.contains_key(&hash);
-                    if !held {
+                    let pinned = state.temp_pins.contains_key(&hash);
+                    if !pinned {
                         state.used.remove(&hash);
                         state.dirty = true;
                     }
-                    held
+                    pinned
                 };
-                if held_again {
-                    // Held while the tag went: keep it.
+                if pinned_again {
+                    // Temp-pinned while the tag went: keep it.
                     let restored = self
                         .store
                         .tags()
@@ -708,14 +708,14 @@ impl Inner {
         Ok(state.usage)
     }
 
-    /// Returns the listed blobs that are not held, least recently used first.
+    /// Returns the listed blobs without a temp pin, least recently used first.
     fn candidates(&self) -> Vec<Hash> {
         let mut candidates: Vec<(u64, Hash)> = {
             let state = self.state.lock().expect("poisoned");
             state
                 .used
                 .iter()
-                .filter(|(hash, _)| !state.held.contains_key(*hash))
+                .filter(|(hash, _)| !state.temp_pins.contains_key(*hash))
                 .map(|(hash, used)| (*used, *hash))
                 .collect()
         };

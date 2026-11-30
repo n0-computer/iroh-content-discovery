@@ -14,8 +14,8 @@
 //!
 //! Every blob the gateway stores or serves is recorded as used, so the cache
 //! evicts the least recently used ones once the store is over its limit.
-//! Fetches and responses hold their blob, so garbage collection cannot delete
-//! a partial download.
+//! Fetches and responses temp-pin their blob, so garbage collection cannot
+//! delete a partial download.
 //!
 //! Content can also be kept for offline use: [`Gateway::keep`] fetches all of
 //! it and pins it under a name, so eviction never drops it.
@@ -150,7 +150,7 @@ impl Local {
     ) -> Result<impl Stream<Item = std::io::Result<Bytes>> + Send, HttpError> {
         // Keeps a partial download through garbage collection, and the blob
         // out of eviction while it is read.
-        let hold = self.cache.hold(hash).await.map_err(store_failed)?;
+        let pin = self.cache.temp_pin(hash).await.map_err(store_failed)?;
         self.touch(hash).await;
         let mut fetcher = Fetcher {
             store: self.store.clone(),
@@ -165,7 +165,7 @@ impl Local {
             fetcher.fill(first).await?;
         }
         Ok(async_stream::try_stream! {
-            let _hold = hold;
+            let _pin = pin;
             while let Some(current) = window {
                 let mut data = self.store.export_ranges(hash, current.clone()).stream();
                 let mut offset = current.start;
@@ -233,7 +233,7 @@ impl Local {
         // Keeps the root and every child fetched so far through garbage
         // collection until the pin is set. Their blobs have no cache tags,
         // so eviction does not see them.
-        let _hold = self
+        let _pin = self
             .store
             .tags()
             .temp_tag(content)

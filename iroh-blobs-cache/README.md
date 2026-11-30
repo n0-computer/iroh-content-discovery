@@ -8,11 +8,11 @@ let cache = BlobCache::load(dir, CacheConfig::new(512 * 1024 * 1024)).await?;
 let store = cache.store();
 
 // Before fetching into the store: keeps a partial download from garbage collection.
-let hold = cache.hold(hash).await?;
+let pin = cache.temp_pin(hash).await?;
 store.remote().fetch(connection, hash).complete().await?;
 // Records the use, and caches the blob from now on.
 cache.touch(hash).await?;
-drop(hold);
+drop(pin);
 
 // Never evicted. A hash sequence pin keeps the blobs it names too.
 cache.pin("my-site", HashAndFormat::hash_seq(root)).await?;

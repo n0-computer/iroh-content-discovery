@@ -97,17 +97,17 @@ async fn least_recently_used_blobs_go_first() {
 }
 
 #[tokio::test]
-async fn pinned_and_held_blobs_stay() {
+async fn pinned_and_temp_pinned_blobs_stay() {
     let dir = tempfile::tempdir().unwrap();
     // 3 MiB besides the pinned blob, over the high water mark of 2.7 MiB.
     let cache = BlobCache::load(dir.path(), config(3 * MIB)).await.unwrap();
     let pinned = add(&cache, 1).await;
-    let held = add(&cache, 2).await;
+    let temp_pinned = add(&cache, 2).await;
     let plain = add(&cache, 3).await;
     cache.pin("site", HashAndFormat::raw(pinned)).await.unwrap();
-    let _hold = cache.hold(held).await.unwrap();
-    // Like a download in progress: held, but not cached yet.
-    let _download = cache.hold(Hash::new(b"not stored yet")).await.unwrap();
+    let _pin = cache.temp_pin(temp_pinned).await.unwrap();
+    // Like a download in progress: temp-pinned, but not cached yet.
+    let _download = cache.temp_pin(Hash::new(b"not stored yet")).await.unwrap();
     let data = vec![9u8; MIB as usize];
     let fetching = cache
         .store()
@@ -117,17 +117,17 @@ async fn pinned_and_held_blobs_stay() {
         .await
         .unwrap();
     let fetching_hash = fetching.hash();
-    let _fetch_hold = cache.hold(fetching_hash).await.unwrap();
+    let _fetch_pin = cache.temp_pin(fetching_hash).await.unwrap();
     drop(fetching);
 
     cache.evict().await.unwrap();
     wait_gone(&cache, plain).await;
     settle().await;
     assert!(cache.store().has(pinned).await.unwrap());
-    assert!(cache.store().has(held).await.unwrap());
+    assert!(cache.store().has(temp_pinned).await.unwrap());
     assert!(cache.store().has(fetching_hash).await.unwrap());
     // Eviction skipped them rather than counting bytes GC would not free.
-    for hash in [pinned, held] {
+    for hash in [pinned, temp_pinned] {
         let tag = cache
             .store()
             .tags()
@@ -231,12 +231,12 @@ async fn debug_output_does_not_list_the_cache() {
     let dir = tempfile::tempdir().unwrap();
     let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
     let hash = add(&cache, 1).await;
-    let hold = cache.hold(hash).await.unwrap();
+    let pin = cache.temp_pin(hash).await.unwrap();
     let other = add(&cache, 2).await;
-    for output in [format!("{cache:?}"), format!("{hold:?}")] {
+    for output in [format!("{cache:?}"), format!("{pin:?}")] {
         assert!(!output.contains(&other.to_string()), "{output}");
     }
-    drop(hold);
+    drop(pin);
     cache.shutdown().await.unwrap();
 }
 

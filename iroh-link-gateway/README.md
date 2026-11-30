@@ -275,7 +275,7 @@ Without a store, the gateway keeps no content: every request asks a provider.
   record of each name is kept under a `pkarr/<key>` tag, used when a lookup
   fails or finds an older one.
 - Over its size limit, the store drops the least recently used blobs, each
-  file on its own. Fetches and responses hold their blob meanwhile. See
+  file on its own. Fetches and responses temp-pin their blob meanwhile. See
   [docs/store-cache.md](docs/store-cache.md).
 
 Not done yet:
