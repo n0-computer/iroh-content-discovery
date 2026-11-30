@@ -1698,7 +1698,6 @@ dependencies = [
  "n0-error",
  "n0-future",
  "postcard",
- "redb",
  "serde",
  "tempfile",
  "tokio",

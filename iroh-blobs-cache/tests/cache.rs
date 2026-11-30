@@ -1,7 +1,8 @@
-//! Eviction against a real file store, with fast garbage collection.
+//! Eviction against real stores, with fast garbage collection.
 //!
-//! Tests that wait for garbage collection poll for a condition. They never
-//! rely on a fixed sleep.
+//! Most tests use a file store with the state in its directory, as the
+//! gateway does. Tests that wait for garbage collection poll for a
+//! condition. They never rely on a fixed sleep.
 
 use std::{
     future::Future,
@@ -10,7 +11,16 @@ use std::{
     time::Duration,
 };
 
-use iroh_blobs::{Hash, HashAndFormat, hashseq::HashSeq, store::fs::FsStore};
+use iroh_blobs::{
+    Hash, HashAndFormat,
+    hashseq::HashSeq,
+    protocol::{ChunkRanges, ChunkRangesExt},
+    store::{
+        GcConfig,
+        fs::{FsStore, options::Options},
+        mem::{self, MemStore},
+    },
+};
 use iroh_blobs_cache::{BlobCache, CacheConfig, CacheError, Stats};
 use serde::Serialize;
 
@@ -22,13 +32,56 @@ const MIB: u64 = 1024 * 1024;
 const FILL: u64 = 1024 * MIB;
 /// How long a test waits for garbage collection before it fails.
 const PATIENCE: Duration = Duration::from_secs(20);
+/// Garbage collection interval of most tests.
+const FAST_GC: Duration = Duration::from_millis(100);
+/// Garbage collection interval of tests that must not see a collection.
+const NO_GC: Duration = Duration::from_secs(3600);
 
 fn config(max_bytes: u64) -> CacheConfig {
     CacheConfig::new(max_bytes)
         .with_min_free_bytes(0)
-        .with_gc_interval(Duration::from_millis(100))
         // Passes only when a test asks for one.
         .with_eviction_interval(Duration::from_secs(3600))
+}
+
+fn gc(interval: Duration) -> Option<GcConfig> {
+    Some(GcConfig {
+        interval,
+        add_protected: None,
+    })
+}
+
+/// Opens a file store in `dir` with fast garbage collection, and a cache over it.
+async fn open(dir: &Path, config: CacheConfig) -> BlobCache {
+    open_with_gc(dir, config, FAST_GC).await
+}
+
+/// Opens a file store in `dir`, and a cache over it with its state in `dir`.
+async fn open_with_gc(dir: &Path, config: CacheConfig, interval: Duration) -> BlobCache {
+    let mut options = Options::new(dir);
+    options.gc = gc(interval);
+    let store = FsStore::load_with_opts(dir.join("blobs.db"), options)
+        .await
+        .unwrap();
+    let config = config.with_store_dir(dir).with_state_dir(dir);
+    BlobCache::new(store, config).await.unwrap()
+}
+
+/// Shuts down the cache and its store.
+async fn close(cache: &BlobCache) {
+    cache.shutdown().await.unwrap();
+    cache.store().shutdown().await.unwrap();
+}
+
+/// Returns the names of the membership tags.
+async fn cache_tags(cache: &BlobCache) -> Vec<String> {
+    let mut tags = cache.store().tags().list_prefix("cache/").await.unwrap();
+    let mut names = Vec::new();
+    while let Some(tag) = n0_future::StreamExt::next(&mut tags).await {
+        names.push(String::from_utf8(tag.unwrap().name.0.to_vec()).unwrap());
+    }
+    names.sort();
+    names
 }
 
 /// Returns `len` bytes of distinct data for each seed.
@@ -53,9 +106,9 @@ async fn put(cache: &BlobCache, data: Vec<u8>) -> Hash {
 async fn add_in(cache: &BlobCache, seed: u32, len: u64, group: &str) -> Hash {
     let hash = Hash::new(data(seed, len));
     // As a reader does: protected while it is fetched, then cached.
-    let protection = cache.temp_protect(hash);
+    let protection = cache.temp_protect(hash).await.unwrap();
     assert_eq!(put(cache, data(seed, len)).await, hash);
-    cache.touch(hash, Some(group));
+    cache.touch(hash, Some(group)).await.unwrap();
     drop(protection);
     hash
 }
@@ -83,7 +136,7 @@ async fn untag(cache: &BlobCache, name: &str) {
 /// Stores a distinct 1 MiB blob and tags it as `tag-<seed>`, without caching it.
 async fn add_tagged(cache: &BlobCache, seed: u32) -> Hash {
     let hash = Hash::new(data(seed, MIB));
-    let protection = cache.temp_protect(hash);
+    let protection = cache.temp_protect(hash).await.unwrap();
     put(cache, data(seed, MIB)).await;
     tag(cache, &format!("tag-{seed}"), HashAndFormat::raw(hash)).await;
     drop(protection);
@@ -133,13 +186,13 @@ async fn has(cache: &BlobCache, hash: Hash) -> bool {
 #[tokio::test]
 async fn least_recently_used_blobs_go_first() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
+    let cache = open(dir.path(), config(FILL)).await;
     let mut blobs = Vec::new();
     for seed in 0..10 {
         blobs.push(add(&cache, seed).await);
     }
     // The oldest becomes the newest.
-    cache.touch(blobs[0], None);
+    cache.touch(blobs[0], None).await.unwrap();
 
     cache.set_max_bytes(10 * MIB);
     let usage = cache.evict().await.unwrap();
@@ -156,14 +209,14 @@ async fn least_recently_used_blobs_go_first() {
     let kept = usage.entries;
     let usage = cache.evict().await.unwrap();
     assert_eq!(usage.entries, kept, "{usage:?}");
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn tagged_and_temp_protected_blobs_stay() {
     let dir = tempfile::tempdir().unwrap();
     // 4 MiB besides the held blobs, over the high water mark of 2.7 MiB.
-    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
+    let cache = open(dir.path(), config(FILL)).await;
     let tagged = add(&cache, 1).await;
     let temp_protected = add(&cache, 2).await;
     let plain = add(&cache, 3).await;
@@ -171,9 +224,12 @@ async fn tagged_and_temp_protected_blobs_stay() {
         add(&cache, seed).await;
     }
     tag(&cache, "site", HashAndFormat::raw(tagged)).await;
-    let _protection = cache.temp_protect(temp_protected);
+    let _protection = cache.temp_protect(temp_protected).await.unwrap();
     // Like a download in progress: temp-protected, but not cached.
-    let _download = cache.temp_protect(Hash::new(b"not stored yet"));
+    let _download = cache
+        .temp_protect(Hash::new(b"not stored yet"))
+        .await
+        .unwrap();
 
     cache.set_max_bytes(3 * MIB);
     let usage = cache.evict().await.unwrap();
@@ -186,31 +242,31 @@ async fn tagged_and_temp_protected_blobs_stay() {
     // Eviction skipped them, rather than counting bytes GC would not free.
     let usage = cache.evict().await.unwrap();
     assert_eq!(usage.entries, 4, "{usage:?}");
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn the_use_order_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let old = add(&cache, 1).await;
     let new = add(&cache, 2).await;
-    cache.touch(old, None);
-    cache.shutdown().await.unwrap();
+    cache.touch(old, None).await.unwrap();
+    close(&cache).await;
     drop(cache);
 
     // Room for one of the two only: the one used last stays.
-    let cache = BlobCache::load(dir.path(), config(2 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(2 * MIB)).await;
     assert_eq!(cache.evict().await.unwrap().entries, 1);
     wait_gone(&cache, new).await;
     assert!(has(&cache, old).await);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn a_smaller_limit_evicts() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let old = add(&cache, 1).await;
     let new = add(&cache, 2).await;
     assert_eq!(cache.evict().await.unwrap().entries, 2);
@@ -219,13 +275,13 @@ async fn a_smaller_limit_evicts() {
     assert_eq!(cache.evict().await.unwrap().entries, 1);
     wait_gone(&cache, old).await;
     assert!(has(&cache, new).await);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn clear_drops_everything_but_tags() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let tagged = add(&cache, 1).await;
     let plain = add(&cache, 2).await;
     tag(&cache, "keep", HashAndFormat::raw(tagged)).await;
@@ -234,21 +290,20 @@ async fn clear_drops_everything_but_tags() {
     wait_gone(&cache, plain).await;
     assert!(has(&cache, tagged).await);
     assert_eq!(cache.evict().await.unwrap().entries, 0);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
     drop(cache);
 
     // The clear is on disk.
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     assert_eq!(cache.evict().await.unwrap().entries, 0);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn overlapping_passes_release_the_excess_once() {
     let dir = tempfile::tempdir().unwrap();
     // No collection during the test, so that the reclaiming count stays.
-    let config = config(FILL).with_gc_interval(Duration::from_secs(3600));
-    let cache = BlobCache::load(dir.path(), config).await.unwrap();
+    let cache = open_with_gc(dir.path(), config(FILL), NO_GC).await;
     for seed in 0..10 {
         add(&cache, seed).await;
     }
@@ -264,18 +319,17 @@ async fn overlapping_passes_release_the_excess_once() {
         "{usage:?}"
     );
     assert!(usage.entries >= 6, "{usage:?}");
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn a_configuration_that_cannot_work_is_rejected() {
-    let dir = tempfile::tempdir().unwrap();
     let above = config(10 * MIB).with_watermarks(0.9, 2.0);
     let nan = config(10 * MIB).with_watermarks(f64::NAN, 0.5);
     let zero = config(10 * MIB).with_eviction_interval(Duration::ZERO);
     let probation = config(10 * MIB).with_probation_share(1.5);
     for config in [above, nan, zero, probation] {
-        let error = BlobCache::load(dir.path(), config.clone())
+        let error = BlobCache::new(MemStore::new(), config.clone())
             .await
             .unwrap_err();
         assert!(
@@ -286,37 +340,36 @@ async fn a_configuration_that_cannot_work_is_rejected() {
 }
 
 #[tokio::test]
-async fn a_very_long_gc_interval_works() {
+async fn evicted_blobs_count_as_reclaiming_until_collected() {
     let dir = tempfile::tempdir().unwrap();
-    let config = config(MIB).with_gc_interval(Duration::MAX);
-    let cache = BlobCache::load(dir.path(), config).await.unwrap();
+    let cache = open_with_gc(dir.path(), config(MIB), NO_GC).await;
     add(&cache, 1).await;
     add(&cache, 2).await;
     let usage = cache.evict().await.unwrap();
     assert!(usage.reclaiming > 0, "{usage:?}");
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn debug_output_does_not_list_the_cache() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let hash = add(&cache, 1).await;
-    let protection = cache.temp_protect(hash);
+    let protection = cache.temp_protect(hash).await.unwrap();
     assert_eq!(protection.hash(), hash);
     let other = add(&cache, 2).await;
     for output in [format!("{cache:?}"), format!("{protection:?}")] {
         assert!(!output.contains(&other.to_string()), "{output}");
     }
     drop(protection);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn a_hash_sequence_pin_keeps_its_children() {
     let dir = tempfile::tempdir().unwrap();
     // 3 MiB besides the tagged child, over the high water mark of 2.7 MiB.
-    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
+    let cache = open(dir.path(), config(FILL)).await;
     // The oldest blob, so the first to go if the tag did not cover it.
     let child = add(&cache, 1).await;
     let plain = add(&cache, 2).await;
@@ -324,7 +377,7 @@ async fn a_hash_sequence_pin_keeps_its_children() {
     add(&cache, 4).await;
     let seq = HashSeq::from_iter([child]).into_inner().to_vec();
     let seq_hash = Hash::new(&seq);
-    let protection = cache.temp_protect(seq_hash);
+    let protection = cache.temp_protect(seq_hash).await.unwrap();
     put(&cache, seq).await;
     tag(&cache, "site", HashAndFormat::hash_seq(seq_hash)).await;
     drop(protection);
@@ -341,13 +394,13 @@ async fn a_hash_sequence_pin_keeps_its_children() {
     wait_for_gc(&cache).await;
     assert!(has(&cache, child).await);
     assert!(has(&cache, seq_hash).await);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn tagged_content_does_not_count_against_the_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
+    let cache = open(dir.path(), config(FILL)).await;
     for seed in 0..6 {
         add_tagged(&cache, seed).await;
     }
@@ -359,15 +412,14 @@ async fn tagged_content_does_not_count_against_the_limit() {
     assert!(usage.tagged >= 6 * MIB, "{usage:?}");
     assert!((2 * MIB..3 * MIB).contains(&usage.cached), "{usage:?}");
     assert_eq!(usage.entries, 2, "{usage:?}");
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn untagged_content_does_not_push_out_the_cache() {
     let dir = tempfile::tempdir().unwrap();
     // No collection during the test: the untagged blobs stay on disk.
-    let config = config(FILL).with_gc_interval(Duration::from_secs(3600));
-    let cache = BlobCache::load(dir.path(), config).await.unwrap();
+    let cache = open_with_gc(dir.path(), config(FILL), NO_GC).await;
     for seed in 0..6 {
         add_tagged(&cache, seed).await;
     }
@@ -383,14 +435,14 @@ async fn untagged_content_does_not_push_out_the_cache() {
     assert_eq!(usage.tagged, 0, "{usage:?}");
     assert!(usage.reclaiming >= 6 * MIB, "{usage:?}");
     assert_eq!(usage.entries, 2, "{usage:?}");
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 /// Review B1: blobs stored in the database count, and eviction frees them.
 #[tokio::test]
 async fn many_small_blobs_keep_about_the_limit() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
+    let cache = open(dir.path(), config(FILL)).await;
     // 3.2 MiB of blobs that the store keeps in its database.
     for seed in 0..400 {
         add_sized(&cache, seed, 8 * 1024).await;
@@ -408,32 +460,32 @@ async fn many_small_blobs_keep_about_the_limit() {
     wait_for_gc(&cache).await;
     let again = cache.evict().await.unwrap();
     assert_eq!(again.entries, usage.entries, "{again:?}");
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 /// Review B3: a temp protection taken after eviction keeps the blob through GC.
 #[tokio::test]
 async fn a_temp_protection_keeps_an_evicted_blob_through_gc() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let hash = add(&cache, 1).await;
     cache.evict().await.unwrap();
     assert!(cache.forget("test").await.unwrap() >= MIB);
-    let protection = cache.temp_protect(hash);
+    let protection = cache.temp_protect(hash).await.unwrap();
     wait_for_gc(&cache).await;
     assert!(has(&cache, hash).await);
     drop(protection);
     wait_gone(&cache, hash).await;
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 /// A download fetched under a temp protection only counts nowhere, and goes after.
 #[tokio::test]
 async fn a_download_is_untracked() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let hash = Hash::new(data(1, MIB));
-    let protection = cache.temp_protect(hash);
+    let protection = cache.temp_protect(hash).await.unwrap();
     put(&cache, data(1, MIB)).await;
     let usage = cache.evict().await.unwrap();
     assert_eq!(usage.cached, 0, "{usage:?}");
@@ -444,14 +496,14 @@ async fn a_download_is_untracked() {
     let usage = cache.evict().await.unwrap();
     assert_eq!(usage.temp_protected, 0, "{usage:?}");
     assert_eq!(usage.cached, 0, "{usage:?}");
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 /// Review B4: dropped eviction passes leave entries and the store in step.
 #[tokio::test]
 async fn cancelled_passes_leave_the_cache_consistent() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(4 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(4 * MIB)).await;
     let mut blobs = Vec::new();
     for seed in 0..8 {
         blobs.push(add(&cache, seed).await);
@@ -471,7 +523,7 @@ async fn cancelled_passes_leave_the_cache_consistent() {
     // Every entry still has its blob, and every blob left has an entry.
     assert_eq!(present, usage.entries, "{usage:?}");
     assert!(usage.entries >= 2, "{usage:?}");
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 /// The use order file of earlier versions.
@@ -506,46 +558,178 @@ async fn write_legacy(dir: &Path, seeds: &[u32], used: &[u64]) -> Vec<Hash> {
 }
 
 #[tokio::test]
-async fn cache_tags_of_earlier_versions_move_into_the_state() {
+async fn the_use_order_of_earlier_versions_moves_into_the_state() {
     let dir = tempfile::tempdir().unwrap();
     // The second blob was used last.
     let hashes = write_legacy(dir.path(), &[1, 2, 3], &[10, 30, 20]).await;
 
-    let cache = BlobCache::load(dir.path(), config(2 * MIB)).await.unwrap();
-    assert!(!dir.path().join("recency").exists());
-    let tags = cache.store().tags().list_prefix("cache/").await.unwrap();
-    assert_eq!(n0_future::StreamExt::count(tags).await, 0);
+    let cache = open(dir.path(), config(2 * MIB)).await;
+    // The old tags are the tags of entries without a group.
+    assert_eq!(cache_tags(&cache).await.len(), 3);
     assert_eq!(cache.evict().await.unwrap().entries, 1);
     wait_gone(&cache, hashes[0]).await;
     wait_gone(&cache, hashes[2]).await;
     assert!(has(&cache, hashes[1]).await);
-    cache.shutdown().await.unwrap();
+    assert_eq!(
+        cache_tags(&cache).await,
+        vec![format!("cache/{}", hashes[1])]
+    );
+    close(&cache).await;
+    // The first save takes over the old order.
+    assert!(!dir.path().join("recency").exists());
+    assert!(dir.path().join("cache-state").exists());
 }
 
 #[tokio::test]
-async fn an_unreadable_state_keeps_the_store() {
+async fn an_unreadable_state_keeps_the_entries() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let first = add(&cache, 1).await;
     let second = add(&cache, 2).await;
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
     drop(cache);
-    std::fs::write(dir.path().join("cache.redb"), vec![0xab; 4096]).unwrap();
+    std::fs::write(dir.path().join("cache-state"), vec![0xab; 4096]).unwrap();
 
-    // Every blob in the store becomes an entry, so collection keeps it.
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    // The tags still say what is cached. Only the order is lost.
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let usage = cache.evict().await.unwrap();
-    assert!(usage.entries >= 2, "{usage:?}");
+    assert_eq!(usage.entries, 2, "{usage:?}");
+    assert!(usage.cached >= 2 * MIB, "{usage:?}");
     wait_for_gc(&cache).await;
     assert!(has(&cache, first).await);
     assert!(has(&cache, second).await);
+    close(&cache).await;
+}
+
+#[tokio::test]
+async fn each_group_has_its_own_tag() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
+    let shared = add_in(&cache, 1, MIB, "a").await;
+    cache.touch(shared, Some("b/c")).await.unwrap();
+    let plain = add_sized(&cache, 2, 1024).await;
+    let ungrouped = Hash::new(data(3, 1024));
+    let protection = cache.temp_protect(ungrouped).await.unwrap();
+    put(&cache, data(3, 1024)).await;
+    cache.touch(ungrouped, None).await.unwrap();
+    drop(protection);
+    let mut expected = vec![
+        format!("cache/a/{shared}"),
+        format!("cache/b%2Fc/{shared}"),
+        format!("cache/test/{plain}"),
+        format!("cache/{ungrouped}"),
+    ];
+    expected.sort();
+    assert_eq!(cache_tags(&cache).await, expected);
+    // The cache's tags are not tagged content.
+    assert!(cache.tagged().await.unwrap().is_empty());
+
+    // Another group keeps the blob.
+    cache.forget("a").await.unwrap();
+    wait_for_gc(&cache).await;
+    assert!(has(&cache, shared).await);
+    cache.forget("b/c").await.unwrap();
+    wait_gone(&cache, shared).await;
+    close(&cache).await;
+}
+
+#[tokio::test]
+async fn tags_set_while_the_cache_was_closed_become_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
+    let kept = add(&cache, 1).await;
+    let dropped = add_in(&cache, 2, MIB, "gone").await;
+    close(&cache).await;
+    drop(cache);
+
+    let mut options = Options::new(dir.path());
+    options.gc = None;
+    let store = FsStore::load_with_opts(dir.path().join("blobs.db"), options)
+        .await
+        .unwrap();
+    let added = Hash::new(data(3, MIB));
+    store
+        .add_bytes(data(3, MIB))
+        .with_named_tag(format!("cache/new/{added}"))
+        .await
+        .unwrap();
+    store
+        .tags()
+        .delete(format!("cache/gone/{dropped}"))
+        .await
+        .unwrap();
+    store.shutdown().await.unwrap();
+
+    let cache = open(dir.path(), config(64 * MIB)).await;
+    let names: Vec<String> = cache.groups().into_iter().map(|group| group.name).collect();
+    assert_eq!(names, vec!["test".to_owned(), "new".to_owned()]);
+    let usage = cache.evict().await.unwrap();
+    assert_eq!(usage.entries, 2, "{usage:?}");
+    wait_gone(&cache, dropped).await;
+    assert!(has(&cache, kept).await);
+    assert!(has(&cache, added).await);
+    close(&cache).await;
+}
+
+#[tokio::test]
+async fn a_mem_store_works_without_directories() {
+    let store = MemStore::new_with_opts(mem::Options {
+        gc_config: gc(FAST_GC),
+    });
+    let cache = BlobCache::new(store.clone(), config(FILL)).await.unwrap();
+    let mut blobs = Vec::new();
+    for seed in 0..10 {
+        blobs.push(add(&cache, seed).await);
+    }
+    cache.touch(blobs[0], None).await.unwrap();
+    cache.set_max_bytes(10 * MIB);
+    let usage = cache.evict().await.unwrap();
+    assert_eq!(usage.overhead, 0, "{usage:?}");
+    assert_eq!(usage.limit, 10 * MIB, "{usage:?}");
+    wait_gone(&cache, blobs[1]).await;
+    wait_for_gc(&cache).await;
+    assert!(has(&cache, blobs[0]).await);
+    assert!(has(&cache, blobs[9]).await);
+    let usage = cache.evict().await.unwrap();
+    assert_eq!(usage.reclaiming, 0, "{usage:?}");
     cache.shutdown().await.unwrap();
+    store.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn partial_blobs_count_what_is_present() {
+    let source = MemStore::new();
+    let data = data(1, 4 * MIB);
+    let hash = source.add_slice(&data).temp_tag().await.unwrap().hash();
+    // The first MiB and the last chunk, which proves the size.
+    let ranges = ChunkRanges::bytes(..MIB) | ChunkRanges::last_chunk();
+    let bao = source
+        .export_bao(hash, ranges.clone())
+        .bao_to_vec()
+        .await
+        .unwrap();
+
+    let store = MemStore::new();
+    let cache = BlobCache::new(store.clone(), config(FILL)).await.unwrap();
+    let protection = cache.temp_protect(hash).await.unwrap();
+    store.import_bao_bytes(hash, ranges, bao).await.unwrap();
+    cache.touch(hash, None).await.unwrap();
+    drop(protection);
+    let usage = cache.evict().await.unwrap();
+    // The present bytes and the outboard of the whole blob, 16 KiB.
+    assert!(
+        (MIB + 16 * 1024..MIB + 64 * 1024).contains(&usage.cached),
+        "{usage:?}"
+    );
+    cache.shutdown().await.unwrap();
+    store.shutdown().await.unwrap();
+    source.shutdown().await.unwrap();
 }
 
 #[tokio::test]
 async fn tagged_reports_what_each_tag_keeps() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     // Tagged before the content is in the store, as a download to keep does.
     let hash = Hash::new(data(1, MIB));
     tag(&cache, "offline/site", HashAndFormat::raw(hash)).await;
@@ -566,21 +750,21 @@ async fn tagged_reports_what_each_tag_keeps() {
 
     untag(&cache, "offline/site").await;
     wait_gone(&cache, hash).await;
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 /// Plan P4: blobs that only an old version of a tag kept are reclaiming.
 #[tokio::test]
 async fn blobs_a_moved_tag_left_count_as_reclaiming() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let old = add_tagged(&cache, 1).await;
     let usage = cache.evict().await.unwrap();
     assert!(usage.tagged >= MIB, "{usage:?}");
 
     // Same size, so the tagged total does not change.
     let new = Hash::new(data(2, MIB));
-    let protection = cache.temp_protect(new);
+    let protection = cache.temp_protect(new).await.unwrap();
     put(&cache, data(2, MIB)).await;
     tag(&cache, "tag-1", HashAndFormat::raw(new)).await;
     drop(protection);
@@ -594,18 +778,18 @@ async fn blobs_a_moved_tag_left_count_as_reclaiming() {
     wait_for_gc(&cache).await;
     let usage = cache.evict().await.unwrap();
     assert_eq!(usage.reclaiming, 0, "{usage:?}");
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn forget_drops_the_entries_last_used_in_a_group() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let tagged = add_in(&cache, 1, MIB, "a").await;
     let plain = add_in(&cache, 2, MIB, "a").await;
     let shared = add_in(&cache, 3, MIB, "a").await;
     let other = add_in(&cache, 4, MIB, "b").await;
-    cache.touch(shared, Some("b"));
+    cache.touch(shared, Some("b")).await.unwrap();
     tag(&cache, "keep", HashAndFormat::raw(tagged)).await;
     assert_eq!(cache.evict().await.unwrap().entries, 4);
 
@@ -619,29 +803,29 @@ async fn forget_drops_the_entries_last_used_in_a_group() {
         assert!(has(&cache, hash).await);
     }
     assert_eq!(cache.forget("a").await.unwrap(), 0);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn an_entry_of_a_blob_not_in_the_store_is_dropped() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
-    cache.touch(Hash::new(b"never stored"), None);
+    let cache = open(dir.path(), config(64 * MIB)).await;
+    cache.touch(Hash::new(b"never stored"), None).await.unwrap();
     let fetching = Hash::new(b"being fetched");
-    let protection = cache.temp_protect(fetching);
-    cache.touch(fetching, None);
+    let protection = cache.temp_protect(fetching).await.unwrap();
+    cache.touch(fetching, None).await.unwrap();
     assert_eq!(cache.evict().await.unwrap().entries, 1);
     drop(protection);
     assert_eq!(cache.evict().await.unwrap().entries, 0);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn shutdown_twice_is_fine() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     cache.shutdown().await.unwrap();
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 /// Adds blobs `0..5` used twice, then blobs `5..10` used once, 1 MiB each.
@@ -651,7 +835,7 @@ async fn add_used_twice_then_once(cache: &BlobCache) -> Vec<Hash> {
     let mut blobs = Vec::new();
     for seed in 0..5 {
         let hash = add(cache, seed).await;
-        cache.touch(hash, None);
+        cache.touch(hash, None).await.unwrap();
         blobs.push(hash);
     }
     for seed in 5..10 {
@@ -663,7 +847,7 @@ async fn add_used_twice_then_once(cache: &BlobCache) -> Vec<Hash> {
 #[tokio::test]
 async fn blobs_used_once_go_before_blobs_used_again() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
+    let cache = open(dir.path(), config(FILL)).await;
     let blobs = add_used_twice_then_once(&cache).await;
 
     // Down to 7 MiB: three or four of the blobs used once go, the oldest
@@ -677,14 +861,14 @@ async fn blobs_used_once_go_before_blobs_used_again() {
     }
     assert!(!has(&cache, blobs[7]).await);
     assert!(has(&cache, blobs[9]).await);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn a_probation_share_of_one_evicts_least_recently_used_first() {
     let dir = tempfile::tempdir().unwrap();
     let config = config(FILL).with_probation_share(1.0);
-    let cache = BlobCache::load(dir.path(), config).await.unwrap();
+    let cache = open(dir.path(), config).await;
     let blobs = add_used_twice_then_once(&cache).await;
 
     cache.set_max_bytes(10 * MIB);
@@ -695,29 +879,29 @@ async fn a_probation_share_of_one_evicts_least_recently_used_first() {
     for hash in &blobs[4..] {
         assert!(has(&cache, *hash).await);
     }
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn use_counts_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
+    let cache = open(dir.path(), config(FILL)).await;
     let blobs = add_used_twice_then_once(&cache).await;
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
     drop(cache);
 
-    let cache = BlobCache::load(dir.path(), config(10 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(10 * MIB)).await;
     cache.evict().await.unwrap();
     wait_gone(&cache, blobs[5]).await;
     wait_for_gc(&cache).await;
     assert!(has(&cache, blobs[0]).await);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn stats_count_reads_evictions_and_refetches() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
+    let cache = open(dir.path(), config(FILL)).await;
     assert_eq!(cache.stats(), Stats::default());
     cache.record_hit(100);
     cache.record_hit(50);
@@ -737,16 +921,16 @@ async fn stats_count_reads_evictions_and_refetches() {
     assert_eq!(stats.refetched, 0);
 
     // The oldest blob was evicted, and is used again.
-    cache.touch(blobs[0], None);
-    cache.touch(blobs[0], None);
+    cache.touch(blobs[0], None).await.unwrap();
+    cache.touch(blobs[0], None).await.unwrap();
     assert_eq!(cache.stats().refetched, 1);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn groups_report_their_entries_and_survive_a_restart() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     add_in(&cache, 1, MIB, "a").await;
     add_in(&cache, 2, MIB, "a").await;
     add_in(&cache, 3, MIB, "b").await;
@@ -759,25 +943,27 @@ async fn groups_report_their_entries_and_survive_a_restart() {
     assert_eq!(summary, vec![("b", 1), ("a", 2)]);
     assert!(groups[1].bytes >= 2 * MIB, "{groups:?}");
     assert!(groups[0].last_used >= groups[1].last_used);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
     drop(cache);
 
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    // Sizes are measured again by the first pass.
+    let cache = open(dir.path(), config(64 * MIB)).await;
+    cache.evict().await.unwrap();
     assert_eq!(cache.groups(), groups);
     cache.clear().await.unwrap();
     assert!(cache.groups().is_empty());
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
     drop(cache);
 
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     assert!(cache.groups().is_empty());
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 #[tokio::test]
 async fn a_group_goes_with_its_last_entry() {
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), config(FILL)).await.unwrap();
+    let cache = open(dir.path(), config(FILL)).await;
     add_in(&cache, 1, MIB, "old").await;
     for seed in 2..5 {
         add_in(&cache, seed, MIB, "new").await;
@@ -788,12 +974,12 @@ async fn a_group_goes_with_its_last_entry() {
     cache.evict().await.unwrap();
     let names: Vec<String> = cache.groups().into_iter().map(|group| group.name).collect();
     assert_eq!(names, vec!["new".to_owned()]);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
     drop(cache);
 
     // The name is gone from disk too.
-    let cache = BlobCache::load(dir.path(), config(64 * MIB)).await.unwrap();
+    let cache = open(dir.path(), config(64 * MIB)).await;
     let names: Vec<String> = cache.groups().into_iter().map(|group| group.name).collect();
     assert_eq!(names, vec!["new".to_owned()]);
-    cache.shutdown().await.unwrap();
+    close(&cache).await;
 }

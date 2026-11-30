@@ -1,6 +1,6 @@
 [package]
 name = "iroh-blobs-cache"
-description = "A size-bounded, least-recently-used cache on an iroh-blobs file store"
+description = "A size-bounded, least-recently-used cache over an iroh-blobs store"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -17,7 +17,6 @@ iroh-blobs.workspace = true
 n0-error.workspace = true
 n0-future.workspace = true
 postcard.workspace = true
-redb = "4"
 serde.workspace = true
 tokio.workspace = true
 tracing.workspace = true

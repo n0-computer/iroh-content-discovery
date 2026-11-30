@@ -7,7 +7,6 @@ use std::{
 
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
 use iroh_blobs::{BlobsProtocol, format::collection::Collection, store::mem::MemStore};
-use iroh_blobs_cache::{BlobCache, CacheConfig};
 use iroh_link_gateway::{Gateway, KeptKind};
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver};
 use n0_mainline::Dht;
@@ -96,7 +95,7 @@ async fn run() {
         .spawn();
 
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), CacheConfig::new(1 << 30))
+    let cache = iroh_link_gateway::open_cache(dir.path(), 1 << 30)
         .await
         .unwrap();
     let client_endpoint = Endpoint::builder(presets::Minimal)
@@ -289,4 +288,5 @@ async fn run() {
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.bytes().await.unwrap().as_ref(), big.as_slice());
     cache.shutdown().await.unwrap();
+    cache.store().shutdown().await.unwrap();
 }

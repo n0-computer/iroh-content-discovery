@@ -34,7 +34,12 @@ use iroh_blobs::{
     },
     hashseq::HashSeq,
     protocol::{ChunkRangesExt, ChunkRangesSeq, GetRequest},
+    store::{
+        GcConfig,
+        fs::{FsStore, options::Options},
+    },
 };
+use iroh_blobs_cache::{BlobCache, CacheConfig};
 use iroh_mainline_endpoint_discovery::{Resolver, infohash_from_blake3};
 use lru::LruCache;
 use mime_classifier::MimeClassifier;
@@ -200,6 +205,8 @@ impl Gateway {
     }
 
     /// Constructs a gateway that keeps verified content in `cache`'s store.
+    ///
+    /// [`open_cache`] opens a store and a cache in a directory.
     ///
     /// Requests are served from the store, and only chunks it lacks are
     /// fetched from a provider, into the store. Content that is fully in the
@@ -1996,6 +2003,37 @@ fn stream_content(
         }
         result
     })
+}
+
+/// Interval of the store's garbage collection in [`open_cache`].
+///
+/// Space that the cache evicts comes back within one interval.
+const STORE_GC_INTERVAL: Duration = Duration::from_secs(30);
+
+/// Opens the file store in `dir`, and a cache of `max_bytes` over it.
+///
+/// The store deletes what the cache evicts with a garbage collection every
+/// 30 seconds. The cache keeps its state in `dir` too. Shut the cache down
+/// before the store.
+///
+/// # Errors
+///
+/// Returns an error if the store or the cache cannot be opened.
+pub async fn open_cache(
+    dir: impl AsRef<std::path::Path>,
+    max_bytes: u64,
+) -> n0_error::Result<BlobCache> {
+    let dir = dir.as_ref();
+    let mut options = Options::new(dir);
+    options.gc = Some(GcConfig {
+        interval: STORE_GC_INTERVAL,
+        add_protected: None,
+    });
+    let store = FsStore::load_with_opts(dir.join("blobs.db"), options).await?;
+    let config = CacheConfig::new(max_bytes)
+        .with_store_dir(dir)
+        .with_state_dir(dir);
+    Ok(BlobCache::new(store, config).await?)
 }
 
 #[cfg(test)]

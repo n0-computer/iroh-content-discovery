@@ -12,7 +12,7 @@ use std::{
 use clap::Parser;
 use data_encoding::HEXLOWER_PERMISSIVE;
 use iroh::endpoint::presets;
-use iroh_blobs_cache::{BlobCache, CacheConfig};
+use iroh_blobs_cache::BlobCache;
 use iroh_link_gateway::{Gateway, validate_listen_addr};
 use iroh_mainline_endpoint_discovery::{
     AddrIndex, AddrIndexBuilder, Resolver, decode_signed_packet, encode_signed_packet,
@@ -94,7 +94,7 @@ async fn main() -> Result<()> {
     let cache = match &args.store {
         Some(dir) => {
             let max_bytes = args.store_max_mib.saturating_mul(1024 * 1024);
-            Some(BlobCache::load(dir, CacheConfig::new(max_bytes)).await?)
+            Some(iroh_link_gateway::open_cache(dir, max_bytes).await?)
         }
         None => None,
     };
@@ -106,10 +106,13 @@ async fn main() -> Result<()> {
         _ = shutdown(runtime.as_ref()) => Ok(()),
     };
     endpoint.close().await;
-    if let Some(cache) = cache
-        && let Err(error) = cache.shutdown().await
-    {
-        warn!(%error, "cannot shut the store down");
+    if let Some(cache) = cache {
+        if let Err(error) = cache.shutdown().await {
+            warn!(%error, "cannot shut the cache down");
+        }
+        if let Err(error) = cache.store().shutdown().await {
+            warn!(%error, "cannot shut the store down");
+        }
     }
     result
 }

@@ -7,7 +7,6 @@ use std::{
 
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
 use iroh_blobs::{BlobsProtocol, format::collection::Collection, store::mem::MemStore};
-use iroh_blobs_cache::{BlobCache, CacheConfig};
 use iroh_link_gateway::Gateway;
 use iroh_mainline_endpoint_discovery::{
     AddrIndex, BLAKE3_DOMAIN, Resolver, encode_signed_packet, infohash_from_blake3,
@@ -98,7 +97,7 @@ async fn run() {
         .unwrap();
 
     let dir = tempfile::tempdir().unwrap();
-    let cache = BlobCache::load(dir.path(), CacheConfig::new(1 << 30))
+    let cache = iroh_link_gateway::open_cache(dir.path(), 1 << 30)
         .await
         .unwrap();
     let endpoint = Endpoint::builder(presets::Minimal)
@@ -202,4 +201,5 @@ async fn run() {
     let tag = tags.get(format!("pkarr/{name}")).await.unwrap().unwrap();
     assert_eq!(tag.hash, kept.hash);
     cache.shutdown().await.unwrap();
+    cache.store().shutdown().await.unwrap();
 }

@@ -66,7 +66,9 @@ impl Local {
 
     /// Records a use of `hash`, so the cache keeps it over older blobs.
     async fn touch(&self, hash: Hash) {
-        self.cache.touch(hash, None);
+        if let Err(error) = self.cache.touch(hash, None).await {
+            warn!(%error, %hash, "cannot record a use in the cache");
+        }
     }
 
     /// Returns the verified size of `hash` if the store can prove it.
@@ -158,7 +160,7 @@ impl Local {
     ) -> Result<impl Stream<Item = std::io::Result<Bytes>> + Send, HttpError> {
         // Keeps a partial download through garbage collection, and the blob
         // out of eviction while it is read.
-        let pin = self.cache.temp_protect(hash);
+        let pin = self.cache.temp_protect(hash).await.map_err(store_failed)?;
         self.touch(hash).await;
         let mut fetcher = Fetcher {
             store: self.store.clone(),
