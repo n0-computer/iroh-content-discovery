@@ -1783,9 +1783,7 @@ async fn read_collection(
     let read = async {
         let (content, size) = root.await?;
         if size > MAX_COLLECTION_ROOT_BYTES || !size.is_multiple_of(32) {
-            return Ok(Err(anyerr!(
-                "collection root is {size} bytes, no hash sequence within its {MAX_COLLECTION_ROOT_BYTES} byte limit"
-            )));
+            return Ok(Err(root_size_error(size)));
         }
         read_blob_content(content, size, MAX_COLLECTION_ROOT_BYTES)
             .await
@@ -1801,12 +1799,18 @@ async fn read_collection(
         }
         // A provider that has the root but not the metadata it names may
         // reset the stream before the root arrives. Asked for the root
-        // alone, it sends it: then it is no collection.
+        // alone, it sends it, or its size: then it is no collection.
         Err(error) => {
-            let not_collection = read_blob_root(connection, hash).await.is_ok();
-            return Err(ReadCollectionError {
-                not_collection,
-                error,
+            return Err(match read_blob_root(connection, hash).await {
+                Ok(()) => ReadCollectionError {
+                    not_collection: true,
+                    error,
+                },
+                Err(root_error) if root_error.not_collection => root_error,
+                Err(_) => ReadCollectionError {
+                    not_collection: false,
+                    error,
+                },
             });
         }
     };
@@ -1818,23 +1822,54 @@ async fn read_collection(
         })
 }
 
+/// Returns the error for a root of `size` bytes that is no collection root.
+fn root_size_error(size: u64) -> n0_error::AnyError {
+    anyerr!(
+        "collection root is {size} bytes, no hash sequence within its {MAX_COLLECTION_ROOT_BYTES} byte limit"
+    )
+}
+
 /// Reads the blob `hash`, if it is at most a collection root's size limit.
-async fn read_blob_root(connection: &Connection, hash: Hash) -> n0_error::Result<()> {
+///
+/// A size above the limit is an error with `not_collection` set.
+async fn read_blob_root(connection: &Connection, hash: Hash) -> Result<(), ReadCollectionError> {
+    let failed = |error| ReadCollectionError {
+        not_collection: false,
+        error,
+    };
     let connected = fsm::start(
         connection.clone(),
         GetRequest::blob(hash),
         Default::default(),
     )
     .next()
-    .await?;
-    let ConnectedNext::StartRoot(root) = connected.next().await? else {
-        bail_any!("expected blob root");
+    .await
+    .map_err(|error| failed(error.into()))?;
+    let ConnectedNext::StartRoot(root) = connected
+        .next()
+        .await
+        .map_err(|error| failed(error.into()))?
+    else {
+        return Err(failed(anyerr!("expected blob root")));
     };
-    let (end, _) = read_collection_blob(root.next(), MAX_COLLECTION_ROOT_BYTES).await?;
+    let (content, size) = root
+        .next()
+        .next()
+        .await
+        .map_err(|error| failed(error.into()))?;
+    if size > MAX_COLLECTION_ROOT_BYTES {
+        return Err(ReadCollectionError {
+            not_collection: true,
+            error: root_size_error(size),
+        });
+    }
+    let (end, _) = read_blob_content(content, size, MAX_COLLECTION_ROOT_BYTES)
+        .await
+        .map_err(failed)?;
     let EndBlobNext::Closing(closing) = end.next() else {
-        bail_any!("unexpected child blob");
+        return Err(failed(anyerr!("unexpected child blob")));
     };
-    closing.next().await?;
+    closing.next().await.map_err(|error| failed(error.into()))?;
     Ok(())
 }
 
