@@ -238,7 +238,8 @@ fn parse_key(encoded: &str) -> Result<[u8; 32], HttpError> {
 async fn resolve(gateway: &Gateway, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
     let encoded = z32::encode(key);
     let dht = gateway.0.resolver.dht();
-    let Some(relays) = &gateway.0.pkarr_relays else {
+    let relays = gateway.0.pkarr_relays.lock().expect("poisoned").clone();
+    let Some(relays) = &relays else {
         return mainline(dht, key).await?.ok_or_else(|| not_found(&encoded));
     };
     let relayed = async {

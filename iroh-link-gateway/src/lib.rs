@@ -146,7 +146,7 @@ struct Inner {
     endpoint: Endpoint,
     resolver: Resolver,
     /// HTTP relays asked together with Mainline for Pkarr packets.
-    pkarr_relays: Option<PkarrRelays>,
+    pkarr_relays: Mutex<Option<PkarrRelays>>,
     classifier: MimeClassifier,
     pkarr: Mutex<pkarr_redirect::Cache>,
     /// Recently verified providers and recently failed lookups, per hash.
@@ -180,7 +180,7 @@ impl Gateway {
         Self(Arc::new(Inner {
             endpoint,
             resolver,
-            pkarr_relays: None,
+            pkarr_relays: Mutex::default(),
             classifier: MimeClassifier::new(),
             pkarr: Mutex::new(pkarr_redirect::Cache::default()),
             providers: Arc::default(),
@@ -197,14 +197,10 @@ impl Gateway {
     /// reach, as on a network that blocks UDP. Each relay learns every key
     /// that this gateway looks up and does not have in its cache.
     ///
-    /// # Panics
-    ///
-    /// Panics if the gateway was cloned before.
+    /// The relays apply to every clone of the gateway.
     #[must_use]
-    pub fn with_pkarr_relays(mut self, relays: PkarrRelays) -> Self {
-        Arc::get_mut(&mut self.0)
-            .expect("relays are set before the gateway is cloned")
-            .pkarr_relays = Some(relays);
+    pub fn with_pkarr_relays(self, relays: PkarrRelays) -> Self {
+        *self.0.pkarr_relays.lock().expect("poisoned") = Some(relays);
         self
     }
 
