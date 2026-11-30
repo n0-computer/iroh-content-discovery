@@ -129,6 +129,10 @@ pub(crate) const NOT_CONNECTED: HttpError = HttpError(
     "not connected to the network yet",
 );
 
+/// The answer when a collection has nothing at the requested path.
+pub(crate) const PATH_NOT_FOUND: HttpError =
+    HttpError(StatusCode::NOT_FOUND, "path not found in collection");
+
 /// Providers kept for repeated seeks, and collections kept for repeated paths.
 const SOURCE_SLOTS: NonZeroUsize = NonZeroUsize::new(128).expect("nonzero");
 /// Verified sizes kept for listings, which are cheap to hold and slow to fetch.
@@ -775,7 +779,7 @@ pub enum ServeError {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct HttpError(StatusCode, &'static str);
 
 impl HttpError {
@@ -964,6 +968,7 @@ impl Caching {
 }
 
 /// The collection a listing belongs to, and the path its links start with.
+#[derive(Clone)]
 struct Root {
     encoded: String,
     /// `/blake3/{z32}`, or empty when the hash is the request's subdomain.
@@ -1026,6 +1031,7 @@ fn parse_path_hash(encoded: &str) -> Result<Hash, HttpError> {
 }
 
 /// The parts of a request that serving content looks at.
+#[derive(Clone)]
 pub(crate) struct Incoming {
     pub(crate) query: Option<String>,
     pub(crate) method: Method,
@@ -1153,6 +1159,18 @@ pub(crate) async fn serve_path(
     collection_entry(&gateway, &root, hash, collection, &path, &incoming).await
 }
 
+/// Returns the file that [`collection_entry`] serves at `path`, if it serves one.
+fn collection_file(collection: &Collection, path: &str) -> Option<Hash> {
+    let prefix = format!("{path}/");
+    if collection.iter().any(|(name, _)| name.starts_with(&prefix)) {
+        return None;
+    }
+    collection
+        .iter()
+        .find(|(name, _)| name == path)
+        .map(|(_, hash)| *hash)
+}
+
 /// Returns the collection at `hash` if it is one.
 ///
 /// Memory and the store answer first. If the store has the root but not its
@@ -1214,17 +1232,7 @@ async fn collection_entry(
     // A name can be both a file and the prefix of other names. Serve the
     // directory then, with or without a trailing slash, so its entries stay
     // reachable; the file keeps its own name only when nothing is below it.
-    let prefix = format!("{path}/");
-    let directory = collection.iter().any(|(name, _)| name.starts_with(&prefix));
-    let file = (!directory)
-        .then(|| {
-            collection
-                .iter()
-                .find(|(name, _)| *name == path)
-                .map(|(_, hash)| *hash)
-        })
-        .flatten();
-    if let Some(hash) = file {
+    if let Some(hash) = collection_file(&collection, &path) {
         let source = tokio::time::timeout(
             LOOKUP_TIMEOUT,
             gateway.file_source(connection, root_hash, hash, Some(&path)),
@@ -1244,10 +1252,7 @@ async fn collection_entry(
     } else {
         format!("{path}/")
     };
-    let entries = Entries::new(&dir, &collection).ok_or(HttpError(
-        StatusCode::NOT_FOUND,
-        "path not found in collection",
-    ))?;
+    let entries = Entries::new(&dir, &collection).ok_or(PATH_NOT_FOUND)?;
     let listing_flag = has_flag(query.as_deref(), "listing");
     if !listing_flag
         && let Some(&(_, hash)) = entries.files.iter().find(|(name, _)| *name == INDEX_FILE)

@@ -10,9 +10,10 @@ use std::{
 use axum::{
     Extension,
     extract::{OriginalUri, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use iroh_blobs::Hash;
 use n0_future::{StreamExt, task::AbortOnDropHandle};
 use simple_dns::{
     CLASS, Packet,
@@ -24,8 +25,9 @@ use percent_encoding::percent_decode_str;
 use tokio::sync::watch;
 
 use crate::{
-    Caching, DISCOVERY_TIMEOUT, Gateway, HttpError, Incoming, LOOKUP_TIMEOUT, Root, Subdomain,
-    local::{offline_record_tag, record_tag},
+    Caching, DISCOVERY_TIMEOUT, Gateway, HttpError, Incoming, LOOKUP_TIMEOUT, PATH_NOT_FOUND, Root,
+    Subdomain, collection_entry, collection_file,
+    local::{Stored, offline_record_tag, record_tag},
     parse_hash, parse_z32_bytes, serve_path, serve_root,
 };
 
@@ -49,25 +51,91 @@ const KEPT_RECORD_WAIT: Duration = Duration::from_secs(3);
 /// Verified packets kept between requests for the same key.
 const PACKET_SLOTS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 
-pub(crate) struct Cache(LruCache<[u8; 32], (Instant, n0_mainline::MutableItem)>);
+/// Number of earlier contents kept per key, besides the current one.
+const PREVIOUS_TARGETS: usize = 3;
+
+/// How long after a fetch of an earlier content starts it may start again.
+///
+/// Content that no provider has then costs one lookup per interval.
+const PREVIOUS_RETRY: Duration = Duration::from_secs(120);
+
+/// Earlier contents whose last fetch is remembered.
+const FETCH_SLOTS: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
+
+/// Marks a response served from content the key named before.
+const VERSION_HEADER: HeaderName = HeaderName::from_static("iroh-link-version");
+
+pub(crate) struct Cache {
+    packets: LruCache<[u8; 32], (Instant, n0_mainline::MutableItem)>,
+    /// Content served for each key, newest first.
+    served: LruCache<[u8; 32], Vec<Hash>>,
+    /// Background fetches of earlier contents, with the time each started.
+    fetches: LruCache<Hash, (Instant, AbortOnDropHandle<()>)>,
+}
 
 impl Default for Cache {
     fn default() -> Self {
-        Self(LruCache::new(PACKET_SLOTS))
+        Self {
+            packets: LruCache::new(PACKET_SLOTS),
+            served: LruCache::new(PACKET_SLOTS),
+            fetches: LruCache::new(FETCH_SLOTS),
+        }
     }
 }
 
 impl Cache {
-    /// Forgets the record of `key`.
+    /// Forgets the record of `key`, the content it served, and its fetches.
     pub(crate) fn remove(&mut self, key: &[u8; 32]) {
-        self.0.pop(key);
+        self.packets.pop(key);
+        for hash in self.served.pop(key).unwrap_or_default() {
+            self.fetches.pop(&hash);
+        }
     }
 
     fn get(&mut self, key: &[u8; 32], now: Instant) -> Option<n0_mainline::MutableItem> {
-        if self.0.peek(key).is_some_and(|(expires, _)| *expires <= now) {
-            self.0.pop(key);
+        if self
+            .packets
+            .peek(key)
+            .is_some_and(|(expires, _)| *expires <= now)
+        {
+            self.packets.pop(key);
         }
-        self.0.get(key).map(|(_, item)| item.clone())
+        self.packets.get(key).map(|(_, item)| item.clone())
+    }
+
+    /// Records that `key` serves `hash`, and returns what it served before.
+    fn observe(&mut self, key: [u8; 32], hash: Hash) -> Vec<Hash> {
+        let served = self.served.get_or_insert_mut(key, Vec::new);
+        served.retain(|served| *served != hash);
+        served.insert(0, hash);
+        served.truncate(PREVIOUS_TARGETS + 1);
+        served[1..].to_vec()
+    }
+
+    /// Returns the content `key` served before the latest, newest first.
+    pub(crate) fn previous(&self, key: &[u8; 32]) -> Vec<Hash> {
+        self.served
+            .peek(key)
+            .map(|served| served[1..].to_vec())
+            .unwrap_or_default()
+    }
+
+    /// Starts `fetch` for `hash` unless one started within [`PREVIOUS_RETRY`].
+    fn start_fetch(
+        &mut self,
+        hash: Hash,
+        now: Instant,
+        fetch: impl FnOnce() -> AbortOnDropHandle<()>,
+    ) -> bool {
+        if self
+            .fetches
+            .peek(&hash)
+            .is_some_and(|(started, _)| now.saturating_duration_since(*started) < PREVIOUS_RETRY)
+        {
+            return false;
+        }
+        self.fetches.put(hash, (now, fetch()));
+        true
     }
 
     fn insert(
@@ -90,7 +158,7 @@ impl Cache {
         )
         .min(MAX_CACHE_TTL);
         if !ttl.is_zero() {
-            self.0.put(key, (now + ttl, item));
+            self.packets.put(key, (now + ttl, item));
         }
     }
 }
@@ -117,7 +185,7 @@ pub(crate) async fn redirect(
         let host = subdomain
             .as_ref()
             .and_then(|_| headers.get(header::HOST)?.to_str().ok());
-        return Ok(crate::debug_page::pkarr(&gateway, &key, encoded, host).await);
+        return Ok(crate::debug_page::pkarr(&gateway, &key, encoded, host, &headers).await);
     }
     let started = std::time::Instant::now();
     debug!(key = encoded, "resolving Pkarr record");
@@ -176,6 +244,7 @@ pub(crate) async fn redirect(
     // to the browser, so the key stays in the address bar and the bytes stay
     // verified.
     if let Some(hash) = content_hash(&authority) {
+        let previous = gateway.0.pkarr.lock().expect("poisoned").observe(key, hash);
         let base = match subdomain {
             Some(_) => String::new(),
             None => format!("/pkarr/{encoded}"),
@@ -191,12 +260,23 @@ pub(crate) async fn redirect(
             .decode_utf8()
             .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "path is not valid UTF-8"))?
             .into_owned();
-        return if path.is_empty() {
+        if path.is_empty() {
             // `/pkarr/{key}` has no slash; a subdomain's root is always `/`.
             let slash = subdomain.is_some() || rest.contains('/');
-            serve_root(&gateway, root, hash, slash, incoming).await
-        } else {
-            serve_path(gateway, root, hash, path, incoming).await
+            return serve_root(&gateway, root, hash, slash, incoming).await;
+        }
+        // A page shown before the name moved may ask for a file only its own
+        // version has, such as a lazily loaded chunk with a hashed name.
+        let retry = (!previous.is_empty() && from_own_page(&incoming.headers))
+            .then(|| (path.clone(), root.clone(), incoming.clone()));
+        let served = serve_path(gateway.clone(), root, hash, path, incoming).await;
+        return match (served, retry) {
+            (Err(error), Some((path, root, incoming))) if error == PATH_NOT_FOUND => {
+                serve_previous(&gateway, &root, &previous, &path, &incoming)
+                    .await?
+                    .ok_or(error)
+            }
+            (served, _) => served,
         };
     }
     let mut location = format!("https://{authority}{path}");
@@ -213,6 +293,109 @@ pub(crate) async fn redirect(
         ],
     )
         .into_response())
+}
+
+/// Returns whether a request is for a file that a page of the key uses.
+///
+/// Not for navigations, and only `same-origin`, so other sites cannot read
+/// files the key no longer names. A request without these headers counts.
+fn from_own_page(headers: &HeaderMap) -> bool {
+    let navigation = headers
+        .get("sec-fetch-mode")
+        .is_some_and(|mode| mode == "navigate");
+    let other_site = headers
+        .get("sec-fetch-site")
+        .is_some_and(|site| site != "same-origin");
+    !navigation && !other_site
+}
+
+/// Serves the file at `path` from content the key named before, newest first.
+///
+/// Only collections in memory or the store are asked, so a miss needs no
+/// network. The newest is fetched in the background if it is missing.
+async fn serve_previous(
+    gateway: &Gateway,
+    root: &Root,
+    previous: &[Hash],
+    path: &str,
+    incoming: &Incoming,
+) -> Result<Option<Response>, HttpError> {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    let url_path = format!("/{path}");
+    for (index, &hash) in previous.iter().enumerate() {
+        let collection = match gateway.known_collection(hash, Some(&root.group)).await {
+            Ok(collection) => collection,
+            Err(Stored::Raw) => continue,
+            Err(Stored::Unknown | Stored::Collection { .. }) => {
+                debug!(%hash, "content the key named before is not here");
+                if index == 0 {
+                    fetch_previous(gateway, hash, &root.group);
+                }
+                continue;
+            }
+        };
+        if collection_file(&collection.collection, path).is_none() {
+            continue;
+        }
+        let started = Instant::now();
+        match collection_entry(gateway, root, hash, collection, &url_path, incoming).await {
+            Ok(mut response) => {
+                debug!(%hash, path, "serving a file from content the key named before");
+                let version = HeaderValue::from_str(&z32::encode(hash.as_bytes()))
+                    .expect("z-base-32 is a valid header value");
+                response.headers_mut().insert(VERSION_HEADER, version);
+                return Ok(Some(response));
+            }
+            Err(error) => {
+                debug!(
+                    %hash,
+                    path,
+                    status = %error.0,
+                    reason = error.1,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "content the key named before has the file but cannot serve it"
+                );
+                return Err(error);
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Fetches the collection at `hash` in the background, for later requests.
+fn fetch_previous(gateway: &Gateway, hash: Hash, group: &str) {
+    let fetch = || {
+        let gateway = gateway.clone();
+        let group = group.to_owned();
+        AbortOnDropHandle::new(n0_future::task::spawn(async move {
+            let started = Instant::now();
+            let fetched =
+                tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash, Some(&group))).await;
+            let elapsed_ms = started.elapsed().as_millis();
+            match fetched {
+                Ok(Ok(_)) => debug!(%hash, elapsed_ms, "fetched content the key named before"),
+                Ok(Err(error)) => debug!(
+                    %hash,
+                    elapsed_ms,
+                    reason = error.1,
+                    "cannot fetch content the key named before"
+                ),
+                Err(_) => {
+                    debug!(%hash, elapsed_ms, "fetch of content the key named before timed out")
+                }
+            }
+        }))
+    };
+    let started =
+        gateway
+            .0
+            .pkarr
+            .lock()
+            .expect("poisoned")
+            .start_fetch(hash, Instant::now(), fetch);
+    if started {
+        debug!(%hash, "fetching content the key named before in the background");
+    }
 }
 
 /// What a lookup is for.
@@ -371,7 +554,7 @@ async fn resolve_and_store(
 }
 
 /// Returns the content a Pkarr record points at, if it points at content.
-pub(crate) fn record_content(item: &n0_mainline::MutableItem) -> Option<iroh_blobs::Hash> {
+pub(crate) fn record_content(item: &n0_mainline::MutableItem) -> Option<Hash> {
     let packet = Packet::parse(item.value()).ok()?;
     target(&packet, &z32::encode(item.key()))
         .as_deref()
@@ -379,7 +562,7 @@ pub(crate) fn record_content(item: &n0_mainline::MutableItem) -> Option<iroh_blo
 }
 
 /// Returns the hash when a target names content, as `<z32>.blake3.net`.
-pub(crate) fn content_hash(authority: &str) -> Option<iroh_blobs::Hash> {
+pub(crate) fn content_hash(authority: &str) -> Option<Hash> {
     let label = authority.strip_suffix(BLAKE3_DOMAIN)?.strip_suffix('.')?;
     parse_hash(label).ok()
 }
@@ -583,6 +766,86 @@ mod tests {
         let mut cache = Cache::default();
         cache.insert(key, item, &Packet::parse(&bytes).unwrap(), now);
         assert!(cache.get(&key, now).is_none());
+    }
+
+    #[test]
+    fn previous_targets_are_newest_first_unique_and_bounded() {
+        let hash = |n: u8| Hash::from_bytes([n; 32]);
+        let key = [1; 32];
+        let mut cache = Cache::default();
+        assert!(cache.observe(key, hash(1)).is_empty());
+        // Serving the same content again does not make it previous.
+        assert!(cache.observe(key, hash(1)).is_empty());
+        assert_eq!(cache.observe(key, hash(2)), [hash(1)]);
+        // Going back moves the old content to the front, without a copy.
+        assert_eq!(cache.observe(key, hash(1)), [hash(2)]);
+        assert_eq!(cache.observe(key, hash(3)), [hash(1), hash(2)]);
+        assert_eq!(cache.observe(key, hash(4)), [hash(3), hash(1), hash(2)]);
+        assert_eq!(cache.observe(key, hash(5)), [hash(4), hash(3), hash(1)]);
+        assert_eq!(cache.previous(&key), [hash(4), hash(3), hash(1)]);
+        // Each key has its own history.
+        assert!(cache.observe([2; 32], hash(5)).is_empty());
+        assert!(cache.previous(&[3; 32]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn remove_forgets_the_content_a_key_served() {
+        let hash = |n: u8| Hash::from_bytes([n; 32]);
+        let (key, other) = ([1; 32], [2; 32]);
+        let now = Instant::now();
+        let mut cache = Cache::default();
+        let task = || AbortOnDropHandle::new(n0_future::task::spawn(async {}));
+        cache.observe(key, hash(1));
+        cache.observe(key, hash(2));
+        cache.observe(other, hash(3));
+        cache.observe(other, hash(4));
+        assert!(cache.start_fetch(hash(1), now, task));
+        assert!(cache.start_fetch(hash(3), now, task));
+        cache.remove(&key);
+        assert!(cache.previous(&key).is_empty());
+        // The first content is no longer served, so it does not fall back.
+        assert!(cache.observe(key, hash(5)).is_empty());
+        // Its fetch stopped, and can start again at once.
+        assert!(cache.start_fetch(hash(1), now, task));
+        // Other keys keep their history and their fetches.
+        assert_eq!(cache.previous(&other), [hash(3)]);
+        assert!(!cache.start_fetch(hash(3), now, task));
+    }
+
+    #[tokio::test]
+    async fn an_earlier_content_is_fetched_again_only_after_the_retry_interval() {
+        let hash = Hash::from_bytes([1; 32]);
+        let now = Instant::now();
+        let mut cache = Cache::default();
+        let task = || AbortOnDropHandle::new(n0_future::task::spawn(async {}));
+        assert!(cache.start_fetch(hash, now, task));
+        // A fetch that runs, or failed a moment ago, is not started again.
+        assert!(!cache.start_fetch(hash, now + PREVIOUS_RETRY / 2, task));
+        assert!(cache.start_fetch(Hash::from_bytes([2; 32]), now, task));
+        assert!(cache.start_fetch(hash, now + PREVIOUS_RETRY, task));
+    }
+
+    #[test]
+    fn only_requests_from_the_own_page_fall_back() {
+        let headers = |pairs: &[(&'static str, &'static str)]| {
+            let mut headers = HeaderMap::new();
+            for (name, value) in pairs {
+                headers.insert(*name, HeaderValue::from_static(value));
+            }
+            headers
+        };
+        assert!(from_own_page(&headers(&[])));
+        assert!(from_own_page(&headers(&[
+            ("sec-fetch-mode", "no-cors"),
+            ("sec-fetch-site", "same-origin"),
+        ])));
+        assert!(!from_own_page(&headers(&[("sec-fetch-mode", "navigate")])));
+        for site in ["same-site", "cross-site", "none"] {
+            assert!(!from_own_page(&headers(&[
+                ("sec-fetch-mode", "cors"),
+                ("sec-fetch-site", site),
+            ])));
+        }
     }
 
     #[test]
