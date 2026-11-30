@@ -16,7 +16,7 @@ use std::{
 
 use axum::http::StatusCode;
 use iroh::PublicKey;
-use iroh_blobs::{Hash, HashAndFormat};
+use iroh_blobs::{Hash, HashAndFormat, api::Tag};
 use n0_error::{AnyError, e, stack_error};
 use n0_future::{Stream, StreamExt, task::AbortOnDropHandle};
 use tokio::sync::{OwnedMutexGuard, oneshot, watch};
@@ -532,23 +532,16 @@ impl Gateway {
                 Site::Content(_) => None,
             })
             .collect();
-        let tags = local.store().tags();
-        let mut records = Vec::new();
-        let mut list = tags
-            .list_prefix(RECORD_PREFIX)
-            .await
-            .map_err(store_failed)?;
-        while let Some(tag) = list.next().await {
-            records.push(tag.map_err(store_failed)?.name);
-        }
-        for name in records {
-            let key = std::str::from_utf8(name.as_ref())
-                .ok()
-                .and_then(|name| name.strip_prefix(RECORD_PREFIX))
-                .and_then(|key| parse_z32_bytes(key).ok());
-            if key.is_none_or(|key| !offline.contains(&key)) {
-                tags.delete(name).await.map_err(store_failed)?;
+        for (name, key) in self.tags_under(RECORD_PREFIX).await? {
+            if parse_z32_bytes(&key).is_ok_and(|key| offline.contains(&key)) {
+                continue;
             }
+            local
+                .store()
+                .tags()
+                .delete(name)
+                .await
+                .map_err(store_failed)?;
         }
         *self.0.pkarr.lock().expect("poisoned") = pkarr_redirect::Cache::default();
         self.0.sources.lock().expect("poisoned").clear();
@@ -611,7 +604,7 @@ impl Gateway {
         }
         let gateway = self.clone();
         let task = n0_future::task::spawn(async move {
-            let sites = match gateway.saving_sites().await {
+            let sites = match gateway.tagged_sites(OFFLINE_NEXT_PREFIX).await {
                 Ok(sites) => sites,
                 Err(error) => {
                     warn!(%error, "cannot list the saves to continue");
@@ -633,7 +626,7 @@ impl Gateway {
     /// Returns the sites with an `offline/` or `offline-next/` tag.
     async fn offline_sites(&self) -> Result<Vec<Site>, SiteError> {
         let mut sites = self.tagged_sites(OFFLINE_PREFIX).await?;
-        for site in self.saving_sites().await? {
+        for site in self.tagged_sites(OFFLINE_NEXT_PREFIX).await? {
             if !sites.contains(&site) {
                 sites.push(site);
             }
@@ -641,33 +634,29 @@ impl Gateway {
         Ok(sites)
     }
 
-    /// Returns the sites with an `offline-next/` tag.
-    async fn saving_sites(&self) -> Result<Vec<Site>, SiteError> {
-        self.tagged_sites(OFFLINE_NEXT_PREFIX).await
-    }
-
     /// Returns the sites named by the tags under `prefix`.
     async fn tagged_sites(&self, prefix: &str) -> Result<Vec<Site>, SiteError> {
-        let local = self.local()?;
-        let mut tags = local
-            .store()
-            .tags()
-            .list_prefix(prefix)
-            .await
-            .map_err(store_failed)?;
         let mut sites = Vec::new();
-        while let Some(tag) = tags.next().await {
-            let tag = tag.map_err(store_failed)?;
-            let site = std::str::from_utf8(tag.name.as_ref())
-                .ok()
-                .and_then(|name| name.strip_prefix(prefix))
-                .and_then(|label| label.parse().ok());
-            match site {
-                Some(site) => sites.push(site),
-                None => debug!(tag = %tag.name, "ignoring tag that names no site"),
+        for (tag, label) in self.tags_under(prefix).await? {
+            match label.parse() {
+                Ok(site) => sites.push(site),
+                Err(_) => debug!(%tag, "ignoring tag that names no site"),
             }
         }
         Ok(sites)
+    }
+
+    /// Returns the tags under `prefix`, each with its name after the prefix.
+    async fn tags_under(&self, prefix: &str) -> Result<Vec<(Tag, String)>, SiteError> {
+        let tags = self.local()?.store().tags();
+        let mut list = tags.list_prefix(prefix).await.map_err(store_failed)?;
+        let mut names = Vec::new();
+        while let Some(tag) = list.next().await {
+            let name = tag.map_err(store_failed)?.name;
+            let rest = String::from_utf8_lossy(&name.0[prefix.len()..]).into_owned();
+            names.push((name, rest));
+        }
+        Ok(names)
     }
 
     /// Starts a save of `site` unless one runs, and returns the result of its first step.

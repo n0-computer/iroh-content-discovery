@@ -50,7 +50,7 @@ use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{Instrument, debug, debug_span, warn};
 
-use crate::local::{Stored, Use};
+use crate::local::Stored;
 
 mod debug_page;
 mod hints;
@@ -1660,8 +1660,7 @@ async fn open_range(
 ) -> Result<n0_future::boxed::BoxStream<std::io::Result<Bytes>>, HttpError> {
     let connection = source.connection.clone();
     if let Some(local) = gateway.0.local.clone() {
-        let purpose = group.map_or(Use::Download, Use::Site);
-        let data = local.read(gateway.clone(), root, hash, connection, range, purpose);
+        let data = local.read(gateway.clone(), root, hash, connection, range, group);
         return Ok(Box::pin(data.await?));
     }
     let connection = connection.expect("without a store, every source has a provider");

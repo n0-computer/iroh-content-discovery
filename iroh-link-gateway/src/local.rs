@@ -39,15 +39,6 @@ pub(crate) struct Local {
     records: Arc<tokio::sync::Mutex<()>>,
 }
 
-/// Why a blob is read.
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum Use<'a> {
-    /// For a site, named by its host label: the blob is cached.
-    Site(&'a str),
-    /// For a download: the blob is left to garbage collection after the response.
-    Download,
-}
-
 /// What the store knows about a root.
 #[derive(Debug)]
 pub(crate) enum Stored {
@@ -211,7 +202,8 @@ impl Local {
     ///
     /// The first window is in the store before this returns, so a request
     /// that cannot get it fails with a status instead of a body that stops
-    /// short. Later windows are fetched while the body streams.
+    /// short. Later windows are fetched while the body streams. A read
+    /// records a use in the site `group`, a download (`None`) does not.
     pub(crate) async fn read(
         self,
         gateway: Gateway,
@@ -219,7 +211,7 @@ impl Local {
         hash: Hash,
         connection: Option<Connection>,
         range: Range<u64>,
-        purpose: Use<'_>,
+        group: Option<&str>,
     ) -> Result<impl Stream<Item = std::io::Result<Bytes>> + Send + use<>, HttpError> {
         // Keeps a partial download through garbage collection, and the blob
         // out of eviction while it is read.
@@ -228,8 +220,8 @@ impl Local {
             .temp_protect(hash)
             .await
             .map_err(|error| store_failed("temp_protect", hash, error))?;
-        if let Use::Site(group) = purpose {
-            self.touch(hash, Some(group)).await;
+        if group.is_some() {
+            self.touch(hash, group).await;
         }
         let mut fetcher = Fetcher {
             cache: self.cache.clone(),
@@ -537,6 +529,8 @@ mod tests {
 
     #[test]
     fn windows_double_up_to_the_largest_and_cover_the_range() {
+        assert!(windows(5..10).eq(std::iter::once(5..10)));
+        assert_eq!(windows(7..7).count(), 0);
         let range = 100..20 * 1024 * 1024;
         let windows: Vec<_> = windows(range.clone()).collect();
         assert_eq!(windows[0], 100..100 + FIRST_WINDOW);
@@ -550,14 +544,6 @@ mod tests {
         for pair in windows.windows(2) {
             assert_eq!(pair[0].end, pair[1].start);
         }
-    }
-
-    #[test]
-    fn a_short_range_is_one_window_and_an_empty_one_none() {
-        let mut short = windows(5..10);
-        assert_eq!(short.next(), Some(5..10));
-        assert_eq!(short.next(), None);
-        assert_eq!(windows(7..7).count(), 0);
     }
 
     #[test]
