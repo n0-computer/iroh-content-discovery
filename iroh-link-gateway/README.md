@@ -287,7 +287,7 @@ calls cover what an app shows for one:
 
 | Call | Does |
 | --- | --- |
-| `site(&site)`, `sites()` | Bytes stored, the version a name points at, and whether it is available offline. |
+| `site(&site)`, `sites()` | Bytes stored, the version a name points at, the last use, and whether it is available offline. `sites()` lists cached sites, most recently used first, then the other offline sites. |
 | `set_offline(&site, true)` | Saves all of it, in the background, outside the cache limit. `watch_site` reports the progress. |
 | `set_offline(&site, false)` | Stops that. Blobs served for it stay cached. |
 | `forget(&site)` | Also removes its cached blobs and, for a name, its record. |

@@ -30,7 +30,7 @@ use std::{
         Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
-    time::Duration,
+    time::{Duration, SystemTime},
 };
 
 use axum::http::StatusCode;
@@ -132,6 +132,10 @@ pub struct SiteInfo {
     /// For a site available offline, of the content it is served from
     /// offline. Otherwise of [`Self::version`].
     pub bytes: u64,
+    /// The last time the gateway served the site, if the cache knows.
+    ///
+    /// The cache forgets it once it has evicted all the site's blobs.
+    pub last_used: Option<SystemTime>,
 }
 
 /// Whether a site is available offline.
@@ -283,6 +287,23 @@ impl Gateway {
     /// Returns [`SiteError::NoCache`] without a cache, and
     /// [`SiteError::Store`] if the store fails.
     pub async fn site(&self, site: &Site) -> Result<SiteInfo, SiteError> {
+        let label = site.to_string();
+        let last_used = self
+            .local()?
+            .cache()
+            .groups()
+            .into_iter()
+            .find(|group| group.name == label)
+            .map(|group| group.last_used);
+        self.site_info(site, last_used).await
+    }
+
+    /// Returns what the gateway stores for `site`, last used at `last_used`.
+    async fn site_info(
+        &self,
+        site: &Site,
+        last_used: Option<SystemTime>,
+    ) -> Result<SiteInfo, SiteError> {
         let local = self.local()?;
         let tags = local.store().tags();
         let offline = tags
@@ -351,19 +372,42 @@ impl Gateway {
             version,
             offline: state,
             bytes,
+            last_used,
         })
     }
 
-    /// Returns the sites that are available offline or being saved.
+    /// Returns the sites the gateway stores something for.
+    ///
+    /// These are the sites with cached blobs, most recently used first,
+    /// then the other sites that are available offline or being saved.
     ///
     /// # Errors
     ///
     /// Returns [`SiteError::NoCache`] without a cache, and
     /// [`SiteError::Store`] if the store fails.
     pub async fn sites(&self) -> Result<Vec<SiteInfo>, SiteError> {
-        let mut sites = Vec::new();
+        let groups = self.local()?.cache().groups();
+        let mut used: Vec<(Site, Option<SystemTime>)> = groups
+            .into_iter()
+            .filter_map(|group| match group.name.parse() {
+                Ok(site) => Some((site, Some(group.last_used))),
+                Err(_) => {
+                    debug!(
+                        group = group.name,
+                        "ignoring cache group that names no site"
+                    );
+                    None
+                }
+            })
+            .collect();
         for site in self.offline_sites().await? {
-            sites.push(self.site(&site).await?);
+            if !used.iter().any(|(known, _)| *known == site) {
+                used.push((site, None));
+            }
+        }
+        let mut sites = Vec::with_capacity(used.len());
+        for (site, last_used) in used {
+            sites.push(self.site_info(&site, last_used).await?);
         }
         Ok(sites)
     }

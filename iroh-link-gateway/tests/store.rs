@@ -76,6 +76,10 @@ async fn served_content_is_cached_and_served_offline() {
         // Every read so far fetched something.
         let stats = cache.stats();
         assert!(stats.misses > 0 && stats.hits == 0, "{stats:?}");
+        let sites = online.sites().await.unwrap();
+        assert_eq!(sites.len(), 1, "{sites:?}");
+        assert_eq!(sites[0].site, Site::Content(site));
+        assert!(sites[0].last_used.is_some(), "{sites:?}");
 
         // Offline: the provider is gone, and a new gateway has no memory of it.
         provider.shutdown().await;
@@ -190,8 +194,15 @@ async fn a_site_available_offline_is_served_offline() {
         );
 
         gateway.set_offline(&blob_site, false).await.unwrap();
+        // Both stay listed, since both were served and are cached.
         let sites = gateway.sites().await.unwrap();
-        assert_eq!(sites.len(), 1, "{sites:?}");
+        assert_eq!(sites.len(), 2, "{sites:?}");
+        let offline: Vec<_> = sites
+            .iter()
+            .filter(|info| info.offline != Offline::Off)
+            .map(|info| info.site)
+            .collect();
+        assert_eq!(offline, [site], "{sites:?}");
         assert_eq!(
             gateway.site(&blob_site).await.unwrap().offline,
             Offline::Off
