@@ -19,7 +19,7 @@ use iroh_link_gateway::{
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, infohash_from_blake3};
 use n0_future::StreamExt;
 use n0_mainline::{Dht, Testnet};
-use reqwest::Client;
+use reqwest::{Client, Response, header::HeaderName};
 use udp_addr_index::{Limits, Server, UdpHandle};
 
 /// A provider of blobs, over iroh.
@@ -149,6 +149,26 @@ pub async fn cache(dir: &Path, max_bytes: u64) -> BlobCache {
         .unwrap()
 }
 
+/// Opens a cache with a limit of 1 GiB in a new temporary directory.
+pub async fn temp_cache() -> (tempfile::TempDir, BlobCache) {
+    let dir = tempfile::tempdir().unwrap();
+    let cache = cache(dir.path(), 1 << 30).await;
+    (dir, cache)
+}
+
+/// Shuts down `cache` and its store.
+pub async fn close(cache: &BlobCache) {
+    cache.shutdown().await.unwrap();
+    cache.store().shutdown().await.unwrap();
+}
+
+/// Runs `test` with a deadline, so a hang fails the test.
+pub async fn within(seconds: u64, test: impl Future<Output = ()>) {
+    tokio::time::timeout(Duration::from_secs(seconds), test)
+        .await
+        .expect("test timed out");
+}
+
 /// Serves `gateway` on loopback and returns its base URL.
 pub async fn serve(gateway: Gateway) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -170,6 +190,11 @@ pub async fn get(url: &str) -> bytes::Bytes {
     let res = client().get(url).send().await.unwrap();
     assert_eq!(res.status(), reqwest::StatusCode::OK, "{url}");
     res.bytes().await.unwrap()
+}
+
+/// Returns the response to a request for `url` with the header `name: value`.
+pub async fn get_with(url: &str, name: HeaderName, value: &str) -> Response {
+    client().get(url).header(name, value).send().await.unwrap()
 }
 
 /// Waits until `site` is available offline, and returns its state then.

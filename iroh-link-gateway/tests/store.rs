@@ -2,11 +2,14 @@
 
 mod common;
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use common::{Network, Provider, cache, client, data, get, serve, until_offline};
-use iroh_blobs::HashAndFormat;
-use iroh_link_gateway::{Gateway, Offline, Site};
+use common::{
+    Network, Provider, cache, client, close, data, get, get_with, serve, temp_cache, until_offline,
+    within,
+};
+use iroh_blobs::{Hash, HashAndFormat};
+use iroh_link_gateway::{Gateway, Offline, Site, iroh_blobs_cache::BlobCache};
 use reqwest::{StatusCode, header};
 
 /// Larger than the store's streaming window, so it streams in several steps.
@@ -15,13 +18,6 @@ const BIG: usize = 6 * 1024 * 1024 + 123;
 const PART: usize = 100 * 1024;
 /// A cache limit that the content of the tests does not fit in.
 const SMALL_LIMIT: u64 = 1024 * 1024;
-
-/// Runs `test` with a deadline, so a hang fails the test.
-async fn within(seconds: u64, test: impl Future<Output = ()>) {
-    tokio::time::timeout(Duration::from_secs(seconds), test)
-        .await
-        .expect("test timed out");
-}
 
 #[tokio::test]
 async fn served_content_is_cached_and_served_offline() {
@@ -35,8 +31,7 @@ async fn served_content_is_cached_and_served_offline() {
         let site = provider
             .collection(&[("index.html", page), ("app.wasm", wasm), ("part.bin", part)])
             .await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
+        let (_dir, cache) = temp_cache().await;
         let endpoint = provider.client().await;
         let resolver = network.resolver().await;
         let hash = z32::encode(site.as_bytes());
@@ -46,27 +41,16 @@ async fn served_content_is_cached_and_served_offline() {
         let base = serve(online.clone()).await;
         let page_url = format!("{base}/blake3/{hash}/?{}", provider.hint());
         assert_eq!(get(&page_url).await.as_ref(), b"<p>page</p>");
-        let res = client()
-            .get(format!("{base}/blake3/{hash}/app.wasm"))
-            .header(header::RANGE, "bytes=5000000-5000099")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
-        assert_eq!(
-            res.bytes().await.unwrap().as_ref(),
-            &big[5_000_000..5_000_100]
-        );
         let wasm_url = format!("{base}/blake3/{hash}/app.wasm");
+        let res = get_with(&wasm_url, header::RANGE, "bytes=5000000-5000099").await;
+        assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
+        let body = res.bytes().await.unwrap();
+        assert_eq!(body.as_ref(), &big[5_000_000..5_000_100]);
         assert_eq!(get(&wasm_url).await.as_ref(), big.as_slice());
         // Only the start and the end of this one: its type, and its size.
+        let part_url = format!("{base}/blake3/{hash}/part.bin");
         for (range, bytes) in [("0-8191", &big[..8192]), ("-100", &big[PART - 100..PART])] {
-            let res = client()
-                .get(format!("{base}/blake3/{hash}/part.bin"))
-                .header(header::RANGE, format!("bytes={range}"))
-                .send()
-                .await
-                .unwrap();
+            let res = get_with(&part_url, header::RANGE, &format!("bytes={range}")).await;
             assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
             assert_eq!(res.bytes().await.unwrap().as_ref(), bytes);
         }
@@ -80,39 +64,29 @@ async fn served_content_is_cached_and_served_offline() {
         assert_eq!(sites.len(), 1, "{sites:?}");
         assert_eq!(sites[0].site, Site::Content(site));
         assert!(sites[0].last_used.is_some(), "{sites:?}");
-        // The cache page lists the site, but not to a page that asks.
-        let res = client()
-            .get(format!("{base}/debug/cache"))
-            .send()
-            .await
-            .unwrap();
+        // The cache page lists the site, without CORS headers, and not to a page that asks.
+        let cache_url = format!("{base}/debug/cache");
+        let res = client().get(&cache_url).send().await.unwrap();
         assert_eq!(res.status(), StatusCode::OK);
-        // Without CORS headers, no other origin can read it.
         assert!(
             !res.headers()
                 .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
         );
         assert!(String::from_utf8_lossy(&res.bytes().await.unwrap()).contains(&hash));
-        let res = client()
-            .get(format!("{base}/debug/cache"))
-            .header(header::ORIGIN, "http://example.blake3.localhost")
-            .send()
-            .await
-            .unwrap();
+        let res = get_with(
+            &cache_url,
+            header::ORIGIN,
+            "http://example.blake3.localhost",
+        )
+        .await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN);
 
         // Offline: the provider is gone, and a new gateway has no memory of it.
         provider.shutdown().await;
-        let base = serve(Gateway::with_cache(
-            endpoint.clone(),
-            Some(resolver),
-            cache.clone(),
-        ))
-        .await;
-        assert_eq!(
-            get(&format!("{base}/blake3/{hash}/")).await.as_ref(),
-            b"<p>page</p>"
-        );
+        let offline = Gateway::with_cache(endpoint.clone(), Some(resolver), cache.clone());
+        let base = serve(offline).await;
+        let page = get(&format!("{base}/blake3/{hash}/")).await;
+        assert_eq!(page.as_ref(), b"<p>page</p>");
         let res = client()
             .get(format!("{base}/blake3/{hash}/app.wasm"))
             .send()
@@ -134,14 +108,9 @@ async fn served_content_is_cached_and_served_offline() {
 
         // Before any network: no resolver yet, and the stored site still loads.
         let base = serve(Gateway::with_cache(endpoint, None, cache.clone())).await;
-        assert_eq!(
-            get(&format!("{base}/blake3/{hash}/app.wasm"))
-                .await
-                .as_ref(),
-            big.as_slice()
-        );
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
+        let wasm = get(&format!("{base}/blake3/{hash}/app.wasm")).await;
+        assert_eq!(wasm.as_ref(), big.as_slice());
+        close(&cache).await;
     })
     .await;
 }
@@ -159,8 +128,7 @@ async fn a_site_available_offline_is_served_offline() {
         // No multiple of 32 bytes, so no hash sequence.
         let raw = data(0x33, 50 * 1024 + 1);
         let blob = provider.add(raw.clone()).await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
+        let (_dir, cache) = temp_cache().await;
         let endpoint = provider.client().await;
         let gateway = Gateway::with_cache(endpoint.clone(), None, cache.clone());
         let base = serve(gateway.clone()).await;
@@ -168,12 +136,8 @@ async fn a_site_available_offline_is_served_offline() {
         let site_hash = z32::encode(root.as_bytes());
         let blob_hash = z32::encode(blob.as_bytes());
         get(&format!("{base}/blake3/{site_hash}/?{}", provider.hint())).await;
-        let res = client()
-            .get(format!("{base}/blake3/{blob_hash}?{}", provider.hint()))
-            .header(header::RANGE, "bytes=0-99")
-            .send()
-            .await
-            .unwrap();
+        let blob_url = format!("{base}/blake3/{blob_hash}?{}", provider.hint());
+        let res = get_with(&blob_url, header::RANGE, "bytes=0-99").await;
         assert_eq!(res.bytes().await.unwrap().as_ref(), &raw[..100]);
 
         let site = Site::Content(root);
@@ -185,13 +149,8 @@ async fn a_site_available_offline_is_served_offline() {
         assert!(info.bytes >= PART as u64, "{info:?}");
         let info = until_offline(&gateway, &blob_site).await;
         assert_eq!(info.bytes, raw.len() as u64);
-        let mut sites: Vec<_> = gateway
-            .sites()
-            .await
-            .unwrap()
-            .into_iter()
-            .map(|info| info.site)
-            .collect();
+        let sites = gateway.sites().await.unwrap();
+        let mut sites: Vec<_> = sites.into_iter().map(|info| info.site).collect();
         sites.sort_by_key(ToString::to_string);
         let mut expected = vec![site, blob_site];
         expected.sort_by_key(ToString::to_string);
@@ -202,16 +161,10 @@ async fn a_site_available_offline_is_served_offline() {
         // Offline, with a new gateway that has no memory of the provider.
         provider.shutdown().await;
         let base = serve(Gateway::with_cache(endpoint, None, cache.clone())).await;
-        assert_eq!(
-            get(&format!("{base}/blake3/{site_hash}/extra.bin"))
-                .await
-                .as_ref(),
-            extra.as_slice()
-        );
-        assert_eq!(
-            get(&format!("{base}/blake3/{blob_hash}")).await.as_ref(),
-            raw.as_slice()
-        );
+        let served = get(&format!("{base}/blake3/{site_hash}/extra.bin")).await;
+        assert_eq!(served.as_ref(), extra.as_slice());
+        let served = get(&format!("{base}/blake3/{blob_hash}")).await;
+        assert_eq!(served.as_ref(), raw.as_slice());
 
         gateway.set_offline(&blob_site, false).await.unwrap();
         // Both stay listed, since both were served and are cached.
@@ -223,12 +176,9 @@ async fn a_site_available_offline_is_served_offline() {
             .map(|info| info.site)
             .collect();
         assert_eq!(offline, [site], "{sites:?}");
-        assert_eq!(
-            gateway.site(&blob_site).await.unwrap().offline,
-            Offline::Off
-        );
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
+        let blob_info = gateway.site(&blob_site).await.unwrap();
+        assert_eq!(blob_info.offline, Offline::Off);
+        close(&cache).await;
     })
     .await;
 }
@@ -236,8 +186,7 @@ async fn a_site_available_offline_is_served_offline() {
 #[tokio::test]
 async fn a_complete_blob_of_hash_sequence_size_goes_offline_without_network() {
     within(60, async {
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
+        let (_dir, cache) = temp_cache().await;
         // 64 KiB parse as a hash sequence, whose name list is nowhere.
         let raw = data(7, 64 * 1024);
         let tag = cache
@@ -252,16 +201,10 @@ async fn a_complete_blob_of_hash_sequence_size_goes_offline_without_network() {
         gateway.set_offline(&site, true).await.unwrap();
         let info = until_offline(&gateway, &site).await;
         assert_eq!(info.bytes, raw.len() as u64);
-        let tagged = cache
-            .store()
-            .tags()
-            .get(format!("offline/{site}"))
-            .await
-            .unwrap()
-            .unwrap();
+        let tags = cache.store().tags();
+        let tagged = tags.get(format!("offline/{site}")).await.unwrap().unwrap();
         assert_eq!(tagged.hash_and_format(), HashAndFormat::raw(tag.hash()));
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
+        close(&cache).await;
     })
     .await;
 }
@@ -288,19 +231,13 @@ async fn saving_a_site_does_not_evict_cached_content() {
 
         // A site three times the limit.
         let mut files = Vec::new();
-        for seed in 10..13 {
-            files.push(provider.add(data(seed, 1024 * 1024)).await);
+        for (seed, name) in [(10, "a.bin"), (11, "b.bin"), (12, "c.bin")] {
+            files.push((name, provider.add(data(seed, 1024 * 1024)).await));
         }
-        let root = provider
-            .collection(&[
-                ("a.bin", files[0]),
-                ("b.bin", files[1]),
-                ("c.bin", files[2]),
-            ])
-            .await;
+        let root = provider.collection(&files).await;
+        let encoded = z32::encode(root.as_bytes());
         get(&format!(
-            "{base}/blake3/{}/?listing&{}",
-            z32::encode(root.as_bytes()),
+            "{base}/blake3/{encoded}/?listing&{}",
             provider.hint()
         ))
         .await;
@@ -318,52 +255,74 @@ async fn saving_a_site_does_not_evict_cached_content() {
         for hash in &cached {
             assert!(cache.store().observe(*hash).await.unwrap().is_complete());
         }
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
+        close(&cache).await;
     })
     .await;
+}
+
+/// A save of a collection whose second file the provider lacks, so it stops.
+struct StoppedSave {
+    network: Network,
+    provider: Provider,
+    endpoint: iroh::Endpoint,
+    gateway: Gateway,
+    cache: BlobCache,
+    site: Site,
+    /// The second file, to add to the provider.
+    second: Vec<u8>,
+    _dir: tempfile::TempDir,
+}
+
+impl StoppedSave {
+    /// Starts the save with a first file of `first_len` bytes, and waits until it stopped.
+    ///
+    /// Checks that it fetched at least `min_done` bytes.
+    async fn new(first_len: usize, min_done: u64) -> Self {
+        let network = Network::new().await;
+        let provider = Provider::new().await;
+        let first = provider.add(data(1, first_len)).await;
+        let second = data(2, 300 * 1024);
+        let files = [("a.bin", first), ("b.bin", Hash::new(&second))];
+        let root = provider.collection(&files).await;
+        network.announce(&provider, &[root]).await;
+        let (dir, cache) = temp_cache().await;
+        let endpoint = provider.client().await;
+        let resolver = Some(network.resolver().await);
+        let gateway = Gateway::with_cache(endpoint.clone(), resolver, cache.clone());
+        let site = Site::Content(root);
+        gateway.set_offline(&site, true).await.unwrap();
+        // Several garbage collections run meanwhile, and what it fetched stays.
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let info = gateway.site(&site).await.unwrap();
+        let stopped = matches!(info.offline, Offline::Saving { done, .. } if done >= min_done);
+        assert!(stopped, "{info:?}");
+        Self {
+            network,
+            provider,
+            endpoint,
+            gateway,
+            cache,
+            site,
+            second,
+            _dir: dir,
+        }
+    }
 }
 
 #[tokio::test]
 async fn a_stopped_save_keeps_its_data_and_continues_on_start() {
     within(120, async {
-        let network = Network::new().await;
-        let provider = Provider::new().await;
         // Large, so that much of it arrives before the provider fails on the
         // second file and resets the stream.
-        let first = data(1, 4 * 1024 * 1024);
-        let second = data(2, 300 * 1024);
-        let first_hash = provider.add(first).await;
-        // The provider lacks the second file for now.
-        let second_hash = iroh_blobs::Hash::new(&second);
-        let root = provider
-            .collection(&[("a.bin", first_hash), ("b.bin", second_hash)])
-            .await;
-        network.announce(&provider, &[root]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
-        let endpoint = provider.client().await;
-        let resolver = network.resolver().await;
-        let gateway = Gateway::with_cache(endpoint.clone(), Some(resolver.clone()), cache.clone());
-        let site = Site::Content(root);
-        gateway.set_offline(&site, true).await.unwrap();
-        // The save gets much of the first file, then stops. Several garbage
-        // collections run meanwhile, and what it fetched stays.
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let info = gateway.site(&site).await.unwrap();
-        assert!(
-            matches!(info.offline, Offline::Saving { done, .. } if done >= 1024 * 1024),
-            "{info:?}"
-        );
-        drop(gateway);
-
+        let save = StoppedSave::new(4 * 1024 * 1024, 1024 * 1024).await;
+        drop(save.gateway);
         // On the next start, with the file there, the save continues.
-        provider.add(second).await;
-        let gateway = Gateway::with_cache(endpoint, Some(resolver), cache.clone());
-        let info = until_offline(&gateway, &site).await;
+        save.provider.add(save.second).await;
+        let resolver = Some(save.network.resolver().await);
+        let gateway = Gateway::with_cache(save.endpoint, resolver, save.cache.clone());
+        let info = until_offline(&gateway, &save.site).await;
         assert!(info.bytes >= (4 * 1024 + 300) * 1024, "{info:?}");
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
+        close(&save.cache).await;
     })
     .await;
 }
@@ -372,52 +331,31 @@ async fn a_stopped_save_keeps_its_data_and_continues_on_start() {
 #[tokio::test]
 async fn turning_a_stopped_save_on_again_continues_it() {
     within(120, async {
-        let network = Network::new().await;
-        let provider = Provider::new().await;
-        let first = provider.add(data(1, 1024 * 1024)).await;
-        // The provider lacks the second file for now, so the save stops.
-        let second = data(2, 300 * 1024);
-        let second_hash = iroh_blobs::Hash::new(&second);
-        let root = provider
-            .collection(&[("a.bin", first), ("b.bin", second_hash)])
-            .await;
-        network.announce(&provider, &[root]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
-        let gateway = Gateway::with_cache(
-            provider.client().await,
-            Some(network.resolver().await),
-            cache.clone(),
-        );
-        let site = Site::Content(root);
-        gateway.set_offline(&site, true).await.unwrap();
-        tokio::time::sleep(Duration::from_secs(2)).await;
-        let info = gateway.site(&site).await.unwrap();
-        assert!(matches!(info.offline, Offline::Saving { .. }), "{info:?}");
-
-        provider.add(second).await;
-        gateway.set_offline(&site, true).await.unwrap();
-        let info = until_offline(&gateway, &site).await;
+        let save = StoppedSave::new(1024 * 1024, 0).await;
+        save.provider.add(save.second).await;
+        save.gateway.set_offline(&save.site, true).await.unwrap();
+        let info = until_offline(&save.gateway, &save.site).await;
         assert!(info.bytes >= (1024 + 300) * 1024, "{info:?}");
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
+        close(&save.cache).await;
     })
     .await;
 }
 
 #[tokio::test]
-async fn a_download_is_not_cached() {
+async fn a_download_is_not_cached_and_a_hint_needs_no_resolver() {
     within(60, async {
         let provider = Provider::new().await;
         let bytes = data(9, PART);
         let hash = provider.add(bytes.clone()).await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
+        let (_dir, cache) = temp_cache().await;
         let gateway = Gateway::with_cache(provider.client().await, None, cache.clone());
         let base = serve(gateway).await;
         let encoded = z32::encode(hash.as_bytes());
+        let started = Instant::now();
         let url = format!("{base}/blake3/{encoded}?download&{}", provider.hint());
         assert_eq!(get(&url).await.as_ref(), bytes.as_slice());
+        // The resolver wait is 45 s; the hint answers long before.
+        assert!(started.elapsed() < Duration::from_secs(10));
         let usage = cache.evict().await.unwrap();
         assert_eq!(usage.entries, 0, "{usage:?}");
         // Garbage collection deletes it once the response is done.
@@ -429,8 +367,7 @@ async fn a_download_is_not_cached() {
         })
         .await
         .expect("download still in the store");
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
+        close(&cache).await;
     })
     .await;
 }
@@ -441,8 +378,7 @@ async fn multiple_ranges_are_served_from_the_store() {
         let provider = Provider::new().await;
         let bytes = data(4, PART);
         let hash = provider.add(bytes.clone()).await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
+        let (_dir, cache) = temp_cache().await;
         let endpoint = provider.client().await;
         let base = serve(Gateway::with_cache(endpoint.clone(), None, cache.clone())).await;
         let encoded = z32::encode(hash.as_bytes());
@@ -450,12 +386,8 @@ async fn multiple_ranges_are_served_from_the_store() {
         provider.shutdown().await;
 
         let base = serve(Gateway::with_cache(endpoint, None, cache.clone())).await;
-        let res = client()
-            .get(format!("{base}/blake3/{encoded}"))
-            .header(header::RANGE, "bytes=0-9,100-109")
-            .send()
-            .await
-            .unwrap();
+        let url = format!("{base}/blake3/{encoded}");
+        let res = get_with(&url, header::RANGE, "bytes=0-9,100-109").await;
         assert_eq!(res.status(), StatusCode::PARTIAL_CONTENT);
         let content_type = res.headers()[header::CONTENT_TYPE].to_str().unwrap();
         assert!(
@@ -467,36 +399,7 @@ async fn multiple_ranges_are_served_from_the_store() {
         assert!(contains(&bytes[..10]));
         assert!(contains(&bytes[100..110]));
         assert!(contains(b"Content-Range: bytes 100-109/"));
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn a_hinted_provider_needs_no_resolver() {
-    within(60, async {
-        let provider = Provider::new().await;
-        let hash = provider.add(&b"hinted"[..]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
-        let base = serve(Gateway::with_cache(
-            provider.client().await,
-            None,
-            cache.clone(),
-        ))
-        .await;
-        let started = std::time::Instant::now();
-        let url = format!(
-            "{base}/blake3/{}?{}",
-            z32::encode(hash.as_bytes()),
-            provider.hint()
-        );
-        assert_eq!(get(&url).await.as_ref(), b"hinted");
-        // The resolver wait is 45 s; the hint answers long before.
-        assert!(started.elapsed() < Duration::from_secs(10));
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
+        close(&cache).await;
     })
     .await;
 }
@@ -511,19 +414,14 @@ async fn forget_removes_the_entries_of_a_site() {
             .collection(&[("index.html", page), ("file.bin", file)])
             .await;
         let other = provider.add(data(5, PART)).await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
+        let (_dir, cache) = temp_cache().await;
         let gateway = Gateway::with_cache(provider.client().await, None, cache.clone());
         let base = serve(gateway.clone()).await;
         let encoded = z32::encode(root.as_bytes());
         get(&format!("{base}/blake3/{encoded}/?{}", provider.hint())).await;
         get(&format!("{base}/blake3/{encoded}/file.bin")).await;
-        get(&format!(
-            "{base}/blake3/{}?{}",
-            z32::encode(other.as_bytes()),
-            provider.hint()
-        ))
-        .await;
+        let other = z32::encode(other.as_bytes());
+        get(&format!("{base}/blake3/{other}?{}", provider.hint())).await;
         let before = cache.evict().await.unwrap();
         assert_eq!(before.entries, 5, "{before:?}");
         let site = Site::Content(root);
@@ -535,8 +433,7 @@ async fn forget_removes_the_entries_of_a_site() {
         // The other site's blob stays.
         let after = cache.evict().await.unwrap();
         assert_eq!(after.entries, 1, "{after:?}");
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
+        close(&cache).await;
     })
     .await;
 }
@@ -547,8 +444,7 @@ async fn a_root_without_its_name_list_is_not_served_as_bytes() {
         let provider = Provider::new().await;
         let page = provider.add(&b"<p>page</p>"[..]).await;
         let root = provider.collection(&[("index.html", page)]).await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
+        let (_dir, cache) = temp_cache().await;
         // The store has the root, as after a download of it, but not the
         // name list.
         let root_bytes = provider.store.get_bytes(root).await.unwrap();
@@ -558,25 +454,12 @@ async fn a_root_without_its_name_list_is_not_served_as_bytes() {
             .temp_tag()
             .await
             .unwrap();
-        let base = serve(Gateway::with_cache(
-            provider.client().await,
-            None,
-            cache.clone(),
-        ))
-        .await;
-        let res = client()
-            .get(format!(
-                "{base}/blake3/{}/?{}",
-                z32::encode(root.as_bytes()),
-                provider.hint()
-            ))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(res.status(), StatusCode::OK);
-        assert_eq!(res.bytes().await.unwrap().as_ref(), b"<p>page</p>");
-        cache.shutdown().await.unwrap();
-        cache.store().shutdown().await.unwrap();
+        let gateway = Gateway::with_cache(provider.client().await, None, cache.clone());
+        let base = serve(gateway).await;
+        let encoded = z32::encode(root.as_bytes());
+        let url = format!("{base}/blake3/{encoded}/?{}", provider.hint());
+        assert_eq!(get(&url).await.as_ref(), b"<p>page</p>");
+        close(&cache).await;
     })
     .await;
 }

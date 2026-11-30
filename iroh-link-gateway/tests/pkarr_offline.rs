@@ -4,24 +4,19 @@ mod common;
 
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use common::{Network, Provider, cache, client, data, get, serve, until_offline};
+use common::{
+    Network, Provider, close, data, get, get_with, serve, temp_cache, until_offline, within,
+};
 use iroh_blobs::Hash;
-use iroh_link_gateway::{Gateway, Offline, Site};
+use iroh_link_gateway::{Gateway, Offline, Site, iroh_blobs_cache::BlobCache};
 use iroh_mainline_endpoint_discovery::{BLAKE3_DOMAIN, encode_signed_packet};
 use n0_future::StreamExt;
-use n0_mainline::{Dht, MutableItem, SigningKey};
+use n0_mainline::{MutableItem, SigningKey};
 use reqwest::{Client, StatusCode, header};
 use simple_dns::{
     CLASS, Packet, ResourceRecord,
     rdata::{HTTPS, RData, SVCB},
 };
-
-/// Runs `test` with a deadline, so a hang fails the test.
-async fn within(seconds: u64, test: impl Future<Output = ()>) {
-    tokio::time::timeout(Duration::from_secs(seconds), test)
-        .await
-        .expect("test timed out");
-}
 
 /// Returns a signed record of `key` that points at `target`.
 fn record(key: &SigningKey, target: &str, sequence: i64) -> MutableItem {
@@ -42,23 +37,23 @@ fn content(root: Hash) -> String {
     format!("{}.{BLAKE3_DOMAIN}", z32::encode(root.as_bytes()))
 }
 
-async fn publish(dht: &Dht, item: MutableItem) {
-    dht.put_mutable(item, None).await.unwrap();
+/// Publishes a record of `key` that points at `root`, with the sequence number `sequence`.
+async fn publish(network: &Network, key: &SigningKey, root: Hash, sequence: i64) {
+    let item = record(key, &content(root), sequence);
+    network.node().put_mutable(item, None).await.unwrap();
 }
 
 fn now() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_micros() as i64
+    let since_epoch = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+    since_epoch.as_micros() as i64
 }
 
 #[tokio::test]
 async fn stored_records_open_sites_offline() {
-    within(90, run()).await;
+    within(90, stored_records_open_sites()).await;
 }
 
-async fn run() {
+async fn stored_records_open_sites() {
     let network = Network::new().await;
     let provider = Provider::new().await;
     let page = provider.add(&b"<p>named</p>"[..]).await;
@@ -69,20 +64,14 @@ async fn run() {
     let key = SigningKey::from_bytes(&[7; 32]);
     let name = z32::encode(key.verifying_key().as_bytes());
     let timestamp = now();
-    publish(&network.node(), record(&key, &content(website), timestamp)).await;
-
-    let dir = tempfile::tempdir().unwrap();
-    let cache = cache(dir.path(), 1 << 30).await;
+    publish(&network, &key, website, timestamp).await;
+    let (_dir, cache) = temp_cache().await;
     let endpoint = provider.client().await;
 
     // Online: the name resolves, and the record and the site are stored.
     let resolver = network.resolver().await;
-    let base = serve(Gateway::with_cache(
-        endpoint.clone(),
-        Some(resolver.clone()),
-        cache.clone(),
-    ))
-    .await;
+    let online = Gateway::with_cache(endpoint.clone(), Some(resolver.clone()), cache.clone());
+    let base = serve(online).await;
     assert_eq!(
         get(&format!("{base}/pkarr/{name}/")).await.as_ref(),
         b"<p>named</p>"
@@ -102,28 +91,22 @@ async fn run() {
         b"<p>named</p>"
     );
     // The stored record is used after a short wait, not the full lookup timeout.
-    assert!(
-        started.elapsed() < Duration::from_secs(10),
-        "{:?}",
-        started.elapsed()
-    );
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(10), "{elapsed:?}");
     // Further requests reuse it at once.
     let started = Instant::now();
     get(&format!("{base}/pkarr/{name}/index.html")).await;
-    assert!(
-        started.elapsed() < Duration::from_secs(1),
-        "{:?}",
-        started.elapsed()
-    );
+    let elapsed = started.elapsed();
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
 
     // A stored record newer than the one on the DHT wins over the lookup.
     let newer = record(&key, "newer.example", timestamp + 1);
-    let stored = cache
+    let bytes = encode_signed_packet(&newer).unwrap();
+    let tagged = cache
         .store()
-        .add_bytes(encode_signed_packet(&newer).unwrap())
-        .with_named_tag(format!("pkarr/{name}"))
-        .await
-        .unwrap();
+        .add_bytes(bytes)
+        .with_named_tag(format!("pkarr/{name}"));
+    let stored = tagged.await.unwrap();
     let base = serve(Gateway::with_cache(endpoint, Some(resolver), cache.clone())).await;
     let res = Client::builder()
         .no_proxy()
@@ -138,8 +121,7 @@ async fn run() {
     assert_eq!(res.headers()["location"], "https://newer.example/");
     let tag = tags.get(format!("pkarr/{name}")).await.unwrap().unwrap();
     assert_eq!(tag.hash, stored.hash);
-    cache.shutdown().await.unwrap();
-    cache.store().shutdown().await.unwrap();
+    close(&cache).await;
 }
 
 /// A name available offline at version one, whose record then moves to two.
@@ -148,7 +130,7 @@ struct Moved {
     provider: Provider,
     key: SigningKey,
     gateway: Gateway,
-    cache: iroh_link_gateway::iroh_blobs_cache::BlobCache,
+    cache: BlobCache,
     endpoint: iroh::Endpoint,
     /// The second version's root.
     two: Hash,
@@ -173,23 +155,19 @@ impl Moved {
         network.announce(&provider, &[one, two]).await;
         let key = SigningKey::from_bytes(&[8; 32]);
         let timestamp = now();
-        publish(&network.node(), record(&key, &content(one), timestamp)).await;
+        publish(&network, &key, one, timestamp).await;
 
-        let dir = tempfile::tempdir().unwrap();
-        let cache = cache(dir.path(), 1 << 30).await;
+        let (dir, cache) = temp_cache().await;
         let endpoint = provider.client().await;
-        let gateway = Gateway::with_cache(
-            endpoint.clone(),
-            Some(network.resolver().await),
-            cache.clone(),
-        );
+        let resolver = Some(network.resolver().await);
+        let gateway = Gateway::with_cache(endpoint.clone(), resolver, cache.clone());
         gateway.set_auto_update(auto_update);
         let site = Self::site_of(&key);
         gateway.set_offline(&site, true).await.unwrap();
         let info = until_offline(&gateway, &site).await;
         assert_eq!(info.version, Some(one));
 
-        publish(&network.node(), record(&key, &content(two), timestamp + 1)).await;
+        publish(&network, &key, two, timestamp + 1).await;
         Self {
             network,
             provider,
@@ -217,12 +195,8 @@ impl Moved {
     /// Loads the name online, which finds version two.
     async fn load_online(&self) {
         let base = serve(self.gateway.clone()).await;
-        let res = client()
-            .get(format!("{base}/pkarr/{}/", self.name()))
-            .header(header::CACHE_CONTROL, "no-cache")
-            .send()
-            .await
-            .unwrap();
+        let url = format!("{base}/pkarr/{}/", self.name());
+        let res = get_with(&url, header::CACHE_CONTROL, "no-cache").await;
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.bytes().await.unwrap().as_ref(), b"<p>two</p>");
     }
@@ -234,8 +208,7 @@ impl Moved {
         self.provider.shutdown().await;
         let base = serve(Gateway::with_cache(self.endpoint, None, self.cache.clone())).await;
         let page = get(&format!("{base}/pkarr/{name}/")).await;
-        self.cache.shutdown().await.unwrap();
-        self.cache.store().shutdown().await.unwrap();
+        close(&self.cache).await;
         page
     }
 }
