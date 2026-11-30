@@ -5,35 +5,38 @@ A size-bounded, least-recently-used cache on an
 
 ```rust
 let cache = BlobCache::load(dir, CacheConfig::new(512 * 1024 * 1024)).await?;
-let store = cache.store();
 
-// Before fetching into the store: keeps a partial download from garbage collection.
-let pin = cache.temp_pin(hash).await?;
-store.remote().fetch(connection, hash).complete().await?;
-// Records the use, and caches the blob from now on.
-cache.touch(hash).await?;
-drop(pin);
+// While fetching into the store and reading: keeps the blob from garbage
+// collection and eviction.
+let protection = cache.temp_protect(hash);
+cache.store().remote().fetch(connection, hash).complete().await?;
+// Records the use in a group: the blob is cached from now on.
+cache.touch(hash, Some("example.org"));
+drop(protection);
 
-// Never evicted. A hash sequence pin keeps the blobs it names too.
-cache.pin("my-site", HashAndFormat::hash_seq(root)).await?;
+// Never evicted, and not counted. A hash sequence tag keeps its blobs too.
+cache.store().tags().set("offline/my-site", HashAndFormat::hash_seq(root)).await?;
 ```
 
-- Every cached blob has a raw tag `cache/<hash>`. Above 90% of the limit,
-  the least recently used lose their tags until the cached content is down
-  to 70%, and the store's garbage collection deletes them.
-- The footprint is what the store occupies on disk: allocated blocks of its
-  files (partial blobs are sparse files) and its database. The limit applies
-  to the footprint without pinned content, so pinning does not shrink the
-  cache. The limit drops to keep `min_free_bytes` of the disk free, and
-  pinned content takes from that too.
+The cache counts and evicts its entries. Content under a tag or a temp
+protection is never counted or evicted. Garbage collection deletes
+everything else.
+
+- An entry is a blob that was touched. Above 90% of the limit, the least
+  recently used entries go until the cached bytes are at 70%, and the
+  store's garbage collection deletes them.
+- A download fetched under a temp protection and never touched is not
+  counted, and goes with the first garbage collection after the protection.
+- The cached bytes are what evicting the entries frees: allocated blocks of
+  their files (partial blobs are sparse), and the size of blobs stored in
+  the store's database. The database files are overhead outside the limit.
+- The limit drops to keep `min_free_bytes` of the disk free.
 - iroh-blobs cannot run garbage collection on demand
-  ([#235](https://github.com/n0-computer/iroh-blobs/issues/235)), so released
-  bytes come back within `gc_interval`. Until then they count as pending and
-  are not released twice.
-- The use order is written to a file in the store directory now and then and
-  on `shutdown`, so it survives restarts.
-- Blobs up to 16 KiB live in the store's database, which never shrinks, so
-  evicting them frees no disk space.
+  ([#235](https://github.com/n0-computer/iroh-blobs/issues/235)). Evicted
+  bytes count as reclaiming until a collection has deleted them.
+- The entries live in `cache.redb` in the store directory. Uses are written
+  every few seconds, and durably every `save_interval` and on `shutdown`.
+- `forget(group)` removes a group's entries, and `clear()` removes all.
 
 See [the design notes](https://github.com/n0-computer/iroh-content-discovery/blob/main/iroh-link-gateway/docs/store-cache.md)
 for the reasoning, measurements, and how [decdn](https://github.com/decdn/decdn)

@@ -1,8 +1,9 @@
 # A size-bounded cache on the iroh-blobs store
 
-The first draft of the gateway's store grew without bound. This note
-collects what iroh-blobs 0.105 offers for bounding it, what others do, what
-we measured, and a proposal.
+The first draft of the gateway's store grew without bound. Bounding it needs
+three things that iroh-blobs 0.105 does not give: a size, an order of use,
+and a way to drop the least used content. Below are what iroh-blobs offers,
+what we measured, what decdn does, and the design we built.
 
 ## What iroh-blobs gives us
 
@@ -72,84 +73,147 @@ we measured, and a proposal.
 - **Their open problem** is the one in #235: space comes back only on the GC
   timer.
 
-## Proposal for the gateway
+## Design
 
-Implemented in [`iroh-blobs-cache`](../../iroh-blobs-cache), as below. The
-gateway pins with `Gateway::keep`: it fetches the whole blob or collection
-into the store, then sets a pin under the caller's name (`pin/<name>`, a
-`HashSeq` tag for a collection). Apps name a kept site after its host,
-`site/<label>.<blake3|pkarr>`.
+[`iroh-blobs-cache`](../../iroh-blobs-cache) implements the cache. The
+gateway uses it as follows: it touches every blob it stores or serves, with
+the site as the group. It also temp-protects a blob while it fetches or
+serves it, and tags content that the user keeps offline.
 
-**Unit: one blob, with a raw tag `cache/<hash>`.**
-- That covers every blob the gateway stores: files, collection roots and
-  their name lists.
-- Collections are tagged raw, not as `HashSeq`, so a site's large file can be
-  evicted on its own. A page missing a file fetches it again; that is what a
-  cache does.
-- Per-root eviction would keep sites whole, but one large video would then
+### Terms
+
+One rule covers the whole design. The cache counts and evicts its entries.
+Content under a tag or a temp protection is never counted or evicted.
+Garbage collection deletes everything else.
+
+| Term | Meaning | Counts against the limit | Evicted |
+| --- | --- | --- | --- |
+| entry | a blob the cache tracks, in `cache.redb` | yes | least recently used first |
+| group | a label on entries, such as the site | | |
+| tag | an iroh-blobs named tag, set through the store | no | never |
+| temp protection | in memory, while a fetch or response runs | no | never while held |
+| untracked | in the store with none of the above | no | GC deletes it |
+| reclaiming | released by eviction, not deleted by GC yet | no | being deleted |
+| overhead | `blobs.db` and `cache.redb` | no, bounded by free disk | no |
+
+A download that should not stay is fetched under a temp protection and never
+touched. It is untracked once the response ends, and the next GC deletes it.
+
+### Unit: one blob
+
+- An entry covers one blob: a file, a collection root, or a name list.
+- Collections are not entries as a whole, so a site's large file can be
+  evicted on its own. A page that misses a file fetches it again.
+- Per-root eviction would keep sites whole. But one large video would then
   push out everything else of its site.
 
-**Pins: a `HashSeq` tag `pin/<name>`.**
-- Content the user keeps offline or installed (home screen apps on Android,
-  "Install as app" on desktop) keeps all its files through GC.
-- Eviction skips blobs reachable from a pin, so it does not count bytes that
-  GC will never free.
-- Pinned bytes do not count against the limit, so keeping content offline
-  does not shrink the cache. They are measured after each pin and unpin, and
-  every minute while pinned content is incomplete. Free disk space still
-  bounds pinned and cached content together.
+### State: `cache.redb`, not tags
 
-**Recency.**
-- An in-memory `Hash -> last use`, updated when a response from the store
-  starts and when a collection is fetched.
-- Written to a small file in the store directory every few minutes and on
-  shutdown, read on start. Blobs not in it count as oldest.
-- That keeps the LRU order across restarts without writing the database on
-  every request.
+- The entries live in memory and in a redb database next to the store:
+  `entries` (hash to last use, use count, group id, bytes, inline bytes),
+  `groups` (id to name), and `meta` (schema version).
+- A use changes memory only. A write every 5 seconds commits the changed
+  entries without an fsync. Every `save_interval` (5 minutes) and on
+  shutdown, a commit makes them durable. A crash loses the uses since the
+  last durable commit. It never loses tags.
+- Earlier versions kept a raw tag `cache/<hash>` per blob and a `recency`
+  file. On the first load, both move into `cache.redb` and are then deleted.
+- If `cache.redb` cannot be read or has another schema, it is replaced. Every
+  blob in the store then becomes an entry, as the oldest, so the next GC does
+  not delete the cache.
 
-**Footprint.**
-- What counts is what the disk holds: walk the store's data directory and sum
-  allocated blocks, then add the size of `blobs.db`.
-- That handles sparse partial blobs, outboards and the database without
-  estimates, and costs a directory listing (two to four files per stored
-  blob).
-- Per-blob estimates (bitfield bytes plus 0.4%) are only used to choose how
-  many blobs to release.
+### Protection from GC: `add_protected`
 
-**Protection.**
-- Every fetch holds a temp tag on its blob from the start, and every
-  response from the store holds one until its body is done.
-- Those blobs are also left out of eviction, so a blob is not released while
-  it is read and fetched again right away.
+- The cache owns the store and its GC. It sets `GcConfig::add_protected` to
+  a callback that adds every entry and every temp protection to the live set.
+  iroh-blobs calls it after the mark phase, right before the sweep.
+- Membership and protection are the same set in memory. A dropped future
+  cannot leave a blob with a tag but no entry, or the reverse. Eviction
+  removes an entry and checks for temp protection under one lock, without an
+  await.
+- A temp protection taken before the callback runs keeps its blob, whatever
+  order the tags change in.
+- The callback aborts the GC run while the entries are not loaded yet, or if
+  the cache is gone. A sweep without the entries would delete the cache.
 
-**Loop.**
-- It runs at most once a second after a blob is used, and every 10 s
-  otherwise. When walking the store takes long, passes come further apart,
-  so that the walk takes at most a tenth of the time.
-- Above the limit's high water mark (90%), it drops `cache/` tags oldest
-  first until the target (70%), after subtracting what is still waiting for
-  GC.
-- The wide gap leaves room for the GC interval (30 s), since GC cannot be
-  started on demand.
+### Accounting
 
-**Limit.**
+- **Cached bytes** are what evicting the entries frees. A pass walks
+  `data/` and groups the files by hash. An entry with files counts their
+  allocated blocks. Partial blobs are sparse, so this is what they take, not
+  their length. A complete blob without an `.obao4` file has its outboard in
+  `blobs.db`, and the computed outboard size counts too. An entry without
+  files is stored in `blobs.db`. Its size comes from one `status` call, and
+  it is kept, since a complete blob does not change.
+- **Tagged bytes** are measured the same way, for the roots of all named tags
+  and the children of hash sequence tags. A pass lists the tags and measures
+  them again when the set changed. While tagged content is incomplete, it
+  also measures them every minute and before any pass that would evict.
+  This keeps the entries of content that a keep is still fetching from being
+  evicted as cache.
+- **Temp-protected bytes** are reported, and do not count.
+- **Reclaiming bytes** are those of evicted entries and of blobs that left
+  the tagged set. A blob stops counting once a GC sweep started after its
+  release and its files are gone, or after a second sweep. The cache sees a
+  sweep start through the callback, not through a timer guess. If no sweep
+  comes for three intervals, a warning says so: the iroh-blobs GC loop stops
+  for good at its first error.
+- **Overhead** is the size of `blobs.db` and `cache.redb`. `blobs.db` never
+  shrinks. Freed pages are reused, so evicting a small blob makes room for
+  the next one.
+
+### Eviction
+
+- A pass runs at most once a second after a use, and every 10 seconds
+  otherwise. When the walk takes long, passes come further apart, so that
+  the walk takes at most a tenth of the time.
+- Above 90% of the limit, a pass removes entries least recently used first,
+  until the cached bytes are at 70%. It removes entries only, so the target
+  can always be reached.
+- The wide gap leaves room for the GC interval (30 seconds), since GC cannot
+  be started on demand.
+- Uses have a logical clock: each use gets a time at least one millisecond
+  after the last. Uses within one millisecond keep their order, and so do
+  uses after the wall clock steps back.
+
+### Limit
+
 - Configurable. The command line defaults to 1 GiB (`--store-max-mib`).
-- Also bounded by free disk space: keep at least 1 GiB free.
+- The limit drops to keep at least 1 GiB of the disk free. The cache may use
+  the free space above that, what it uses now, and what it is reclaiming.
+  Tagged content and overhead take disk space, so they lower the limit
+  through the free space.
 
-**What stays out of reach** without changes upstream:
-- reclaiming space right away (#235: a public `gc_run_once`, or a way to wake
-  GC early);
-- shrinking `blobs.db`;
-- evicting part of a blob.
+### Groups
 
-None of these blocks the proposal. They only cost headroom.
+- A use can name a group. The entry keeps the group of its last use that
+  named one.
+- `forget(group)` removes the entries whose last use was in that group.
+  Files that another group used since stay. `clear()` removes every entry
+  and group. Both write durably before they return, since "remove site
+  data" is a privacy action.
+
+### What stays out of reach
+
+These need changes upstream:
+- Reclaiming space right away (#235: a public `gc_run_once`, or a way to
+  wake GC early).
+- Shrinking `blobs.db`.
+- Evicting part of a blob.
+
+They only cost headroom.
+
+### Platforms
+
+Outside Unix, the walk counts the length of files, not their allocated
+blocks. Partial blobs then count their full length until they are complete.
 
 ## Once this works
 
 The offline caches in front of the gateway become redundant and can be
 removed:
-- `iroh-link-embedded`'s `cache.rs` on desktop, about 850 lines;
-- the cache in Android's `GatewayClient`, about 450 lines.
+- The `cache.rs` of `iroh-link-embedded` on desktop, about 850 lines.
+- The cache in Android's `GatewayClient`, about 450 lines.
 
 They exist because the gateway kept nothing. Pkarr names still revalidate in
 the browser through the gateway's ETags. Offline, the gateway answers from the
