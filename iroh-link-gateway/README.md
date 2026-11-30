@@ -198,6 +198,19 @@ localhost; the extension also routes
 `https://<public-key>.pkarr.net/path?query` to
 `http://<public-key>.pkarr.localhost:<port>/path?query`.
 
+Each request resolves the key anew, so a page loaded before the name moved
+fetches its later files from the new content. A single-page app that loads
+chunks with hashed names on demand would then get `404`s. So the gateway
+remembers, per key and in memory, the last three contents it served before
+the current one. A path missing from the current content is looked up in
+those, newest first, unless the request is a navigation
+(`Sec-Fetch-Mode: navigate`). Only the newest of them may be fetched from the
+network, for at most five seconds; the others must be in the store. Such
+responses carry `iroh-link-version: <hash>`. Lookup failures and timeouts
+are not retried this way. Files that keep their name across versions, such as
+an unhashed `/app.js`, still come from the new content, so an old page can
+mix versions there. The `?debug` page of a key lists its previous contents.
+
 ## Discovery
 
 The gateway computes `SHA-1(blake3_hash_bytes)`, queries Mainline for content

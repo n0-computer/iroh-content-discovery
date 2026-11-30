@@ -131,6 +131,7 @@ pub(crate) async fn pkarr(
     let key = *key;
     let encoded = encoded.to_owned();
     let host = host.map(str::to_owned);
+    let previous = gateway.0.pkarr.lock().expect("poisoned").previous(&key);
     streamed_page(
         &format!("Pkarr {encoded}"),
         move |mut snapshots| async move {
@@ -156,6 +157,7 @@ pub(crate) async fn pkarr(
                                 encoded: &encoded,
                                 host: host.as_deref(),
                                 items: &items,
+                                previous: &previous,
                             };
                             page.render(None, started.elapsed())
                         })
@@ -169,6 +171,7 @@ pub(crate) async fn pkarr(
                 encoded: &encoded,
                 host: host.as_deref(),
                 items: &items,
+                previous: &previous,
             };
             let body = page.render(note.as_deref(), started.elapsed());
             snapshots.show(format!("{body}{}", status("Done."))).await;
@@ -183,6 +186,8 @@ struct PkarrPage<'a> {
     /// The request's `Host` header when it came in on a Pkarr subdomain.
     host: Option<&'a str>,
     items: &'a [n0_mainline::MutableItem],
+    /// Content this gateway served for the key before the latest, newest first.
+    previous: &'a [Hash],
 }
 
 impl PkarrPage<'_> {
@@ -193,6 +198,7 @@ impl PkarrPage<'_> {
             encoded,
             host,
             items,
+            previous,
         } = *self;
         let mut body = format!(
             "<p class=\"meta\">{} answers from Mainline in {:.1} s.</p>\n",
@@ -260,6 +266,17 @@ impl PkarrPage<'_> {
             body.push_str(&format!(
                 "<p><a href=\"{}\">Providers of {hash}</a></p>\n",
                 html_escape(&link)
+            ));
+        }
+        if !previous.is_empty() {
+            // Pages loaded before the name moved still get their files from these.
+            let hashes: Vec<_> = previous
+                .iter()
+                .map(|hash| z32::encode(hash.as_bytes()))
+                .collect();
+            body.push_str(&format!(
+                "<h1>Served before</h1>\n<pre>{}</pre>\n",
+                hashes.join("\n")
             ));
         }
         body

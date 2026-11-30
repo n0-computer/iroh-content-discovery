@@ -129,6 +129,10 @@ pub(crate) const NOT_CONNECTED: HttpError = HttpError(
     "not connected to the network yet",
 );
 
+/// The answer when a collection has nothing at the requested path.
+pub(crate) const PATH_NOT_FOUND: HttpError =
+    HttpError(StatusCode::NOT_FOUND, "path not found in collection");
+
 /// Providers kept for repeated seeks, and collections kept for repeated paths.
 const SOURCE_SLOTS: NonZeroUsize = NonZeroUsize::new(128).expect("nonzero");
 /// Verified sizes kept for listings, which are cheap to hold and slow to fetch.
@@ -775,7 +779,7 @@ pub enum ServeError {
     },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct HttpError(StatusCode, &'static str);
 
 impl HttpError {
@@ -964,6 +968,7 @@ impl Caching {
 }
 
 /// The collection a listing belongs to, and the path its links start with.
+#[derive(Clone)]
 struct Root {
     encoded: String,
     /// `/blake3/{z32}`, or empty when the hash is the request's subdomain.
@@ -1244,10 +1249,7 @@ async fn collection_entry(
     } else {
         format!("{path}/")
     };
-    let entries = Entries::new(&dir, &collection).ok_or(HttpError(
-        StatusCode::NOT_FOUND,
-        "path not found in collection",
-    ))?;
+    let entries = Entries::new(&dir, &collection).ok_or(PATH_NOT_FOUND)?;
     let listing_flag = has_flag(query.as_deref(), "listing");
     if !listing_flag
         && let Some(&(_, hash)) = entries.files.iter().find(|(name, _)| *name == INDEX_FILE)

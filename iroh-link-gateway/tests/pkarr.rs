@@ -94,7 +94,22 @@ async fn run() {
         .publish(provider.secret_key())
         .await
         .unwrap();
-    for hash in [text_tag.hash, website_tag.hash()] {
+    // Two versions of a site whose lazily loaded chunks have hashed names.
+    let mut versions = Vec::new();
+    for (version, chunk) in [("v1", "assets/a.js"), ("v2", "assets/b.js")] {
+        let page = store.blobs().add_bytes(version).await.unwrap();
+        let bytes = format!("{chunk} of {version}");
+        let chunk_tag = store.blobs().add_bytes(bytes.clone()).await.unwrap();
+        let site = Collection::from_iter([("index.html", page.hash), (chunk, chunk_tag.hash)])
+            .store(&store)
+            .await
+            .unwrap();
+        versions.push((site.hash(), bytes, site));
+    }
+    for hash in [text_tag.hash, website_tag.hash()]
+        .into_iter()
+        .chain(versions.iter().map(|(hash, ..)| *hash))
+    {
         provider_dht
             .announce_peer(
                 infohash_from_blake3(&blake3::Hash::from_bytes(*hash.as_bytes())).into(),
@@ -275,6 +290,54 @@ async fn run() {
         response.headers()["location"],
         "https://cached.example/other?x=1"
     );
+
+    // A page loaded before its name moved still gets its lazily loaded chunks,
+    // which the new version no longer has.
+    let site_key = SigningKey::from_bytes(&[45; 32]);
+    let site_url = format!(
+        "{base}/{}",
+        z32::encode(site_key.verifying_key().as_bytes())
+    );
+    let content =
+        |hash: iroh_blobs::Hash| format!("{}.{BLAKE3_DOMAIN}", z32::encode(hash.as_bytes()));
+    let [(v1, a, _), (v2, b, _)] = &versions[..] else {
+        unreachable!()
+    };
+    publish(&publisher, &site_key, &content(*v1)).await;
+    let response = client.get(format!("{site_url}/")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"v1");
+    publish(&publisher, &site_key, &content(*v2)).await;
+    // `no-cache` asks for the name as it is now.
+    let chunk = |path: &str| {
+        client
+            .get(format!("{site_url}/{path}"))
+            .header("cache-control", "no-cache")
+    };
+    let response = chunk("assets/a.js").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.headers()["cache-control"], "public, no-cache");
+    assert_eq!(
+        response.headers()["iroh-link-version"],
+        z32::encode(v1.as_bytes())
+    );
+    assert_eq!(response.bytes().await.unwrap().as_ref(), a.as_bytes());
+    // A page shown on its own comes from the current version only.
+    let response = chunk("assets/a.js")
+        .header("sec-fetch-mode", "navigate")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = chunk("assets/b.js").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(!response.headers().contains_key("iroh-link-version"));
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b.as_bytes());
+    let response = chunk("").send().await.unwrap();
+    assert_eq!(response.bytes().await.unwrap().as_ref(), b"v2");
+    // A path that no version has stays missing.
+    let response = chunk("assets/c.js").send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
 
     shutdown.send(()).unwrap();
     task.await.unwrap();
