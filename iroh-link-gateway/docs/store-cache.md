@@ -169,6 +169,14 @@ touched. It is untracked once the response ends, and the next GC deletes it.
 - Take it before the fetch starts. iroh-blobs' `fetch` and `execute_get` take
   no temp tag themselves, so a partial blob without one is swept by the
   next GC.
+- Known gap (review B2): GC lists the temp tags, then the named tags. A blob
+  that eviction released, and that a reader protects between the two lists,
+  is in neither, and GC deletes it while the response streams. The body
+  then fails with "incomplete data in the store". The window is the GC mark
+  phase, which grows with the number of tags. iroh-blobs has a TODO for it
+  in `store/gc.rs`: list every temp tag that existed during the run. A fix
+  in the cache is not possible: a named tag set after GC listed the tags is
+  missed in the same way, and a refetch writes into the blob being swept.
 
 ### Accounting
 

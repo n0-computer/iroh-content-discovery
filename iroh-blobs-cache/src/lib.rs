@@ -588,6 +588,13 @@ impl BlobCache {
     /// only temp-protected, such as a download, is deleted by garbage
     /// collection after the protection is dropped.
     ///
+    /// A blob that eviction released, and that is not deleted yet, can still
+    /// be lost. iroh-blobs garbage collection lists the temp tags before the
+    /// named tags. A protection taken between the two lists, of a blob whose
+    /// membership tag is already gone, is in neither list, so the blob is
+    /// deleted while it is read. The fix belongs in iroh-blobs, which plans
+    /// to list every temp tag that existed during a run.
+    ///
     /// # Errors
     ///
     /// Returns [`CacheError::Store`] if the store cannot create a temp tag.
