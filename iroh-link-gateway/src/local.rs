@@ -273,7 +273,7 @@ impl Local {
             self.touch(hash, Some(group)).await;
         }
         let mut fetcher = Fetcher {
-            store: self.store().clone(),
+            cache: self.cache.clone(),
             gateway,
             root,
             hash,
@@ -498,7 +498,8 @@ pub(crate) const RECORD_PREFIX: &str = "pkarr/";
 
 /// Fetches the chunks of one blob that the store lacks.
 struct Fetcher {
-    store: Store,
+    /// The cache, whose store the chunks go into, and which counts the reads.
+    cache: BlobCache,
     gateway: Gateway,
     /// The hash the request named, whose providers also have `hash`.
     root: Hash,
@@ -512,10 +513,15 @@ impl Fetcher {
     ///
     /// A provider is dialed only when chunks are missing: the last one if it
     /// is still open, otherwise one for `root`, within [`READ_TIMEOUT`].
+    ///
+    /// Counts the window as a hit in the cache if the store has all of it,
+    /// and as a miss once a fetch completes it.
     async fn fill(&mut self, window: &Range<u64>) -> Result<(), HttpError> {
         let wanted = chunks_for(window);
         let missing = wanted.clone() - self.have().await?;
+        let bytes = window.end - window.start;
         if missing.is_empty() {
+            self.cache.record_hit(bytes);
             return Ok(());
         }
         let connection = match &self.connection {
@@ -533,7 +539,8 @@ impl Fetcher {
         };
         debug!(hash = %self.hash, ?missing, "fetching into the store");
         let progress = self
-            .store
+            .cache
+            .store()
             .remote()
             .execute_get(connection, GetRequest::blob_ranges(self.hash, missing))
             .stream();
@@ -558,13 +565,15 @@ impl Fetcher {
                 "provider did not send the requested range",
             ));
         }
+        self.cache.record_miss(bytes);
         Ok(())
     }
 
     /// Returns the chunks of the blob in the store.
     async fn have(&self) -> Result<bao_tree::ChunkRanges, HttpError> {
         let bitfield = self
-            .store
+            .cache
+            .store()
             .observe(self.hash)
             .await
             .map_err(|error| store_failed("observe", self.hash, error))?;

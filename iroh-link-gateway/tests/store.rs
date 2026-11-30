@@ -42,12 +42,8 @@ async fn served_content_is_cached_and_served_offline() {
         let hash = z32::encode(site.as_bytes());
 
         // Online: a range first, then the whole file, which only needs the rest.
-        let base = serve(Gateway::with_cache(
-            endpoint.clone(),
-            Some(resolver.clone()),
-            cache.clone(),
-        ))
-        .await;
+        let online = Gateway::with_cache(endpoint.clone(), Some(resolver.clone()), cache.clone());
+        let base = serve(online.clone()).await;
         let page_url = format!("{base}/blake3/{hash}/?{}", provider.hint());
         assert_eq!(get(&page_url).await.as_ref(), b"<p>page</p>");
         let res = client()
@@ -77,6 +73,9 @@ async fn served_content_is_cached_and_served_offline() {
         // Served blobs are cached: the collection root, its names, the files.
         let usage = cache.evict().await.unwrap();
         assert_eq!(usage.entries, 5, "{usage:?}");
+        // Every read so far fetched something.
+        let stats = cache.stats();
+        assert!(stats.misses > 0 && stats.hits == 0, "{stats:?}");
 
         // Offline: the provider is gone, and a new gateway has no memory of it.
         provider.shutdown().await;
@@ -98,6 +97,8 @@ async fn served_content_is_cached_and_served_offline() {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CONTENT_TYPE], "application/wasm");
         assert_eq!(res.bytes().await.unwrap().as_ref(), big.as_slice());
+        let stats = cache.stats();
+        assert!(stats.hit_bytes >= BIG as u64, "{stats:?}");
         get(&format!("{base}/blake3/{hash}/?listing&sizes")).await;
         // What the store lacks fails with a status, not with a body cut short.
         let res = client()

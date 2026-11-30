@@ -271,11 +271,10 @@ touched. It is untracked once the response ends, and the next GC deletes it.
   `record_hit` means every byte was in the store. `record_miss` means some
   were fetched. Both take the bytes of the whole read, so that
   `hit_bytes / (hit_bytes + miss_bytes)` is the byte hit ratio.
-- In the gateway, the hook is `Fetcher::fill`. It already computes the
-  chunks of a window that the store lacks. If none are missing, it calls
-  `record_hit` with the window's length. After a fetch that worked, it
-  calls `record_miss` with the window's length. The fetcher needs a clone
-  of the `BlobCache` for that. The gateway does not report them yet.
+- In the gateway, the hook is `Fetcher::fill`. It computes the chunks of a
+  window that the store lacks. If none are missing, it calls `record_hit`
+  with the window's length. After a fetch that worked, it calls
+  `record_miss` with the window's length. Downloads count too.
 - A refetch is a use of one of the last 4096 evicted blobs. The ring holds
   hashes only, 128 KiB, in memory. This is the ghost queue of S3-FIFO, used
   only to count. Many refetches mean the limit is too small, or the order
