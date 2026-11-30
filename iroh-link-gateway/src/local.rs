@@ -26,24 +26,16 @@ use crate::{
     site::{fetch_failed, store_failed as site_store_failed},
 };
 
-/// Bytes fetched and served in the first step of a read.
-///
-/// Small, so that a request for missing data gets its first bytes after a
-/// short fetch rather than after a whole [`MAX_WINDOW`].
+/// Bytes fetched and served in the first step of a read, small for a quick first byte.
 const FIRST_WINDOW: u64 = 256 * 1024;
-/// Largest number of bytes fetched and served in one step.
-///
-/// Windows double from [`FIRST_WINDOW`] up to this size. A large file thus
-/// streams while it arrives, with few round trips to the provider.
+/// Largest number of bytes fetched and served in one step, with few round trips.
 const MAX_WINDOW: u64 = 4 * 1024 * 1024;
 
 /// The gateway's cache.
 #[derive(Clone)]
 pub(crate) struct Local {
     cache: BlobCache,
-    /// Lets one record write of a name at a time compare and write.
-    ///
-    /// Two lookups that write at once could otherwise roll a name back.
+    /// Lets one record write at a time compare and write, so two cannot roll a name back.
     records: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -52,8 +44,7 @@ pub(crate) struct Local {
 pub(crate) enum Use<'a> {
     /// For a site, named by its host label: the blob is cached.
     Site(&'a str),
-    /// For a download: the blob is fetched, served, and then left to
-    /// garbage collection.
+    /// For a download: the blob is left to garbage collection after the response.
     Download,
 }
 
@@ -61,16 +52,10 @@ pub(crate) enum Use<'a> {
 #[derive(Debug)]
 pub(crate) enum Stored {
     /// A collection whose root and name list are in the store.
-    Collection {
-        /// The collection.
-        collection: Collection,
-        /// The hash of its name list.
-        names: Hash,
-    },
+    Collection { collection: Collection, names: Hash },
     /// A blob that is no collection.
     Raw,
-    /// The store cannot tell: the root is missing or incomplete, or it
-    /// parses as a hash sequence whose name list is missing.
+    /// The store cannot tell: the root or the name list it names is missing.
     Unknown,
 }
 
@@ -90,9 +75,7 @@ impl Local {
         self.cache.store()
     }
 
-    /// Records a use of `hash` in `group`, so the cache keeps it over older blobs.
-    ///
-    /// A failure only costs the order of eviction, so it is logged.
+    /// Records a use of `hash` in `group`, and logs a failure, which only costs the order.
     async fn touch(&self, hash: Hash, group: Option<&str>) {
         if let Err(error) = self.cache.touch(hash, group).await {
             warn!(%error, %hash, ?group, "cannot record a use in the cache");
@@ -104,9 +87,7 @@ impl Local {
         self.store().observe(hash).await.ok()?.validated_size()
     }
 
-    /// Returns the size and the first `limit` bytes of `hash`.
-    ///
-    /// Returns `None` unless the store has those bytes and can prove the size.
+    /// Returns the size and the first `limit` bytes of `hash`, if the store has them.
     pub(crate) async fn prefix(&self, hash: Hash, limit: u64) -> Option<(u64, Vec<u8>)> {
         let bitfield = self.store().observe(hash).await.ok()?;
         let size = bitfield.validated_size()?;
@@ -125,10 +106,8 @@ impl Local {
 
     /// Returns what the store knows about the root `hash`.
     ///
-    /// A root is raw if its size rules out a hash sequence, or if its name
-    /// list is in the store and does not load as a collection. A root that
-    /// parses as a hash sequence whose name list is missing is unknown, not
-    /// raw: the provider may have the name list.
+    /// A root that parses as a hash sequence whose name list is missing is
+    /// unknown, not raw: the provider may have the name list.
     pub(crate) async fn stored(&self, hash: Hash) -> Stored {
         let Ok(bitfield) = self.store().observe(hash).await else {
             return Stored::Unknown;
@@ -170,18 +149,22 @@ impl Local {
         stored
     }
 
+    /// Returns the content at `root` as the store knows it, a collection or a blob.
+    pub(crate) async fn content(&self, root: Hash) -> Option<HashAndFormat> {
+        match self.stored(root).await {
+            Stored::Collection { .. } => Some(HashAndFormat::hash_seq(root)),
+            Stored::Raw => Some(HashAndFormat::raw(root)),
+            Stored::Unknown => None,
+        }
+    }
+
     /// Returns whether all of the content `root` names is in the store.
-    ///
-    /// For a collection that is its root, its name list and all its files.
     pub(crate) async fn complete(&self, root: Hash) -> bool {
-        let content = match self.stored(root).await {
-            Stored::Collection { .. } => HashAndFormat::hash_seq(root),
-            Stored::Raw => HashAndFormat::raw(root),
-            Stored::Unknown => return false,
+        let Some(content) = self.content(root).await else {
+            return false;
         };
-        self.local_bytes(content)
-            .await
-            .is_ok_and(|(_, complete)| complete)
+        let local = self.local_bytes(content).await;
+        local.is_ok_and(|(_, complete)| complete)
     }
 
     /// Returns the bytes of `content` in the store, and whether it is complete.
@@ -198,11 +181,9 @@ impl Local {
         Ok((local.local_bytes(), local.is_complete()))
     }
 
-    /// Stores a collection read from a provider.
+    /// Stores a collection read from a provider, unless it encodes differently.
     ///
-    /// Storing it again yields the same blobs, so the hash is checked: a
-    /// collection that encodes differently is not stored. Its root and name
-    /// list are cached like other blobs, without its files: those are
+    /// Its root and name list are cached, without its files: those are
     /// cached as they are served, and evicted on their own.
     pub(crate) async fn keep_collection(
         &self,
@@ -220,10 +201,7 @@ impl Local {
         }
     }
 
-    /// Records a use of the collection at `hash`: its root and its name list.
-    ///
-    /// Both are needed to load it from the store, so they age together.
-    /// Otherwise the name list, used once, is evicted long before the root.
+    /// Records a use of the root and the name list of a collection, which age together.
     pub(crate) async fn touch_collection(&self, hash: Hash, names: Hash, group: Option<&str>) {
         self.touch(hash, group).await;
         self.touch(names, group).await;
@@ -233,11 +211,7 @@ impl Local {
     ///
     /// The first window is in the store before this returns, so a request
     /// that cannot get it fails with a status instead of a body that stops
-    /// short. Later windows are fetched while the body streams. See
-    /// [`Fetcher::fill`] for which provider is asked. A read for a site
-    /// records a use of the blob in the site's group. A download does not,
-    /// so garbage collection deletes the blob after the response, unless it
-    /// was cached or tagged before.
+    /// short. Later windows are fetched while the body streams.
     pub(crate) async fn read(
         self,
         gateway: Gateway,
@@ -301,10 +275,8 @@ impl Local {
 
     /// Stores `item` as the record of `key`, unless a newer one is stored.
     ///
-    /// Returns the record stored afterwards: `item`, or the newer one.
-    /// Sequence numbers only grow, so an older answer comes from stale nodes
-    /// and must not roll the name back. The compare and the write run under
-    /// one lock, so two lookups that finish at once cannot interleave.
+    /// Returns the record stored afterwards. An older answer comes from
+    /// stale nodes and must not roll the name back.
     pub(crate) async fn keep_record(
         &self,
         key: &[u8; 32],
@@ -351,9 +323,8 @@ impl Local {
         decode_signed_packet(&bytes).filter(|item| item.key() == key)
     }
 
-    /// Fetches everything `content` lacks into the store.
+    /// Fetches everything `content`, which the caller tags, lacks into the store.
     ///
-    /// The caller protects `content` from garbage collection, with a tag.
     /// `progress` gets the bytes in the store and the total, if known.
     pub(crate) async fn fetch(
         &self,
@@ -361,14 +332,8 @@ impl Local {
         content: HashAndFormat,
         progress: &mut (dyn FnMut(u64, Option<u64>) + Send),
     ) -> Result<(), SiteError> {
-        let local = self
-            .store()
-            .remote()
-            .local(content)
-            .await
-            .map_err(site_store_failed)?;
-        let start = local.local_bytes();
-        if local.is_complete() {
+        let (start, complete) = self.local_bytes(content).await?;
+        if complete {
             progress(start, Some(start));
             return Ok(());
         }
@@ -380,24 +345,9 @@ impl Local {
         progress(start, total);
         debug!(?content, start, ?total, "fetching content for offline use");
         let fetch = self.store().remote().fetch(connection, content).stream();
-        let mut fetch = std::pin::pin!(fetch);
-        loop {
-            let item = tokio::time::timeout(READ_TIMEOUT, fetch.next())
-                .await
-                .map_err(|elapsed| fetch_failed(HttpError::timeout(elapsed)))?;
-            match item {
-                Some(GetProgressItem::Progress(fetched)) => progress(start + fetched, total),
-                Some(GetProgressItem::Done(_)) => break,
-                Some(GetProgressItem::Error(error)) => {
-                    return Err(fetch_failed(HttpError::upstream(error)));
-                }
-                None => {
-                    return Err(fetch_failed(HttpError::upstream(
-                        "fetch ended without a result",
-                    )));
-                }
-            }
-        }
+        finish(fetch, |fetched| progress(start + fetched, total))
+            .await
+            .map_err(fetch_failed)?;
         let (have, complete) = self.local_bytes(content).await?;
         progress(have, total.or(Some(have)));
         if complete {
@@ -409,10 +359,7 @@ impl Local {
         }
     }
 
-    /// Returns the size of `content` in bytes, root and children.
-    ///
-    /// Returns `None` unless every size is known or can be fetched over
-    /// `connection`.
+    /// Returns the size of `content` in bytes, root and children, if every size is known.
     async fn total(
         &self,
         gateway: &Gateway,
@@ -437,10 +384,7 @@ impl Local {
     }
 }
 
-/// Returns the hash of the name list of `collection`.
-///
-/// The name list is the first blob a collection stores, and the encoding is
-/// deterministic, so this is the hash the store has it under.
+/// Returns the hash of the name list of `collection`, the first blob it stores.
 pub(crate) fn names_hash(collection: &Collection) -> Hash {
     let names = collection
         .to_blobs()
@@ -494,13 +438,10 @@ struct Fetcher {
 }
 
 impl Fetcher {
-    /// Fetches the chunks of `window` that the store lacks.
+    /// Fetches the chunks of `window` that the store lacks, and counts a hit or a miss.
     ///
     /// A provider is dialed only when chunks are missing: the last one if it
     /// is still open, otherwise one for `root`, within [`READ_TIMEOUT`].
-    ///
-    /// Counts the window as a hit in the cache if the store has all of it,
-    /// and as a miss once a fetch completes it.
     async fn fill(&mut self, window: &Range<u64>) -> Result<(), HttpError> {
         let wanted = chunks_for(window);
         let missing = wanted.clone() - self.have().await?;
@@ -523,26 +464,9 @@ impl Fetcher {
             }
         };
         debug!(hash = %self.hash, ?missing, "fetching into the store");
-        let progress = self
-            .cache
-            .store()
-            .remote()
-            .execute_get(connection, GetRequest::blob_ranges(self.hash, missing))
-            .stream();
-        let mut progress = std::pin::pin!(progress);
-        // A provider that stops sending fails the request, as it does
-        // without a store.
-        loop {
-            let item = tokio::time::timeout(READ_TIMEOUT, progress.next())
-                .await
-                .map_err(HttpError::timeout)?;
-            match item {
-                Some(GetProgressItem::Progress(_)) => {}
-                Some(GetProgressItem::Done(_)) => break,
-                Some(GetProgressItem::Error(error)) => return Err(HttpError::upstream(error)),
-                None => return Err(HttpError::upstream("fetch ended without a result")),
-            }
-        }
+        let request = GetRequest::blob_ranges(self.hash, missing);
+        let remote = self.cache.store().remote();
+        finish(remote.execute_get(connection, request).stream(), drop).await?;
         // A provider can end a request without every range it was asked
         // for. The body must not start, or stop short, on chunks not there.
         if !self.have().await?.is_superset(&wanted) {
@@ -566,10 +490,7 @@ impl Fetcher {
     }
 }
 
-/// Returns the windows of a read of `range`, in order.
-///
-/// The first is [`FIRST_WINDOW`] long, and each next one twice as long as the
-/// one before, up to [`MAX_WINDOW`].
+/// Returns the windows of a read of `range`, from [`FIRST_WINDOW`] doubling up to [`MAX_WINDOW`].
 fn windows(range: Range<u64>) -> impl Iterator<Item = Range<u64>> {
     let mut start = range.start;
     let mut size = FIRST_WINDOW;
@@ -582,6 +503,26 @@ fn windows(range: Range<u64>) -> impl Iterator<Item = Range<u64>> {
         size = (size * 2).min(MAX_WINDOW);
         Some(window)
     })
+}
+
+/// Drives a transfer to its end, and gives `progress` the bytes fetched so far.
+///
+/// A provider that stops sending for [`READ_TIMEOUT`] fails it, as it does
+/// without a store.
+async fn finish(
+    transfer: impl Stream<Item = GetProgressItem>,
+    mut progress: impl FnMut(u64),
+) -> Result<(), HttpError> {
+    let mut transfer = std::pin::pin!(transfer);
+    loop {
+        let item = tokio::time::timeout(READ_TIMEOUT, transfer.next());
+        match item.await.map_err(HttpError::timeout)? {
+            Some(GetProgressItem::Progress(fetched)) => progress(fetched),
+            Some(GetProgressItem::Done(_)) => return Ok(()),
+            Some(GetProgressItem::Error(error)) => return Err(HttpError::upstream(error)),
+            None => return Err(HttpError::upstream("fetch ended without a result")),
+        }
+    }
 }
 
 /// Logs a failed store `operation` on `hash` and returns the answer to the request.

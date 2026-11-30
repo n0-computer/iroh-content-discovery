@@ -149,9 +149,6 @@ pub struct Gateway(Arc<Inner>);
 struct Inner {
     endpoint: Endpoint,
     /// `None` until the caller has one, see [`Gateway::set_resolver`].
-    ///
-    /// A tokio watch channel, since `n0_watcher` needs `Eq`, which a resolver
-    /// does not implement.
     resolver: tokio::sync::watch::Sender<Option<Resolver>>,
     classifier: MimeClassifier,
     pkarr: Mutex<pkarr_redirect::Cache>,
@@ -179,13 +176,6 @@ struct Source {
     mime: String,
 }
 
-impl Source {
-    /// Returns whether this source can still be used for a later request.
-    fn usable(&self) -> bool {
-        usable(self.connection.as_ref())
-    }
-}
-
 #[derive(Clone)]
 struct CollectionSource {
     /// The provider, or `None` when the collection came from the store.
@@ -195,16 +185,7 @@ struct CollectionSource {
     names: Hash,
 }
 
-impl CollectionSource {
-    /// Returns whether this source can still be used for a later request.
-    fn usable(&self) -> bool {
-        usable(self.connection.as_ref())
-    }
-}
-
-/// Returns whether a source with `connection` can still be used.
-///
-/// A source without a provider came from the store and stays usable.
+/// Returns whether a source with `connection` can still be used: always if from the store.
 fn usable(connection: Option<&Connection>) -> bool {
     connection.is_none_or(|connection| connection.close_reason().is_none())
 }
@@ -217,34 +198,20 @@ impl Gateway {
         Self::build(endpoint, Some(resolver), None)
     }
 
-    /// Constructs a gateway that stores verified content in `cache`.
+    /// Constructs a gateway that serves from and stores verified content in `cache`.
     ///
-    /// [`open_cache`] opens a store and a cache in a directory.
-    ///
-    /// Requests are served from the cache's store, and only chunks it lacks
-    /// are fetched from a provider, into the store. Content that is fully in
-    /// the store needs no provider. The newest verified Pkarr record of each
-    /// name is stored too, and used when a lookup fails. The cache evicts
-    /// the least recently used blobs once it is over its limit. Sites can
-    /// be made available offline with [`Self::set_offline`].
-    ///
-    /// The resolver may come later, with [`Self::set_resolver`]: until then
-    /// the gateway serves what is in the store, which needs no network, and
-    /// requests for anything else wait for the resolver. Saves for offline
-    /// use that did not finish before continue in the background. Call it
-    /// within a Tokio runtime.
+    /// [`open_cache`] opens a store and a cache in a directory. The resolver
+    /// may come later, with [`Self::set_resolver`]: until then the gateway
+    /// serves what is in the store, and requests for anything else wait for
+    /// the resolver. Saves for offline use that did not finish continue in
+    /// the background. Call it within a Tokio runtime.
     pub fn with_cache(endpoint: Endpoint, resolver: Option<Resolver>, cache: BlobCache) -> Self {
         let gateway = Self::build(endpoint, resolver, Some(local::Local::new(cache)));
         gateway.resume_saves();
         gateway
     }
 
-    /// Sets or replaces the resolver.
-    ///
-    /// Use it once index discovery has finished, or for a new Mainline node.
-    ///
-    /// Saves for offline use that stopped, for example since the gateway had
-    /// no resolver, continue.
+    /// Sets or replaces the resolver, and continues saves for offline use that stopped.
     pub fn set_resolver(&self, resolver: Resolver) {
         self.0.resolver.send_replace(Some(resolver));
         self.resume_saves();
@@ -362,7 +329,7 @@ impl Gateway {
     async fn source(&self, hash: Hash) -> Result<Source, HttpError> {
         let cached = self.0.sources.lock().expect("poisoned").get(&hash).cloned();
         if let Some(source) = cached
-            && source.usable()
+            && usable(source.connection.as_ref())
         {
             debug!(%hash, size = source.size, "reusing cached blob source");
             return Ok(source);
@@ -632,7 +599,7 @@ impl Gateway {
             .get(&hash)
             .cloned();
         if let Some(source) = cached
-            && source.usable()
+            && usable(source.connection.as_ref())
         {
             debug!(%hash, "reusing cached collection");
             if let Some(local) = &self.0.local {
@@ -1629,36 +1596,9 @@ async fn serve_blob(
     let builder = builder.header(header::CONTENT_LENGTH, range.end - range.start);
     let body = if method == Method::HEAD || range.is_empty() {
         Body::empty()
-    } else if let Some(local) = gateway.0.local.clone() {
-        let purpose = group.as_deref().map_or(Use::Download, Use::Site);
-        Body::from_stream(
-            local
-                .read(
-                    gateway.clone(),
-                    root_hash,
-                    hash,
-                    source.connection,
-                    range,
-                    purpose,
-                )
-                .await?,
-        )
     } else {
-        let connection = source
-            .connection
-            .expect("without a store, every source has a provider");
-        let (content, size) =
-            tokio::time::timeout(READ_TIMEOUT, start(&connection, hash, chunks_for(&range)))
-                .await
-                .map_err(HttpError::timeout)?
-                .map_err(HttpError::upstream)?;
-        if size != source.size {
-            return Err(HttpError(
-                StatusCode::BAD_GATEWAY,
-                "provider changed blob size",
-            ));
-        }
-        Body::from_stream(stream_content(content, connection, range, hash))
+        let data = open_range(gateway, &source, root_hash, hash, range, group.as_deref());
+        Body::from_stream(data.await?)
     };
     Ok(builder.body(body).expect("valid response"))
 }
@@ -1686,8 +1626,6 @@ fn multipart_length(source: &Source, ranges: &[Range<u64>], boundary: &str) -> O
 }
 
 /// Streams the parts of a multipart response.
-///
-/// `group` is the site to record the reads in, `None` for a download.
 fn multipart_content(
     gateway: Gateway,
     source: Source,
@@ -1699,25 +1637,46 @@ fn multipart_content(
 ) -> impl n0_future::Stream<Item = std::io::Result<Bytes>> + Send {
     async_stream::try_stream! {
         for range in ranges {
-            if let Some(local) = gateway.0.local.clone() {
-                let purpose = group.as_deref().map_or(Use::Download, Use::Site);
-                let data = local.read(gateway.clone(), root, hash, source.connection.clone(), range.clone(), purpose).await?;
-                yield Bytes::from(part_header(&source, &range, &boundary));
-                let mut data = Box::pin(data);
-                while let Some(bytes) = data.next().await { yield bytes?; }
-            } else {
-                let connection = source.connection.clone().ok_or_else(|| std::io::Error::other("no provider"))?;
-                let (content, size) = tokio::time::timeout(READ_TIMEOUT, start(&connection, hash, chunks_for(&range))).await
-                    .map_err(std::io::Error::other)?.map_err(std::io::Error::other)?;
-                if size != source.size { Err(std::io::Error::other("provider changed blob size"))?; }
-                yield Bytes::from(part_header(&source, &range, &boundary));
-                let mut data = Box::pin(stream_content(content, connection, range, hash));
-                while let Some(bytes) = data.next().await { yield bytes?; }
-            }
+            let data = open_range(&gateway, &source, root, hash, range.clone(), group.as_deref());
+            let mut data = data.await?;
+            yield Bytes::from(part_header(&source, &range, &boundary));
+            while let Some(bytes) = data.next().await { yield bytes?; }
             yield Bytes::from_static(b"\r\n");
         }
         yield Bytes::from(format!("--{boundary}--\r\n"));
     }
+}
+
+/// Opens `range` of `hash`, a file of `root`, from the store, or else from the provider.
+///
+/// `group` is the site to record the read in, `None` for a download.
+async fn open_range(
+    gateway: &Gateway,
+    source: &Source,
+    root: Hash,
+    hash: Hash,
+    range: Range<u64>,
+    group: Option<&str>,
+) -> Result<n0_future::boxed::BoxStream<std::io::Result<Bytes>>, HttpError> {
+    let connection = source.connection.clone();
+    if let Some(local) = gateway.0.local.clone() {
+        let purpose = group.map_or(Use::Download, Use::Site);
+        let data = local.read(gateway.clone(), root, hash, connection, range, purpose);
+        return Ok(Box::pin(data.await?));
+    }
+    let connection = connection.expect("without a store, every source has a provider");
+    let (content, size) =
+        tokio::time::timeout(READ_TIMEOUT, start(&connection, hash, chunks_for(&range)))
+            .await
+            .map_err(HttpError::timeout)?
+            .map_err(HttpError::upstream)?;
+    if size != source.size {
+        return Err(HttpError(
+            StatusCode::BAD_GATEWAY,
+            "provider changed blob size",
+        ));
+    }
+    Ok(Box::pin(stream_content(content, connection, range, hash)))
 }
 
 /// Returns the chunks that cover the byte range `range`.
@@ -2059,18 +2018,12 @@ fn stream_content(
 }
 
 /// Interval of the store's garbage collection that the gateway binary uses.
-///
-/// Space that the cache evicts comes back within one interval.
 pub const STORE_GC_INTERVAL: Duration = Duration::from_secs(30);
 
 /// Opens the file store in `dir`, and a cache over it, for [`Gateway::with_cache`].
 ///
-/// The store deletes what the cache evicts with a garbage collection every
-/// `gc_interval`. The cache measures the store's files and keeps its state
-/// in `dir` too, in addition to what `config` sets.
-///
-/// Shut the cache down before the store: call [`BlobCache::shutdown`], then
-/// [`Store::shutdown`] on [`BlobCache::store`].
+/// The store runs garbage collection every `gc_interval`, and the cache
+/// keeps its state in `dir`. Shut the cache down before the store.
 ///
 /// # Errors
 ///

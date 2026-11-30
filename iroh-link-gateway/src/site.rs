@@ -34,11 +34,7 @@ use crate::{
 
 /// Shortest pause between two items of [`Gateway::watch_site`].
 const WATCH_INTERVAL: Duration = Duration::from_millis(250);
-
-/// How long a failed update to a record is not tried again.
-///
-/// Lookups find the same record until the name moves on, and each one
-/// would otherwise start a save that fails the same way.
+/// How long a failed update to a record is not tried again by the lookups that find it.
 const FOLLOW_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// A site: content named by its hash, or a Pkarr name.
@@ -107,21 +103,13 @@ pub struct ParseSiteError {}
 pub struct SiteInfo {
     /// The site.
     pub site: Site,
-    /// The content the site points at now, as far as the gateway knows.
-    ///
-    /// For a name, the content of the newest record seen, which is `None`
-    /// before the first lookup and for a record that points elsewhere.
+    /// The content the site points at now: for a name, that of the newest record seen.
     pub version: Option<Hash>,
     /// Whether the site is available offline.
     pub offline: Offline,
-    /// Bytes of the site's content in the store, cached or offline.
-    ///
-    /// For a site available offline, of the content it is served from
-    /// offline. Otherwise of [`Self::version`].
+    /// Bytes in the store of the content the site is served from offline, else of [`Self::version`].
     pub bytes: u64,
-    /// The last time the gateway served the site, if the cache knows.
-    ///
-    /// The cache forgets it once it has evicted all the site's blobs.
+    /// The last time the gateway served the site, while the cache has some of its blobs.
     pub last_used: Option<SystemTime>,
 }
 
@@ -131,10 +119,7 @@ pub struct SiteInfo {
 pub enum Offline {
     /// It is not.
     Off,
-    /// It will be once its content is all in the store.
-    ///
-    /// A save that failed or stopped stays here, and continues on the next
-    /// start, or when the gateway gets its resolver.
+    /// It will be once its content is all in the store. A save that stopped continues later.
     Saving {
         /// Bytes of the content in the store.
         done: u64,
@@ -143,9 +128,7 @@ pub enum Offline {
     },
     /// It is.
     On,
-    /// It is, and a newer version of a name is being saved.
-    ///
-    /// The site works offline with the older version meanwhile.
+    /// It is, with an older version while a newer version of a name is saved.
     Updating {
         /// The root of the newer version.
         to: Hash,
@@ -162,11 +145,7 @@ pub enum Offline {
 pub struct Storage {
     /// Bytes of cached content, which count against the limit.
     pub cached: u64,
-    /// Bytes of tagged content, outside the limit.
-    ///
-    /// This is mostly the content of sites available offline, and of saves
-    /// that are not done yet. It also includes the stored Pkarr records,
-    /// which are small, and content under any other tag of the store.
+    /// Bytes of tagged content, outside the limit: mostly sites available offline.
     pub offline: u64,
     /// The limit for cached content.
     pub limit: u64,
@@ -219,12 +198,12 @@ pub(crate) fn store_failed(error: impl std::error::Error + Send + Sync + 'static
 }
 
 /// The gateway's saves of sites for offline use.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(crate) struct Sites {
     /// The running saves, at most one per site.
     saves: Mutex<HashMap<Site, Save>>,
-    /// Whether names available offline follow their records.
-    auto_update: AtomicBool,
+    /// Whether names available offline wait for [`Gateway::set_offline`] to update.
+    manual_updates: AtomicBool,
     /// Counts changes to sites, for [`Gateway::watch_site`].
     changes: watch::Sender<u64>,
     /// The id of the next save.
@@ -232,25 +211,9 @@ pub(crate) struct Sites {
     /// The task that continues saves after a start.
     resume: Mutex<Option<AbortOnDropHandle<()>>>,
     /// One lock per site, held while a save plans and while the site is turned off.
-    ///
-    /// A save that plans after the site was turned off thus sees its tags gone.
     locks: Mutex<HashMap<Site, Arc<tokio::sync::Mutex<()>>>>,
     /// The record sequence number and time of the last failed update of a name.
     failed_follows: Mutex<HashMap<Site, (i64, Instant)>>,
-}
-
-impl Default for Sites {
-    fn default() -> Self {
-        Self {
-            saves: Mutex::default(),
-            auto_update: AtomicBool::new(true),
-            changes: watch::Sender::new(0),
-            next_id: AtomicU64::new(0),
-            resume: Mutex::default(),
-            locks: Mutex::default(),
-            failed_follows: Mutex::default(),
-        }
-    }
 }
 
 impl Sites {
@@ -272,15 +235,11 @@ struct Save {
 /// Why a save starts.
 #[derive(Debug)]
 enum Start {
-    /// The user turned the site on, so the save tags its content.
+    /// The user turned the site on.
     User,
-    /// A lookup found this newer record of a name.
-    ///
-    /// The save only updates a site that is still on, or being saved.
+    /// A lookup found this newer record of a name. Only updates a site that is on.
     Follow(n0_mainline::MutableItem),
-    /// The gateway continues a save after a start.
-    ///
-    /// The save only continues if the site is still on, or being saved.
+    /// The gateway continues a save after a start. Only if the site is still on.
     Resume,
 }
 
@@ -317,17 +276,8 @@ impl Gateway {
         last_used: Option<SystemTime>,
     ) -> Result<SiteInfo, SiteError> {
         let local = self.local()?;
-        let tags = local.store().tags();
-        let offline = tags
-            .get(offline_tag(site))
-            .await
-            .map_err(store_failed)?
-            .map(|tag| tag.hash_and_format());
-        let next = tags
-            .get(offline_next_tag(site))
-            .await
-            .map_err(store_failed)?
-            .map(|tag| tag.hash_and_format());
+        let offline = tag(local, offline_tag(site)).await?;
+        let next = tag(local, offline_next_tag(site)).await?;
         let version = match site {
             Site::Content(hash) => Some(*hash),
             Site::Name(key) => local
@@ -355,8 +305,9 @@ impl Gateway {
             (None, None) => {
                 let bytes = match version {
                     Some(root) => {
+                        let content = local.content(root).await;
                         local
-                            .local_bytes(stored_content(local, root).await)
+                            .local_bytes(content.unwrap_or(HashAndFormat::raw(root)))
                             .await?
                             .0
                     }
@@ -426,16 +377,11 @@ impl Gateway {
 
     /// Makes `site` available offline, or stops that.
     ///
-    /// Turning it on finds the site's content and marks it, then returns.
-    /// The gateway fetches the rest in the background: see
-    /// [`Self::watch_site`] for its progress. For a name, the content its
-    /// newest record points at is saved. For a name that is on already,
-    /// this checks for a newer record, which is how to update a name with
-    /// automatic updates off.
-    ///
-    /// Turning it off stops a save and removes the tags. Blobs that were
-    /// served for the site stay cached. The rest is deleted by garbage
-    /// collection.
+    /// Turning it on finds and tags the site's content, then returns, and
+    /// fetches the rest in the background (see [`Self::watch_site`]). For a
+    /// name that is on already, this checks for a newer record. Turning it
+    /// off stops a save and removes the tags. Blobs served for the site stay
+    /// cached.
     ///
     /// # Errors
     ///
@@ -469,14 +415,15 @@ impl Gateway {
         // A save that started meanwhile waits for the lock, or never needs it.
         self.stop_save(site).await;
         let tags = local.store().tags();
-        tags.delete(offline_next_tag(site))
-            .await
-            .map_err(store_failed)?;
-        tags.delete(offline_tag(site)).await.map_err(store_failed)?;
-        if let Site::Name(key) = site {
-            tags.delete(offline_record_tag(key.as_bytes()))
-                .await
-                .map_err(store_failed)?;
+        let record = match site {
+            Site::Name(key) => Some(offline_record_tag(key.as_bytes())),
+            Site::Content(_) => None,
+        };
+        for name in [offline_next_tag(site), offline_tag(site)]
+            .into_iter()
+            .chain(record)
+        {
+            tags.delete(name).await.map_err(store_failed)?;
         }
         self.0
             .sites
@@ -501,10 +448,8 @@ impl Gateway {
 
     /// Returns a stream of what the gateway stores for `site`.
     ///
-    /// The first item comes at once, and a new one whenever the gateway
-    /// changes the site: while saving it, and when it turns available
-    /// offline or not. Items come at most every 250 ms. Cached bytes from
-    /// browsing are not watched.
+    /// The first item comes at once, and a new one, at most every 250 ms,
+    /// whenever a save or a call here changes the site. Browsing does not.
     pub fn watch_site(&self, site: &Site) -> impl Stream<Item = SiteInfo> + Send + 'static {
         let gateway = self.clone();
         let site = *site;
@@ -531,11 +476,9 @@ impl Gateway {
 
     /// Removes everything the gateway stores for `site`.
     ///
-    /// Turns offline availability off, removes the cache entries that no
+    /// Turns offline availability off, and removes the cache entries that no
     /// other site used, and for a name, its stored record. Returns the bytes
-    /// the removed entries counted as cached. Garbage collection then
-    /// deletes the blobs, except those that another site available offline
-    /// keeps.
+    /// the removed entries counted as cached.
     ///
     /// # Errors
     ///
@@ -570,8 +513,7 @@ impl Gateway {
 
     /// Removes all cached content, and the records of names not available offline.
     ///
-    /// Sites available offline stay. The gateway's memory of providers and
-    /// collections is cleared as well.
+    /// The gateway's memory of providers and collections is cleared as well.
     ///
     /// # Errors
     ///
@@ -616,9 +558,7 @@ impl Gateway {
         Ok(())
     }
 
-    /// Returns how much of the cache is in use, after its last eviction pass.
-    ///
-    /// Without a cache, every field is zero.
+    /// Returns how much of the cache is in use after its last eviction pass, or zeros without one.
     #[must_use]
     pub fn storage(&self) -> Storage {
         let Some(local) = &self.0.local else {
@@ -635,20 +575,16 @@ impl Gateway {
     /// Turns automatic updates of names available offline on or off.
     ///
     /// On by default. When on, a lookup that finds a newer record of such a
-    /// name saves the new content in the background. The name stays
-    /// available offline with the older content until the new one is
-    /// complete. When off, [`Self::set_offline`] updates a name.
+    /// name saves the new content in the background. When off,
+    /// [`Self::set_offline`] updates a name.
     pub fn set_auto_update(&self, on: bool) {
         info!(on, "automatic updates of offline names");
-        self.0.sites.auto_update.store(on, Ordering::Relaxed);
+        self.0.sites.manual_updates.store(!on, Ordering::Relaxed);
     }
 
-    /// Starts saving the name `key` at `record`, if automatic updates are on.
-    ///
-    /// Does nothing if the name is no longer available offline when the
-    /// save plans, or if an update to the same record failed recently.
+    /// Starts saving the name `key` at `record`, unless an update to it failed recently.
     pub(crate) fn follow(&self, key: &[u8; 32], record: n0_mainline::MutableItem) {
-        if !self.0.sites.auto_update.load(Ordering::Relaxed) {
+        if self.0.sites.manual_updates.load(Ordering::Relaxed) {
             return;
         }
         let Some(site) = Site::name(key) else {
@@ -674,9 +610,7 @@ impl Gateway {
         drop(self.start_save(site, Start::Follow(record)));
     }
 
-    /// Continues the saves that were running before the gateway started.
-    ///
-    /// Runs in the background. Saves that run already are left alone.
+    /// Continues the saves that stopped, in the background.
     pub(crate) fn resume_saves(&self) {
         if self.0.local.is_none() {
             return;
@@ -742,10 +676,7 @@ impl Gateway {
         Ok(sites)
     }
 
-    /// Starts a save of `site`, unless one runs.
-    ///
-    /// The receiver gets the result of the first step, which finds and tags
-    /// the content.
+    /// Starts a save of `site` unless one runs, and returns the result of its first step.
     fn start_save(
         &self,
         site: Site,
@@ -795,7 +726,7 @@ impl Gateway {
             Start::Follow(record) => Some(record.seq()),
             Start::User | Start::Resume => None,
         };
-        let result = async {
+        let result: Result<(), SiteError> = async {
             let local = self.local()?;
             let plan = self.plan(local, &site, start).await;
             let plan = match plan {
@@ -826,7 +757,6 @@ impl Gateway {
             self.commit(local, &site, plan).await
         }
         .await;
-        let result: Result<(), SiteError> = result;
         let mut failed_follows = self.0.sites.failed_follows.lock().expect("poisoned");
         match (result, followed) {
             (Ok(()), _) => {
@@ -862,8 +792,7 @@ impl Gateway {
 
     /// Finds the content to save for `site`, and tags it as `offline-next/`.
     ///
-    /// Returns `None` if the site is available offline with that content,
-    /// or if `start` only updates a site that is on and the site is off.
+    /// Returns `None` if there is nothing to save.
     async fn plan(
         &self,
         local: &Local,
@@ -892,12 +821,8 @@ impl Gateway {
         // Held until the tag is set, so the site cannot turn off meanwhile.
         let _guard = self.lock_site(site).await;
         let tags = local.store().tags();
-        let current = tags.get(offline_tag(site)).await.map_err(store_failed)?;
-        let next = tags
-            .get(offline_next_tag(site))
-            .await
-            .map_err(store_failed)?
-            .map(|tag| tag.hash_and_format());
+        let current = tag(local, offline_tag(site)).await?;
+        let next = tag(local, offline_next_tag(site)).await?;
         if only_if_on && current.is_none() && next.is_none() {
             debug!(%site, "site is no longer available offline; not saving it");
             return Ok(None);
@@ -954,8 +879,7 @@ impl Gateway {
     ///
     /// Reads the root and the name list into the store if needed. A root
     /// whose name list cannot be fetched is saved as a blob only if it is
-    /// complete in the store: saved as a blob, a collection would never
-    /// work offline.
+    /// complete in the store.
     async fn offline_content(
         &self,
         local: &Local,
@@ -997,12 +921,10 @@ impl Gateway {
     }
 }
 
-/// Returns the content at `root` as the store knows it, a blob if unknown.
-async fn stored_content(local: &Local, root: Hash) -> HashAndFormat {
-    match local.stored(root).await {
-        Stored::Collection { .. } => HashAndFormat::hash_seq(root),
-        Stored::Raw | Stored::Unknown => HashAndFormat::raw(root),
-    }
+/// Returns the content of the tag `name`.
+async fn tag(local: &Local, name: String) -> Result<Option<HashAndFormat>, SiteError> {
+    let tag = local.store().tags().get(name).await.map_err(store_failed)?;
+    Ok(tag.map(|tag| tag.hash_and_format()))
 }
 
 #[cfg(test)]

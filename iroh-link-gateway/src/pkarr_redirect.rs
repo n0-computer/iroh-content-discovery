@@ -223,15 +223,11 @@ pub(crate) async fn redirect(
 /// What a lookup is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Lookup {
-    /// A request: if the lookup is slow or fails, a stored record answers.
+    /// A request: after [`KEPT_RECORD_WAIT`], the newest stored record whose content is complete answers.
     ///
-    /// The lookup only gets [`KEPT_RECORD_WAIT`] then: offline, or with a
-    /// slow DHT, the page loads from the stored record, and the lookup
-    /// finishes in the background for later requests. Of the stored records,
-    /// the newest whose content is complete in the store answers.
+    /// The lookup goes on in the background for later requests.
     Serve,
-    /// A save: waits for the whole lookup, and uses the newest stored
-    /// record if it fails.
+    /// A save: waits for the whole lookup, and uses the newest stored record if it fails.
     Save,
 }
 
@@ -250,12 +246,9 @@ impl InFlight {
     }
 }
 
-/// Looks up the newest record of `key` on Mainline.
+/// Looks up the newest record of `key` on Mainline, or uses a stored one, see [`Lookup`].
 ///
-/// With a cache, the newest verified record is stored under `pkarr/<key>`,
-/// and used if the lookup fails or finds an older one. See [`Lookup`] for
-/// how long the lookup gets before a stored record answers. Requests for
-/// the same key while a lookup runs share it.
+/// Requests for the same key while a lookup runs share it.
 pub(crate) async fn lookup(
     gateway: &Gateway,
     key: [u8; 32],
@@ -294,9 +287,10 @@ pub(crate) async fn lookup(
         // The lookup goes on, for later requests.
         Err(_) => "Pkarr lookup is slow",
     };
-    let stored = match purpose {
-        Lookup::Serve => offline_choice(gateway, newest, offline).await,
-        Lookup::Save => newest_of(newest, offline),
+    let stored = match (purpose, newest, offline) {
+        (Lookup::Serve, newest, offline) => offline_choice(gateway, newest, offline).await,
+        (Lookup::Save, Some(a), Some(b)) => Some(if b.seq() > a.seq() { b } else { a }),
+        (Lookup::Save, a, b) => a.or(b),
     };
     let stored = stored.expect("one of them is set");
     debug!(
@@ -310,8 +304,8 @@ pub(crate) async fn lookup(
 
 /// Returns the lookup of `key` that runs, or starts one.
 ///
-/// A record found that is newer than `offline`, the sequence number of an
-/// offline name's record, starts an update of that name.
+/// A record newer than `offline`, the sequence number of an offline name's
+/// record, starts an update of that name.
 fn in_flight(
     gateway: &Gateway,
     key: [u8; 32],
@@ -370,22 +364,7 @@ async fn resolve_and_store(
     Ok(item)
 }
 
-/// Returns the newest of two records.
-fn newest_of(
-    a: Option<n0_mainline::MutableItem>,
-    b: Option<n0_mainline::MutableItem>,
-) -> Option<n0_mainline::MutableItem> {
-    match (a, b) {
-        (Some(a), Some(b)) => Some(if b.seq() > a.seq() { b } else { a }),
-        (a, b) => a.or(b),
-    }
-}
-
-/// Returns the record to serve a name from without a lookup.
-///
-/// That is the newest of `newest`, the newest record seen, and `offline`,
-/// the record of the content kept offline, whose content is complete in
-/// the store. If neither is complete, the newest.
+/// Returns the newest of two stored records whose content is complete, else the newest.
 async fn offline_choice(
     gateway: &Gateway,
     newest: Option<n0_mainline::MutableItem>,
