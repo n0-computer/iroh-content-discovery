@@ -368,6 +368,43 @@ async fn a_stopped_save_keeps_its_data_and_continues_on_start() {
     .await;
 }
 
+/// Review B5: turning a site on again restarts a save that stopped.
+#[tokio::test]
+async fn turning_a_stopped_save_on_again_continues_it() {
+    within(120, async {
+        let network = Network::new().await;
+        let provider = Provider::new().await;
+        let first = provider.add(data(1, 1024 * 1024)).await;
+        // The provider lacks the second file for now, so the save stops.
+        let second = data(2, 300 * 1024);
+        let second_hash = iroh_blobs::Hash::new(&second);
+        let root = provider
+            .collection(&[("a.bin", first), ("b.bin", second_hash)])
+            .await;
+        network.announce(&provider, &[root]).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = cache(dir.path(), 1 << 30).await;
+        let gateway = Gateway::with_cache(
+            provider.client().await,
+            Some(network.resolver().await),
+            cache.clone(),
+        );
+        let site = Site::Content(root);
+        gateway.set_offline(&site, true).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        let info = gateway.site(&site).await.unwrap();
+        assert!(matches!(info.offline, Offline::Saving { .. }), "{info:?}");
+
+        provider.add(second).await;
+        gateway.set_offline(&site, true).await.unwrap();
+        let info = until_offline(&gateway, &site).await;
+        assert!(info.bytes >= (1024 + 300) * 1024, "{info:?}");
+        cache.shutdown().await.unwrap();
+        cache.store().shutdown().await.unwrap();
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn a_download_is_not_cached() {
     within(60, async {
