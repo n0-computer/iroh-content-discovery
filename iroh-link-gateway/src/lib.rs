@@ -678,7 +678,7 @@ async fn cache_page(State(gateway): State<Gateway>, headers: HeaderMap) -> Respo
 
 /// Marks a response that pages of other origins must not read.
 #[derive(Debug, Clone, Copy)]
-struct Private;
+pub(crate) struct Private;
 
 /// Removes the CORS headers from responses marked [`Private`].
 ///

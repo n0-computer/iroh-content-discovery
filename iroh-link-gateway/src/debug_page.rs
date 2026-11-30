@@ -41,7 +41,7 @@ use simple_dns::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::{Gateway, LISTING_CSS, Site, format_size, html_escape, pkarr_redirect};
+use crate::{Gateway, LISTING_CSS, Private, Site, format_size, html_escape, pkarr_redirect};
 
 /// How long to keep collecting answers from Mainline.
 const MAINLINE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -122,7 +122,7 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
 /// `host` is the request's `Host` header when it came in on a Pkarr
 /// subdomain, used to link to the content's debug page on the same port.
 /// The content served before is left out when a page sent the request, see
-/// [`from_page`].
+/// [`from_page`]. A page that lists it has no CORS headers.
 pub(crate) async fn pkarr(
     gateway: &Gateway,
     key: &[u8; 32],
@@ -139,7 +139,8 @@ pub(crate) async fn pkarr(
     } else {
         gateway.0.pkarr.lock().expect("poisoned").previous(&key)
     };
-    streamed_page(
+    let private = !previous.is_empty();
+    let mut response = streamed_page(
         &format!("Pkarr {encoded}"),
         move |mut snapshots| async move {
             let started = Instant::now();
@@ -183,7 +184,12 @@ pub(crate) async fn pkarr(
             let body = page.render(note.as_deref(), started.elapsed());
             snapshots.show(format!("{body}{}", status("Done."))).await;
         },
-    )
+    );
+    if private {
+        // The content served before tells which pages the user opened.
+        response.extensions_mut().insert(Private);
+    }
+    response
 }
 
 /// What the Pkarr page shows: the answers Mainline returned for a key.
