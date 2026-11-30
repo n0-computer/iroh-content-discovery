@@ -1,63 +1,10 @@
 //! A size-bounded, least-recently-used cache over an iroh-blobs store.
 //!
-//! [`BlobCache`] works over any [`Store`], such as an [`FsStore`] or a
-//! [`MemStore`]. The caller creates the store and turns its garbage
-//! collection on. The cache decides what garbage collection keeps, with the
-//! store's own tags. It counts and evicts its entries. Content under another
-//! tag or a temp protection is never counted or evicted. Garbage collection
-//! deletes everything else.
-//!
-//! - **Entry**: a blob the cache tracks. [`BlobCache::touch`] records a use,
-//!   and adds an entry for a new blob. Entries count against the limit.
-//!   Above the high water mark, eviction removes entries until the cached
-//!   bytes are down to the low water mark. Entries used once go first while
-//!   they take more than [`CacheConfig::probation_share`] of the limit, then
-//!   the least recently used of all.
-//! - **Group**: a label on entries, chosen by the caller, such as the site a
-//!   blob was served for. A blob can be in several groups.
-//!   [`BlobCache::groups`] lists them with their size, and
-//!   [`BlobCache::forget`] removes a group.
-//! - **Tag**: an iroh-blobs named tag, set through the store. Tagged content
-//!   is never evicted and does not count against the limit. A hash sequence
-//!   tag keeps the blobs it names too. [`BlobCache::tagged`] reports what
-//!   each tag keeps.
-//! - **Temp protection**: a [`TempProtection`] keeps a blob while a fetch or
-//!   a read runs. It holds an iroh-blobs temp tag, and does not count against
-//!   the limit either. A download that should not stay in the cache is
-//!   fetched under a temp protection without a touch: it never becomes an
-//!   entry, and garbage collection deletes it once the protection is
-//!   dropped.
-//!
-//! Each entry has a raw tag per group in the store: `cache/<group>/<hash>`,
-//! or `cache/<hash>` for a use without a group. The tags keep the entries
-//! from garbage collection, and decide what is in the cache. Leave the
-//! `cache/` prefix to the cache.
-//!
-//! Evicted content counts as reclaiming until garbage collection has
-//! deleted it. That takes up to one interval of the store's collection,
-//! which the caller sets in its [`GcConfig`]. An interval between 30 seconds
-//! and 5 minutes works well.
-//!
-//! The cached bytes are what evicting the entries frees, as the store
-//! reports it: the bytes of a blob that are present, and its outboard. With
-//! [`CacheConfig::store_dir`], the cache also reads the size of the store's
-//! database as overhead, and keeps [`CacheConfig::min_free_bytes`] of the
-//! disk free.
-//!
-//! The tags hold what is cached. The only other state is the order of use.
-//! With [`CacheConfig::state_dir`], the last use and the number of uses of
-//! each entry are saved to the file `cache-state` there, every
-//! [`CacheConfig::save_interval`] and on [`BlobCache::shutdown`]. Without it,
-//! or if the file is lost, entries without a saved use count as the oldest.
-//!
-//! [`BlobCache::stats`] counts hits, misses, evictions, and refetches of
-//! evicted blobs since the cache was created. The cache does not see reads,
-//! so readers report them with [`BlobCache::record_hit`] and
-//! [`BlobCache::record_miss`].
-//!
-//! [`FsStore`]: iroh_blobs::store::fs::FsStore
-//! [`MemStore`]: iroh_blobs::store::mem::MemStore
-//! [`GcConfig`]: iroh_blobs::store::GcConfig
+//! [`BlobCache`] works over any [`Store`]. The caller creates the store and
+//! turns its garbage collection on. The cache keeps its entries with `cache/`
+//! tags in the store, and evicts the least recently used. Content under other
+//! tags or a [`TempProtection`] is never counted or evicted. The README
+//! describes the design.
 //!
 //! # Examples
 //!

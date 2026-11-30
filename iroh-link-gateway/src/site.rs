@@ -1,26 +1,7 @@
 //! Sites, and keeping them available offline.
 //!
-//! A site is what one browser origin of the gateway serves: content named by
-//! its hash, or a Pkarr name. Its host label, `<z32>.blake3` or
-//! `<z32>.pkarr`, is also its group in the cache, so the cache can list and
-//! forget what was served for it.
-//!
-//! A site available offline has its content under a tag, so it is never
-//! evicted and does not count against the cache limit:
-//!
-//! - `offline/<label>`: the content the site is served from offline. It is
-//!   only set once all of it is in the store.
-//! - `offline-next/<label>`: the content being saved, the first time or
-//!   for an update. The old content stays tagged until the new one is
-//!   complete, so the site works offline throughout. A save that fails or
-//!   is stopped keeps what it fetched, and continues on the next start.
-//! - `offline-record/<key>`: for a name, the record that points at the
-//!   content under `offline/`. Offline, a lookup uses the newest of this
-//!   record and the newest record seen (`pkarr/<key>`) whose content is
-//!   complete.
-//!
-//! With automatic updates on, a lookup that finds a newer record of a name
-//! available offline saves the new content in the background.
+//! A site's host label is also its group in the cache. The README describes
+//! the tags of sites available offline.
 
 use std::{
     collections::{HashMap, HashSet},

@@ -1,23 +1,8 @@
 //! The gateway's cache: an iroh-blobs store behind the gateway.
 //!
-//! An [`iroh_blobs_cache::BlobCache`] bounds its size. With a cache, verified
-//! content is stored: requests are served from the store, and only chunks it
-//! lacks are fetched from a provider, Bao-verified into the store on the way.
-//! Content that is fully in the store needs no provider, so it works offline
-//! and survives restarts. The newest verified Pkarr record of each name is
-//! stored as well, as a blob under a `pkarr/<key>` tag, and used when a lookup
-//! fails or finds an older one.
-//!
-//! The store is keyed by hash, not URL, so the same file under different
-//! names or hosts is stored once, and a transfer that broke off continues
-//! where it stopped: the store knows which chunks it has.
-//!
-//! Every blob the gateway serves for a site is recorded as used, with the
-//! site's host label as its group, so the cache evicts the least recently
-//! used ones once it is over its limit. Downloads are not recorded: garbage
-//! collection deletes them once the response is done. Fetches and responses
-//! temp-protect their blob, so garbage collection cannot delete a partial
-//! download.
+//! Reads fetch the chunks the store lacks into it, and serve from it. Every
+//! blob served for a site is touched in the site's group. Downloads are not:
+//! garbage collection deletes them after the response.
 
 use std::{ops::Range, sync::Arc};
 

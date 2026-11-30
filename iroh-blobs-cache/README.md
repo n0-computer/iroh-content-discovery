@@ -26,37 +26,41 @@ drop(protection);
 store.tags().set("offline/my-site", HashAndFormat::hash_seq(root)).await?;
 ```
 
+## Design
+
 The cache counts and evicts its entries. Content under another tag or a
 temp protection is never counted or evicted. Garbage collection deletes
 everything else.
 
 - An entry is a blob that was touched. It has a raw tag in the store per
-  group: `cache/<group>/<hash>`, or `cache/<hash>` without a group. The
-  tags keep it from garbage collection, and decide what is in the cache.
-- Above 90% of the limit, entries go until the cached bytes are at 70%,
-  and the store's garbage collection deletes them. Entries used once go
-  first while they take more than 10% of the limit (`probation_share`).
-  Then the least recently used go.
+  group: `cache/<group>/<hash>`, or `cache/<hash>` without a group. `%` and
+  `/` in group names are escaped. The tags keep the entry from garbage
+  collection, and decide what is in the cache. On start and every 5
+  minutes, the entries are compared with the tags.
+- Tag changes are queued with the change to the entries, under one lock and
+  without an await, and applied in order. A dropped future leaves them
+  queued for the next pass.
+- Above 90% of the limit, entries go until the cached bytes are at 70%.
+  Entries used once go first while they take more than 10% of the limit
+  (`probation_share`), as in SLRU and S3-FIFO. Then the least recently used
+  go. One visit to a large site thus does not push out what is used again.
 - A temp protection holds an iroh-blobs temp tag. A download fetched under
-  one and never touched is not counted, and goes with the first garbage
+  one and never touched is not counted, and goes with the next garbage
   collection after the protection.
 - The cached bytes are what the store reports for the entries: the bytes
-  present and the outboard. With `store_dir`, the store's database counts
-  as overhead, and the limit keeps `min_free_bytes` of the disk free.
+  present, and the outboard. Tagged content, including the children of hash
+  sequence tags, is measured too, and not counted. With `store_dir`,
+  `blobs.db` counts as overhead, and the limit keeps `min_free_bytes` of the
+  disk free.
 - iroh-blobs cannot run garbage collection on demand
   ([#235](https://github.com/n0-computer/iroh-blobs/issues/235)). Evicted
-  bytes count as reclaiming until the store no longer has them.
-- With `state_dir`, the order of use is saved to the file `cache-state`
-  every `save_interval` and on `shutdown`. Without it, or if the file is
-  lost, entries without a saved use count as the oldest.
-- `groups()` lists the groups with their entries, bytes, and last use.
-  `forget(group)` removes a group's tags, and `clear()` removes all.
-- `stats()` counts hits, misses, evictions, and refetches of evicted blobs.
-  Readers report hits and misses with `record_hit` and `record_miss`.
-
-See [the design notes](https://github.com/n0-computer/iroh-content-discovery/blob/main/iroh-link-gateway/docs/store-cache.md)
-for the reasoning, measurements, and how [decdn](https://github.com/decdn/decdn)
-does the same.
+  bytes count as reclaiming until the store no longer has them. A warning
+  comes if they stay for 10 minutes: then garbage collection is off.
+- With `state_dir`, the last use and use count of each entry are saved to
+  `cache-state` every `save_interval` and on `shutdown`. Without it, or if
+  the file is lost, entries without a saved use count as the oldest.
+- `stats()` counts hits, misses, evictions, and refetches of the last 4096
+  evicted blobs. Readers report hits and misses.
 
 ## License
 
