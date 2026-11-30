@@ -294,47 +294,40 @@ impl Gateway {
                 .as_ref()
                 .and_then(pkarr_redirect::record_content),
         };
-        let running = self
-            .0
-            .sites
-            .saves()
-            .get(site)
-            .map(|save| (save.done, save.total));
-        let progress = async |content: HashAndFormat| match running {
-            Some(progress) => Ok(progress),
-            None => local
-                .local_bytes(content)
-                .await
-                .map(|(done, _)| (done, None)),
+        let running = self.0.sites.saves().get(site).map(|s| (s.done, s.total));
+        let state = match (&offline, next) {
+            (None, None) => Offline::Off,
+            (Some(_), None) => Offline::On,
+            (_, Some(next)) => {
+                let (done, total) = match running {
+                    Some(progress) => progress,
+                    None => (local.local_bytes(next).await?.0, None),
+                };
+                match offline {
+                    None => Offline::Saving { done, total },
+                    Some(_) => Offline::Updating {
+                        to: next.hash,
+                        done,
+                        total,
+                    },
+                }
+            }
         };
-        let (state, bytes) = match (offline, next) {
-            (None, None) => {
-                let bytes = match version {
-                    Some(root) => {
-                        let content = local.content(root).await;
-                        local
-                            .local_bytes(content.unwrap_or(HashAndFormat::raw(root)))
-                            .await?
-                            .0
-                    }
-                    None => 0,
-                };
-                (Offline::Off, bytes)
-            }
-            (None, Some(next)) => {
-                let (done, total) = progress(next).await?;
-                (Offline::Saving { done, total }, done)
-            }
-            (Some(content), None) => (Offline::On, local.local_bytes(content).await?.0),
-            (Some(content), Some(next)) => {
-                let (done, total) = progress(next).await?;
-                let state = Offline::Updating {
-                    to: next.hash,
-                    done,
-                    total,
-                };
-                (state, local.local_bytes(content).await?.0)
-            }
+        // Of the content served offline, else of the version a save is not fetching.
+        let content = match (offline, version, &state) {
+            (Some(content), ..) => Some(content),
+            (None, Some(root), Offline::Off) => Some(
+                local
+                    .content(root)
+                    .await
+                    .unwrap_or(HashAndFormat::raw(root)),
+            ),
+            _ => None,
+        };
+        let bytes = match (content, &state) {
+            (Some(content), _) => local.local_bytes(content).await?.0,
+            (None, Offline::Saving { done, .. }) => *done,
+            (None, _) => 0,
         };
         Ok(SiteInfo {
             site: *site,
