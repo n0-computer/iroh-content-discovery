@@ -76,8 +76,7 @@ const RECLAIM_STALL: Duration = Duration::from_secs(600);
 
 /// Limits and timing of a [`BlobCache`].
 ///
-/// Start from [`CacheConfig::new`] and change what you need with the `with_`
-/// methods.
+/// Start from [`CacheConfig::new`] and change the fields you need.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CacheConfig {
@@ -90,6 +89,9 @@ pub struct CacheConfig {
     /// Share of the limit that eviction brings the cached content down to.
     pub low_water: f64,
     /// Share of the limit that entries used once may take before they go first.
+    ///
+    /// Zero makes them always go first. One makes eviction least recently
+    /// used first, without regard to the number of uses.
     pub probation_share: f64,
     /// Interval of eviction passes when nothing asks for one sooner.
     ///
@@ -129,38 +131,6 @@ impl CacheConfig {
     #[must_use]
     pub fn with_min_free_bytes(mut self, min_free_bytes: u64) -> Self {
         self.min_free_bytes = min_free_bytes;
-        self
-    }
-
-    /// Sets the shares of the limit where eviction starts and stops.
-    #[must_use]
-    pub fn with_watermarks(mut self, high_water: f64, low_water: f64) -> Self {
-        self.high_water = high_water;
-        self.low_water = low_water;
-        self
-    }
-
-    /// Sets the share of the limit that entries used once may take.
-    ///
-    /// Zero makes them always go first. One makes eviction least recently
-    /// used first, without regard to the number of uses.
-    #[must_use]
-    pub fn with_probation_share(mut self, probation_share: f64) -> Self {
-        self.probation_share = probation_share;
-        self
-    }
-
-    /// Sets the interval of eviction passes.
-    #[must_use]
-    pub fn with_eviction_interval(mut self, eviction_interval: Duration) -> Self {
-        self.eviction_interval = eviction_interval;
-        self
-    }
-
-    /// Sets how often the order of use is saved.
-    #[must_use]
-    pub fn with_save_interval(mut self, save_interval: Duration) -> Self {
-        self.save_interval = save_interval;
         self
     }
 
