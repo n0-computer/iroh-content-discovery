@@ -30,15 +30,12 @@
 //! cache.shutdown().await?;
 //! # Ok(())
 //! # }
-//! ```
 
 #![deny(clippy::all)]
 #![warn(clippy::pedantic)]
 
 mod disk;
-mod snapshot;
 mod state;
-mod tags;
 
 use std::{
     collections::{HashMap, HashSet},
@@ -58,16 +55,14 @@ use iroh_blobs::{
     api::{Store, Tag, TempTag, proto::BlobStatus, tags::ListOptions},
     hashseq::HashSeq,
 };
-use n0_error::{AnyError, e, ensure, stack_error};
+use n0_error::{AnyError, e, stack_error};
 use n0_future::{StreamExt, task::AbortOnDropHandle};
 use tokio::sync::Notify;
 use tracing::{debug, info, warn};
 
 use crate::{
-    disk::Disk,
-    snapshot::Snapshot,
-    state::{Observed, Reclaim, State, Tagged},
-    tags::TagOp,
+    disk::{Disk, Snapshot},
+    state::{Observed, PREFIX, PREFIX_END, Reclaim, State, TagOp, Tagged},
 };
 
 /// Shortest pause between two eviction passes.
@@ -82,27 +77,19 @@ const RECLAIM_STALL: Duration = Duration::from_secs(600);
 /// Limits and timing of a [`BlobCache`].
 ///
 /// Start from [`CacheConfig::new`] and change what you need with the `with_`
-/// methods. More fields may come in later versions.
+/// methods.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct CacheConfig {
-    /// Upper bound for cached content.
-    ///
-    /// Tagged content and overhead do not count against it.
+    /// Upper bound for cached content. Tagged content and overhead do not count.
     pub max_bytes: u64,
     /// Disk space to leave free, if [`Self::store_dir`] is set.
-    ///
-    /// The limit drops below [`Self::max_bytes`] when the disk fills up.
     pub min_free_bytes: u64,
     /// Share of the limit above which eviction starts.
     pub high_water: f64,
     /// Share of the limit that eviction brings the cached content down to.
     pub low_water: f64,
     /// Share of the limit that entries used once may take before they go first.
-    ///
-    /// Above it, eviction removes the least recently used of these entries
-    /// before any entry used twice or more. So one visit to a large site does
-    /// not push out what is used again.
     pub probation_share: f64,
     /// Interval of eviction passes when nothing asks for one sooner.
     ///
@@ -110,17 +97,10 @@ pub struct CacheConfig {
     /// most a tenth of the time.
     pub eviction_interval: Duration,
     /// How often the order of use is saved, if [`Self::state_dir`] is set.
-    ///
-    /// A crash loses the uses since the last save.
     pub save_interval: Duration,
-    /// Directory of the file store, to measure it on disk.
-    ///
-    /// With it, the store's database counts as overhead, and the limit keeps
-    /// [`Self::min_free_bytes`] of the disk free.
+    /// Directory of the file store, to count its database and the free disk space.
     pub store_dir: Option<PathBuf>,
     /// Directory for the order of use, saved in the file `cache-state`.
-    ///
-    /// Without it, the order lives in memory only.
     pub state_dir: Option<PathBuf>,
 }
 
@@ -129,8 +109,7 @@ impl CacheConfig {
     ///
     /// The other fields have defaults: 1 GiB kept free, eviction from 90%
     /// down to 70%, 10% of the limit for entries used once, an eviction pass
-    /// every 10 seconds, a save every 5 minutes, and no
-    /// directories.
+    /// every 10 seconds, a save every 5 minutes, and no directories.
     #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         Self {
@@ -185,7 +164,7 @@ impl CacheConfig {
         self
     }
 
-    /// Sets the directory of the file store, to measure it on disk.
+    /// Sets the directory of the file store.
     #[must_use]
     pub fn with_store_dir(mut self, store_dir: impl Into<PathBuf>) -> Self {
         self.store_dir = Some(store_dir.into());
@@ -199,28 +178,20 @@ impl CacheConfig {
         self
     }
 
-    /// Rejects values that would make eviction do the wrong thing.
     fn validate(&self) -> Result<(), CacheError> {
         // Written so that NaN fails too.
-        ensure!(
-            self.low_water > 0.0 && self.low_water <= self.high_water && self.high_water <= 1.0,
-            CacheError::Config {
-                reason: "watermarks must satisfy 0 < low_water <= high_water <= 1"
-            }
-        );
-        ensure!(
-            (0.0..=1.0).contains(&self.probation_share),
-            CacheError::Config {
-                reason: "probation_share must be between 0 and 1"
-            }
-        );
-        ensure!(
-            !self.eviction_interval.is_zero() && !self.save_interval.is_zero(),
-            CacheError::Config {
-                reason: "intervals must not be zero"
-            }
-        );
-        Ok(())
+        let watermarks =
+            self.low_water > 0.0 && self.low_water <= self.high_water && self.high_water <= 1.0;
+        let reason = if !watermarks {
+            "watermarks must satisfy 0 < low_water <= high_water <= 1"
+        } else if !(0.0..=1.0).contains(&self.probation_share) {
+            "probation_share must be between 0 and 1"
+        } else if self.eviction_interval.is_zero() || self.save_interval.is_zero() {
+            "intervals must not be zero"
+        } else {
+            return Ok(());
+        };
+        Err(e!(CacheError::Config { reason }))
     }
 }
 
@@ -241,52 +212,34 @@ pub struct Usage {
     /// Bytes of temp-protected content that is not tagged.
     pub temp_protected: u64,
     /// Bytes that left the cache and garbage collection has not deleted yet.
-    ///
-    /// Content that lost its last tag counts here too.
     pub reclaiming: u64,
-    /// Bytes of the store's database and the cache's state file.
-    ///
-    /// Zero unless [`CacheConfig::store_dir`] or [`CacheConfig::state_dir`]
-    /// is set.
+    /// Bytes of the store's database and the state file, if their directories are set.
     pub overhead: u64,
-    /// The limit for cached content in effect.
-    ///
-    /// It is less than the maximum when free disk space is low.
+    /// The limit for cached content in effect, less than the maximum when the disk is full.
     pub limit: u64,
     /// Number of entries.
     pub entries: usize,
 }
 
 /// Counters of a cache since it was created.
-///
-/// They are not saved, and start at zero with every [`BlobCache::new`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Stats {
-    /// Ranges read that had all their bytes in the store.
-    ///
-    /// Readers report them with [`BlobCache::record_hit`]. One read of a
-    /// blob can report several ranges.
+    /// Ranges read that had all their bytes in the store, see [`BlobCache::record_hit`].
     pub hits: u64,
     /// Bytes of the ranges in [`Self::hits`].
     pub hit_bytes: u64,
-    /// Ranges read that needed a fetch first.
-    ///
-    /// Readers report them with [`BlobCache::record_miss`].
+    /// Ranges read that needed a fetch first, see [`BlobCache::record_miss`].
     pub misses: u64,
-    /// Bytes of the ranges in [`Self::misses`], fetched or not.
+    /// Bytes of the ranges in [`Self::misses`].
     pub miss_bytes: u64,
-    /// Entries that eviction removed.
-    ///
-    /// Removals through [`BlobCache::forget`] and [`BlobCache::clear`] do
-    /// not count.
+    /// Entries that eviction removed, not counting [`BlobCache::forget`] and [`BlobCache::clear`].
     pub evicted: u64,
     /// Bytes that the entries in [`Self::evicted`] counted.
     pub evicted_bytes: u64,
-    /// Evicted blobs that were used again.
+    /// Uses of one of the last 4096 evicted blobs.
     ///
-    /// Only the last 4096 evicted blobs are known. Many refetches mean that
-    /// the limit is too small for what is used.
+    /// Many refetches mean that the limit is too small for what is used.
     pub refetched: u64,
 }
 
@@ -322,9 +275,6 @@ pub struct TaggedUsage {
 }
 
 /// Failure of a [`BlobCache`] operation.
-///
-/// Every operation that talks to the store can fail with
-/// [`CacheError::Store`].
 #[stack_error(derive, add_meta)]
 #[non_exhaustive]
 pub enum CacheError {
@@ -382,13 +332,10 @@ struct Inner {
     /// [`CacheConfig::max_bytes`], changeable at runtime.
     max_bytes: AtomicU64,
     state: Arc<Mutex<State>>,
-    /// The saved order of use, if there is a state directory.
     snapshot: Option<Arc<Snapshot>>,
     /// Wakes the eviction task early.
     wake: Notify,
-    /// Lets one eviction pass run at a time.
-    ///
-    /// Two passes that overlap would both release the same excess.
+    /// Lets one eviction pass run at a time, so that two do not release the same excess.
     passes: tokio::sync::Mutex<()>,
     /// Lets one task change the membership tags at a time, in queue order.
     ///
@@ -403,7 +350,6 @@ struct Inner {
     free_unknown: AtomicBool,
     /// Whether evicted blobs stayed in the store for long at the last pass.
     reclaim_stalled: AtomicBool,
-    /// Whether [`BlobCache::shutdown`] was called.
     shut_down: AtomicBool,
 }
 
@@ -418,28 +364,17 @@ pub struct TempProtection {
     _tag: TempTag,
 }
 
-impl TempProtection {
-    /// Returns the hash of the protected blob.
-    #[must_use]
-    pub fn hash(&self) -> Hash {
-        self.hash
-    }
-}
-
 impl fmt::Debug for TempProtection {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("TempProtection")
-            .field("hash", &self.hash)
-            .finish_non_exhaustive()
+        let mut f = f.debug_struct("TempProtection");
+        f.field("hash", &self.hash).finish_non_exhaustive()
     }
 }
 
 impl Drop for TempProtection {
     fn drop(&mut self) {
-        self.state
-            .lock()
-            .expect("poisoned")
-            .remove_temp_protection(self.hash);
+        let mut state = self.state.lock().expect("poisoned");
+        state.remove_temp_protection(self.hash);
     }
 }
 
@@ -448,8 +383,8 @@ impl BlobCache {
     ///
     /// Turn the store's garbage collection on, or evicted blobs stay. The
     /// entries come from the membership tags in the store, and their order
-    /// from `cache-state` in [`CacheConfig::state_dir`]. Entries without a
-    /// saved use count as the oldest. Call it within a Tokio runtime.
+    /// from `cache-state` in [`CacheConfig::state_dir`]. Call it within a
+    /// Tokio runtime.
     ///
     /// # Errors
     ///
@@ -491,10 +426,8 @@ impl BlobCache {
         }
         info!(entries, saved, "blob cache started");
         let task = n0_future::task::spawn(run(inner.clone()));
-        Ok(Self {
-            inner,
-            task: Arc::new(AbortOnDropHandle::new(task)),
-        })
+        let task = Arc::new(AbortOnDropHandle::new(task));
+        Ok(Self { inner, task })
     }
 
     /// Returns the store.
@@ -509,8 +442,7 @@ impl BlobCache {
     /// keeps it. `group` labels the entry, for example with the site the
     /// blob was served for. A use without a group adds no group to an entry
     /// that has one. Once this returns, the entry's tag is in the store, and
-    /// the protection may go. It also wakes the eviction task, since the
-    /// cache may have grown.
+    /// the protection may go.
     ///
     /// # Errors
     ///
@@ -538,48 +470,38 @@ impl BlobCache {
     /// A blob that eviction released, and that is not deleted yet, can still
     /// be lost. iroh-blobs garbage collection lists the temp tags before the
     /// named tags. A protection taken between the two lists, of a blob whose
-    /// membership tag is already gone, is in neither list, so the blob is
-    /// deleted while it is read. The fix belongs in iroh-blobs, which plans
-    /// to list every temp tag that existed during a run.
+    /// membership tag is already gone, is in neither, so the blob is
+    /// deleted while it is read. The fix belongs in iroh-blobs.
     ///
     /// # Errors
     ///
     /// Returns [`CacheError::Store`] if the store cannot create a temp tag.
     pub async fn temp_protect(&self, hash: Hash) -> Result<TempProtection, CacheError> {
-        let tag = self
-            .inner
-            .store
-            .tags()
+        let tags = self.inner.store.tags();
+        let tag = tags
             .temp_tag(HashAndFormat::raw(hash))
             .await
             .map_err(store_failed)?;
         self.inner.lock().add_temp_protection(hash);
+        let state = self.inner.state.clone();
         Ok(TempProtection {
-            state: self.inner.state.clone(),
+            state,
             hash,
             _tag: tag,
         })
     }
 
-    /// Returns every named tag, with how much of its content is in the store.
-    ///
-    /// The cache's own `cache/` tags are not listed.
+    /// Returns every named tag but the cache's own, with how much of its content is in the store.
     ///
     /// # Errors
     ///
     /// Returns [`CacheError::Store`] if the store cannot list the tags or
     /// their content.
     pub async fn tagged(&self) -> Result<Vec<TaggedUsage>, CacheError> {
-        let list = self.inner.other_tags().await?;
-        let mut usages = Vec::with_capacity(list.len());
-        for (name, content) in list {
-            let local = self
-                .inner
-                .store
-                .remote()
-                .local(content)
-                .await
-                .map_err(store_failed)?;
+        let mut usages = Vec::new();
+        for (name, content) in self.inner.other_tags().await? {
+            let remote = self.inner.store.remote();
+            let local = remote.local(content).await.map_err(store_failed)?;
             usages.push(TaggedUsage {
                 name,
                 content,
@@ -591,9 +513,6 @@ impl BlobCache {
     }
 
     /// Returns every group that has entries, most recently used first.
-    ///
-    /// A group goes once it has no entries, at the latest with the next
-    /// eviction pass.
     #[must_use]
     pub fn groups(&self) -> Vec<GroupUsage> {
         self.inner.lock().group_usages()
@@ -601,11 +520,9 @@ impl BlobCache {
 
     /// Removes `group`: its tags, and the entries in no other group.
     ///
-    /// Returns the bytes the removed entries counted as cached. Garbage
-    /// collection then deletes the blobs, unless another group, a tag or a
-    /// temp protection keeps them. The tags are gone from the store, and the
-    /// saved order of use no longer lists the removed entries, before this
-    /// returns.
+    /// Returns the bytes the removed entries counted as cached. The tags are
+    /// gone from the store, and the saved order no longer lists the removed
+    /// entries, before this returns.
     ///
     /// # Errors
     ///
@@ -626,15 +543,12 @@ impl BlobCache {
 
     /// Removes every entry and group, with their tags.
     ///
-    /// Garbage collection then deletes the blobs, except tagged and
-    /// temp-protected ones. The tags are gone from the store, and the saved
-    /// order of use is empty, before this returns.
+    /// The tags are gone from the store, and the saved order is empty, before
+    /// this returns.
     ///
     /// # Errors
     ///
-    /// Returns [`CacheError::Store`] if the tags cannot be removed, and
-    /// [`CacheError::State`] if the order cannot be saved. The removal is in
-    /// effect in memory then, and done with the next pass or save.
+    /// As for [`Self::forget`].
     pub async fn clear(&self) -> Result<(), CacheError> {
         {
             let _writes = self.inner.tag_writes.lock().await;
@@ -651,9 +565,7 @@ impl BlobCache {
         self.inner.max_bytes.load(Ordering::Relaxed)
     }
 
-    /// Changes the upper bound for cached content.
-    ///
-    /// A smaller bound starts an eviction pass.
+    /// Changes the upper bound for cached content, and starts an eviction pass.
     pub fn set_max_bytes(&self, max_bytes: u64) {
         info!(max_bytes, "blob cache limit changed");
         self.inner.max_bytes.store(max_bytes, Ordering::Relaxed);
@@ -661,8 +573,6 @@ impl BlobCache {
     }
 
     /// Returns the state after the last eviction pass.
-    ///
-    /// Before the first pass, every field but the entries is zero.
     #[must_use]
     pub fn usage(&self) -> Usage {
         self.inner.lock().usage
@@ -676,20 +586,15 @@ impl BlobCache {
 
     /// Counts a read of `bytes` bytes that found all of them in the store.
     ///
-    /// The cache does not see reads, so readers report them. Call it for each
-    /// range read from the store, and [`Self::record_miss`] for each range
-    /// that needed a fetch first. Neither records a use: call
-    /// [`Self::touch`] for that.
+    /// The cache does not see reads, so readers report each range they read
+    /// with this or [`Self::record_miss`]. Neither records a use.
     pub fn record_hit(&self, bytes: u64) {
         let stats = &mut self.inner.lock().stats;
         stats.hits += 1;
         stats.hit_bytes += bytes;
     }
 
-    /// Counts a read of `bytes` bytes that had to fetch some of them.
-    ///
-    /// `bytes` is the whole range read, not only the fetched part. See
-    /// [`Self::record_hit`].
+    /// Counts a read of `bytes` bytes, the whole range, that had to fetch some of them.
     pub fn record_miss(&self, bytes: u64) {
         let stats = &mut self.inner.lock().stats;
         stats.misses += 1;
@@ -698,14 +603,13 @@ impl BlobCache {
 
     /// Runs an eviction pass now and returns the state after it.
     ///
-    /// The pass evicts only if the cached content is above the high water
-    /// mark. Dropping the future leaves the cache consistent.
+    /// The pass evicts only above the high water mark. Dropping the future
+    /// leaves the cache consistent.
     ///
     /// # Errors
     ///
-    /// Returns [`CacheError::Store`] if the store cannot list or change
-    /// tags or report on blobs, and [`CacheError::Disk`] if the store's
-    /// files cannot be measured.
+    /// Returns [`CacheError::Store`] if the store fails, and
+    /// [`CacheError::Disk`] if the store's files cannot be measured.
     pub async fn evict(&self) -> Result<Usage, CacheError> {
         self.inner.pass().await
     }
@@ -731,19 +635,11 @@ impl BlobCache {
     }
 }
 
-/// What a pass found.
-struct Account {
-    usage: Usage,
-    /// Bytes to release to get down to the low water mark, or zero.
-    need: u64,
-}
-
 impl Inner {
     /// Measures the cache and evicts entries if it is too large.
     ///
-    /// Releasing starts above the high water mark and stops at the low water
-    /// mark. Every change to the state happens in one step without an await,
-    /// and tag changes are queued, so the pass can be dropped at any await.
+    /// Every change to the state happens in one step without an await, and
+    /// tag changes are queued, so the pass can be dropped at any await.
     #[tracing::instrument(level = "debug", name = "eviction pass", skip_all)]
     async fn pass(&self) -> Result<Usage, CacheError> {
         let _pass = self.passes.lock().await;
@@ -755,7 +651,12 @@ impl Inner {
                 info!(added, removed, "entries changed to match the cache tags");
             }
         }
-        let roots = self.tag_roots().await?;
+        let roots: HashSet<_> = self
+            .other_tags()
+            .await?
+            .into_iter()
+            .map(|(_, c)| c)
+            .collect();
         // Incomplete tagged content grows as it is fetched, and may name
         // more blobs by then. Their entries must not be evicted as cache.
         let tags_due = {
@@ -772,26 +673,15 @@ impl Inner {
         let disk = disk::measure(self.config.store_dir.clone(), state_file)
             .await
             .map_err(|source| e!(CacheError::Disk, source))?;
-        let account = self.account(&disk, temp_protected);
+        let (usage, need) = self.account(&disk, temp_protected);
         let took = started.elapsed();
-        self.pass_ms.store(
-            u64::try_from(took.as_millis()).unwrap_or(u64::MAX),
-            Ordering::Relaxed,
-        );
-        debug!(
-            cached = account.usage.cached,
-            tagged = account.usage.tagged,
-            temp_protected = account.usage.temp_protected,
-            reclaiming = account.usage.reclaiming,
-            overhead = account.usage.overhead,
-            limit = account.usage.limit,
-            took_ms = took.as_millis(),
-            "measured the cache"
-        );
-        if account.need == 0 {
-            return Ok(account.usage);
+        let took_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
+        self.pass_ms.store(took_ms, Ordering::Relaxed);
+        debug!(?usage, took_ms, "measured the cache");
+        if need == 0 {
+            return Ok(usage);
         }
-        let usage = self.release(account.need, account.usage.limit);
+        let usage = self.release(need, usage.limit);
         self.flush().await?;
         Ok(usage)
     }
@@ -809,8 +699,7 @@ impl Inner {
     /// can be applied twice.
     async fn flush_locked(&self) -> Result<(), CacheError> {
         loop {
-            let op = self.lock().next_op();
-            let Some(op) = op else {
+            let Some(op) = self.lock().next_op() else {
                 return Ok(());
             };
             let tags = self.store.tags();
@@ -824,24 +713,18 @@ impl Inner {
         }
     }
 
-    /// Makes the entries match the membership tags in the store.
-    ///
-    /// Returns the number of entries added and removed.
+    /// Makes the entries match the membership tags, and returns the entries added and removed.
     async fn reconcile(&self) -> Result<(usize, usize), CacheError> {
         let _writes = self.tag_writes.lock().await;
         // No change may be queued or running while the tags are listed.
         self.flush_locked().await?;
-        let mut tags = self
-            .store
-            .tags()
-            .list_prefix(tags::PREFIX)
-            .await
-            .map_err(store_failed)?;
+        let tags = self.store.tags();
+        let mut list = tags.list_prefix(PREFIX).await.map_err(store_failed)?;
         let mut observed = Observed::new();
         let mut foreign = Vec::new();
-        while let Some(tag) = tags.next().await {
+        while let Some(tag) = list.next().await {
             let tag = tag.map_err(store_failed)?;
-            match tags::group_of(&tag.name) {
+            match state::group_of(&tag.name) {
                 Ok(group) => observed.entry(tag.hash).or_default().push(group),
                 Err(()) => foreign.push(tag.name),
             }
@@ -852,30 +735,23 @@ impl Inner {
                 ?name,
                 "deleting a tag under cache/ that the cache did not set"
             );
-            self.store.tags().delete(name).await.map_err(store_failed)?;
+            tags.delete(name).await.map_err(store_failed)?;
         }
         let counts = self.lock().reconcile(observed);
         *self.reconciled.lock().expect("poisoned") = Instant::now();
         Ok(counts)
     }
 
-    /// Returns the content that the store's named tags name, but for the cache's.
-    async fn tag_roots(&self) -> Result<HashSet<HashAndFormat>, CacheError> {
-        let tags = self.other_tags().await?;
-        Ok(tags.into_iter().map(|(_, content)| content).collect())
-    }
-
     /// Returns the store's named tags but the membership tags, with their content.
     ///
-    /// The membership tags sort together, one per entry and group. The two
-    /// ranges around them are listed, so that a pass does not stream every
-    /// membership tag only to skip it.
+    /// The two ranges around the membership tags are listed, so that a pass
+    /// does not stream every membership tag only to skip it.
     async fn other_tags(&self) -> Result<Vec<(Tag, HashAndFormat)>, CacheError> {
         let tags = self.store.tags();
         let mut list = Vec::new();
         for range in [
-            ListOptions::range(..tags::PREFIX),
-            ListOptions::range(tags::PREFIX_END..),
+            ListOptions::range(..PREFIX),
+            ListOptions::range(PREFIX_END..),
         ] {
             let mut range = tags.list_with_opts(range).await.map_err(store_failed)?;
             while let Some(tag) = range.next().await {
@@ -901,18 +777,15 @@ impl Inner {
             BlobStatus::Complete { size } => Some((disk::blob_bytes(size, size), Some(size))),
             BlobStatus::Partial { .. } => {
                 let bitfield = self.store.observe(hash).await.map_err(store_failed)?;
-                Some((
-                    disk::blob_bytes(bitfield.total_bytes(), bitfield.size()),
-                    None,
-                ))
+                let bytes = disk::blob_bytes(bitfield.total_bytes(), bitfield.size());
+                Some((bytes, None))
             }
         })
     }
 
-    /// Measures what the tags keep, and counts what they no longer keep.
+    /// Measures what the tags keep, and counts what they no longer keep as reclaiming.
     ///
     /// Blobs that were complete at the last measure are not asked for again.
-    /// Blobs that left the tagged set and have no entry count as reclaiming.
     async fn measure_tags(&self, roots: HashSet<HashAndFormat>) -> Result<(), CacheError> {
         let mut blobs = HashSet::new();
         let mut complete = true;
@@ -920,37 +793,24 @@ impl Inner {
             blobs.insert(root.hash);
             if root.format == BlobFormat::HashSeq {
                 match self.store.get_bytes(root.hash).await {
-                    Ok(bytes) => {
-                        if let Some(seq) = HashSeq::new(bytes) {
-                            blobs.extend(seq);
-                        }
-                    }
+                    Ok(bytes) => blobs.extend(HashSeq::new(bytes).into_iter().flatten()),
                     // Not in the store yet, so its children are not known.
                     Err(_) => complete = false,
                 }
             }
         }
-        let known: HashMap<Hash, u64> = self
-            .lock()
-            .tagged
-            .hashes
-            .iter()
-            .filter(|(_, (_, complete))| *complete)
-            .map(|(hash, (bytes, _))| (*hash, *bytes))
-            .collect();
+        let known: HashMap<Hash, (u64, bool)> = self.lock().tagged.hashes.clone();
         let mut hashes = HashMap::with_capacity(blobs.len());
         for hash in blobs {
-            if let Some(bytes) = known.get(&hash) {
-                hashes.insert(hash, (*bytes, true));
+            if let Some(&(bytes, true)) = known.get(&hash) {
+                hashes.insert(hash, (bytes, true));
                 continue;
             }
             let measured = self.measure(hash).await?;
             let blob_complete = matches!(measured, Some((_, Some(_))));
             complete &= blob_complete;
-            hashes.insert(
-                hash,
-                (measured.map_or(0, |(bytes, _)| bytes), blob_complete),
-            );
+            let bytes = measured.map_or(0, |(bytes, _)| bytes);
+            hashes.insert(hash, (bytes, blob_complete));
         }
         debug!(
             tags = roots.len(),
@@ -967,19 +827,9 @@ impl Inner {
         let mut state = self.lock();
         let old = std::mem::replace(&mut state.tagged, tagged);
         for (hash, (bytes, _)) in old.hashes {
-            if state.tagged.hashes.contains_key(&hash)
-                || state.entries.contains_key(&hash)
-                || state.temp_protected.contains_key(&hash)
-            {
-                continue;
+            if !state.is_protected(&hash) && !state.entries.contains_key(&hash) {
+                state.reclaiming.insert(hash, Reclaim::new(bytes));
             }
-            state.reclaiming.insert(
-                hash,
-                Reclaim {
-                    bytes,
-                    since: Instant::now(),
-                },
-            );
         }
         Ok(())
     }
@@ -988,9 +838,9 @@ impl Inner {
     ///
     /// A complete blob does not change, so it is measured once. An entry of
     /// a blob that two passes in a row find missing from the store, and not
-    /// temp-protected, is removed, since there is nothing to keep. One pass
-    /// is not enough: a reader touches a blob before its first fetch, and
-    /// its protection can end between the measure and the check.
+    /// temp-protected, is removed. One pass is not enough: a reader touches
+    /// a blob before its first fetch, and its protection can end between the
+    /// measure and the check.
     async fn measure_entries(&self) -> Result<(), CacheError> {
         let unknown: Vec<Hash> = self
             .lock()
@@ -1002,26 +852,20 @@ impl Inner {
         for hash in unknown {
             let measured = self.measure(hash).await?;
             let mut state = self.lock();
+            let protected = state.temp_protected.contains_key(&hash);
+            let Some(entry) = state.entries.get_mut(&hash) else {
+                continue;
+            };
             match measured {
                 Some((bytes, size)) => {
-                    if let Some(entry) = state.entries.get_mut(&hash) {
-                        entry.bytes = bytes;
-                        entry.size = size;
-                        entry.missing = false;
-                    }
+                    (entry.bytes, entry.size, entry.missing) = (bytes, size, false);
                 }
-                None if !state.temp_protected.contains_key(&hash) => {
-                    let Some(entry) = state.entries.get_mut(&hash) else {
-                        continue;
-                    };
-                    if entry.missing {
-                        state.remove_missing(hash);
-                        debug!(%hash, "dropped the entry of a blob not in the store");
-                    } else {
-                        entry.missing = true;
-                    }
+                None if protected => {}
+                None if entry.missing => {
+                    state.remove_missing(hash);
+                    debug!(%hash, "dropped the entry of a blob not in the store");
                 }
-                None => {}
+                None => entry.missing = true,
             }
         }
         Ok(())
@@ -1052,21 +896,18 @@ impl Inner {
 
     /// Stops counting blobs that garbage collection deleted.
     ///
-    /// Warns once if evicted blobs stay in the store for long, which means
-    /// that garbage collection is off or stopped. The store's collection
-    /// loop stops for good at its first error.
+    /// Warns once if evicted blobs stay in the store for long: the store's
+    /// collection loop stops for good at its first error.
     async fn measure_reclaiming(&self) -> Result<(), CacheError> {
         let hashes: Vec<Hash> = self.lock().reclaiming.keys().copied().collect();
         for hash in hashes {
-            let gone = matches!(
-                self.store
-                    .blobs()
-                    .status(hash)
-                    .await
-                    .map_err(store_failed)?,
-                BlobStatus::NotFound
-            );
-            if gone {
+            let status = self
+                .store
+                .blobs()
+                .status(hash)
+                .await
+                .map_err(store_failed)?;
+            if matches!(status, BlobStatus::NotFound) {
                 self.lock().reclaiming.remove(&hash);
             }
         }
@@ -1085,7 +926,10 @@ impl Inner {
     }
 
     /// Counts cached, tagged and reclaiming bytes, and computes the limit.
-    fn account(&self, disk: &Disk, temp_protected: u64) -> Account {
+    ///
+    /// Returns the usage, and the bytes to release to get down to the low
+    /// water mark.
+    fn account(&self, disk: &Disk, temp_protected: u64) -> (Usage, u64) {
         let max_bytes = self.max_bytes.load(Ordering::Relaxed);
         let mut state = self.lock();
         state.drop_unused_groups();
@@ -1097,20 +941,15 @@ impl Inner {
             usage,
             ..
         } = &mut *state;
+        let held = |hash: &Hash| tagged.hashes.contains_key(hash) || protections.contains_key(hash);
         let cached = entries
             .iter()
-            .filter(|(hash, _)| {
-                !tagged.hashes.contains_key(*hash) && !protections.contains_key(*hash)
-            })
+            .filter(|(hash, _)| !held(hash))
             .map(|(_, entry)| entry.bytes)
             .sum();
         let tagged_bytes = tagged.hashes.values().map(|(bytes, _)| bytes).sum();
         // Blobs held again are no longer reclaiming.
-        reclaiming.retain(|hash, _| {
-            !entries.contains_key(hash)
-                && !tagged.hashes.contains_key(hash)
-                && !protections.contains_key(hash)
-        });
+        reclaiming.retain(|hash, _| !entries.contains_key(hash) && !held(hash));
         let reclaiming_bytes = reclaiming.values().map(|reclaim| reclaim.bytes).sum();
         let limit = match &disk.free {
             Some(Ok(free)) => {
@@ -1128,8 +967,7 @@ impl Inner {
             }
             None => max_bytes,
         };
-        let high = share(limit, self.config.high_water);
-        let need = if cached > high {
+        let need = if cached > share(limit, self.config.high_water) {
             cached - share(limit, self.config.low_water)
         } else {
             0
@@ -1143,17 +981,10 @@ impl Inner {
             limit,
             entries: entries.len(),
         };
-        Account {
-            usage: *usage,
-            need,
-        }
+        (*usage, need)
     }
 
-    /// Evicts entries until `need` bytes are released.
-    ///
-    /// Entries used once go first while they take more than
-    /// [`CacheConfig::probation_share`] of `limit`. Then entries go least
-    /// recently used first. Their tags are queued for removal.
+    /// Evicts entries until `need` bytes are released, and queues the removal of their tags.
     fn release(&self, need: u64, limit: u64) -> Usage {
         let candidates = self.lock().candidates();
         // Sorted outside the lock, which every use takes: at 100k entries
@@ -1181,14 +1012,15 @@ impl Inner {
                 debug!(%hash, bytes, "evicted");
             }
         }
+        let usage = state.usage;
         info!(
             released,
             entries = count,
-            cached = state.usage.cached,
-            limit = state.usage.limit,
+            cached = usage.cached,
+            limit = usage.limit,
             "evicted blobs"
         );
-        state.usage
+        usage
     }
 
     /// Saves the order of use, if there is a state directory.
@@ -1227,8 +1059,7 @@ enum Event {
 /// The eviction task: passes, and saves of the order of use.
 ///
 /// A pass runs every [`CacheConfig::eviction_interval`], or one pause after
-/// something wakes the task. [`BlobCache`] aborts the task when its last
-/// clone is dropped.
+/// something wakes the task.
 async fn run(inner: Arc<Inner>) {
     let mut next_pass = tokio::time::Instant::now();
     let first_save = tokio::time::Instant::now() + inner.config.save_interval;
@@ -1282,13 +1113,11 @@ fn share(bytes: u64, share: f64) -> u64 {
     (bytes as f64 * share) as u64
 }
 
-/// Wraps a failure of the store into [`CacheError::Store`].
 #[track_caller]
 fn store_failed(error: impl std::error::Error + Send + Sync + 'static) -> CacheError {
     e!(CacheError::Store, AnyError::from_std(error))
 }
 
-/// Wraps a failure to save the state into [`CacheError::State`].
 #[track_caller]
 fn state_failed(error: impl std::error::Error + Send + Sync + 'static) -> CacheError {
     e!(CacheError::State, AnyError::from_std(error))
