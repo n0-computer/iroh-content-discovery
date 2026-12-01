@@ -690,6 +690,8 @@ pub(crate) fn cache(gateway: &Gateway, headers: &HeaderMap) -> Response {
         ("miss bytes", format_size(stats.miss_bytes)),
         ("evicted", stats.evicted.to_string()),
         ("evicted bytes", format_size(stats.evicted_bytes)),
+        ("passes for the limit", stats.limit_passes.to_string()),
+        ("passes for free disk", stats.disk_passes.to_string()),
         ("refetched", stats.refetched.to_string()),
     ]));
     html.push_str(

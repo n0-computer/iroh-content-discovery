@@ -238,6 +238,10 @@ pub struct Stats {
     pub evicted: u64,
     /// Bytes that the entries in [`Self::evicted`] counted.
     pub evicted_bytes: u64,
+    /// Eviction passes that evicted because the cached content passed the maximum's high water mark.
+    pub limit_passes: u64,
+    /// Eviction passes that evicted because low free disk space lowered the limit.
+    pub disk_passes: u64,
     /// Uses of one of the last 4096 evicted blobs: many mean the limit is too small.
     pub refetched: u64,
 }
@@ -923,11 +927,17 @@ impl Inner {
 
     /// Evicts entries until `need` bytes are released, and queues the removal of their tags.
     fn release(&self, need: u64, limit: u64) -> Usage {
+        let for_disk = limit < self.max_bytes.load(Ordering::Relaxed);
         let candidates = self.lock().candidates();
         // Sorted outside the lock, which every use takes: at 100k entries
         // the sort takes about 16 ms.
         let order = candidates.into_order(share(limit, self.config.probation_share));
         let mut state = self.lock();
+        if for_disk {
+            state.stats.disk_passes += 1;
+        } else {
+            state.stats.limit_passes += 1;
+        }
         let mut released = 0;
         let mut count = 0usize;
         for candidate in order {
@@ -955,6 +965,7 @@ impl Inner {
             entries = count,
             cached = usage.cached,
             limit = usage.limit,
+            for_disk,
             "evicted blobs"
         );
         usage

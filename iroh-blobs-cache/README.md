@@ -75,8 +75,9 @@ frees nothing. Garbage collection deletes everything that nothing keeps.
   `cache-state` every `save_interval` and on `shutdown`. An entry without a
   saved use, most likely added after the last save, gets the time of that
   save (or of the start, without a file) as its last use, on probation.
-- `stats()` counts hits, misses, evictions, and refetches of the last 4096
-  evicted blobs. Readers report hits and misses.
+- `stats()` counts hits, misses, evictions, refetches of the last 4096
+  evicted blobs, and eviction passes by cause: the limit, or low free disk
+  space. Readers report hits and misses.
 
 ## License
 
