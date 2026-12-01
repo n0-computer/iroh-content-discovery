@@ -565,7 +565,8 @@ async fn tags_set_while_the_cache_was_closed_become_entries() {
 
     let cache = open(dir.path(), config(64 * MIB)).await;
     let names: Vec<String> = cache.groups().into_iter().map(|group| group.name).collect();
-    assert_eq!(names, ["test", "new"]);
+    // The new tag has no saved use, and gets the time of the save.
+    assert_eq!(names, ["new", "test"]);
     assert_eq!(cache.evict().await.unwrap().entries, 2);
     wait_gone(&cache, dropped).await;
     assert!(has(&cache, kept).await);

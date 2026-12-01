@@ -389,15 +389,17 @@ impl BlobCache {
             shut_down: AtomicBool::new(false),
         });
         let (entries, _) = inner.reconcile().await?;
-        let mut saved = 0;
-        if let Some(snapshot) = inner.snapshot.clone() {
-            let uses = tokio::task::spawn_blocking(move || snapshot.load())
+        let (uses, saved_at) = match inner.snapshot.clone() {
+            Some(snapshot) => tokio::task::spawn_blocking(move || snapshot.load())
                 .await
-                .unwrap_or_default();
-            saved = uses.len();
-            inner.lock().seed_uses(&uses);
-        }
-        info!(entries, saved, "blob cache started");
+                .unwrap_or_default(),
+            None => Default::default(),
+        };
+        // An entry without a saved use was most likely added after the last
+        // save, so it is new rather than old.
+        let unknown_ms = saved_at.map_or_else(state::now_ms, state::time_ms);
+        inner.lock().seed_uses(&uses, unknown_ms);
+        info!(entries, saved = uses.len(), "blob cache started");
         let task = n0_future::task::spawn(run(inner.clone()));
         let task = Arc::new(AbortOnDropHandle::new(task));
         Ok(Self { inner, task })
