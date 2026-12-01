@@ -61,7 +61,9 @@ frees nothing. Garbage collection deletes everything that nothing keeps.
   between the two lists, of a blob whose membership tag is already gone,
   does not keep it. The fix belongs in iroh-blobs.
 - The cached bytes are what the store reports for the entries: the bytes
-  present, and the outboard. Tagged content, including the children of hash
+  present, and the outboard. Each entry counts at least 4 KiB
+  (`min_entry_bytes`): small blobs live in `blobs.db` with their tags, at
+  about 3 KiB each, and that file never shrinks. Tagged content, including the children of hash
   sequence tags, is measured too, and not counted. With `store_dir`,
   `blobs.db` counts as overhead, and the limit keeps `min_free_bytes` of the
   disk free.
