@@ -119,7 +119,7 @@ pub(crate) struct Entry {
     ///
     /// Zero for an entry that only its tag told the cache about.
     pub(crate) last_used_ms: u64,
-    /// Number of uses, up to 255.
+    /// Number of uses at least the use gap apart, up to 255.
     pub(crate) uses: u8,
     /// Bytes that evicting the entry frees, as the last pass measured them.
     pub(crate) bytes: u64,
@@ -276,6 +276,8 @@ pub(crate) struct State {
     ops: VecDeque<TagOp>,
     /// The time of the last use, which every use moves forward.
     clock_ms: u64,
+    /// [`crate::CacheConfig::use_gap`] in milliseconds.
+    use_gap_ms: u64,
     /// The state after the last pass, kept up to date by removals.
     pub(crate) usage: Usage,
     pub(crate) stats: Stats,
@@ -283,9 +285,10 @@ pub(crate) struct State {
 }
 
 impl State {
-    pub(crate) fn new(prefix: Prefix) -> Self {
+    pub(crate) fn new(prefix: Prefix, use_gap: Duration) -> Self {
         Self {
             prefix,
+            use_gap_ms: u64::try_from(use_gap.as_millis()).unwrap_or(u64::MAX),
             ..Self::default()
         }
     }
@@ -316,8 +319,10 @@ impl State {
         match self.entries.entry(hash) {
             hash_map::Entry::Occupied(mut occupied) => {
                 let entry = occupied.get_mut();
+                if now.saturating_sub(entry.last_used_ms) >= self.use_gap_ms {
+                    entry.uses = entry.uses.saturating_add(1);
+                }
                 entry.last_used_ms = now;
-                entry.uses = entry.uses.saturating_add(1);
                 if group.is_none() {
                     return;
                 }
@@ -628,6 +633,18 @@ mod tests {
         state.touch(hash(1), None);
         assert_eq!(state.entries[&hash(1)].groups.len(), 2);
         assert!(drain_ops(&mut state).is_empty());
+    }
+
+    #[test]
+    fn uses_within_the_gap_count_once() {
+        let mut state = State::new(Prefix::default(), Duration::from_secs(60));
+        for _ in 0..40 {
+            state.touch(hash(1), None);
+        }
+        assert_eq!(state.entries[&hash(1)].uses, 1);
+        state.entries.get_mut(&hash(1)).unwrap().last_used_ms -= 60_000;
+        state.touch(hash(1), None);
+        assert_eq!(state.entries[&hash(1)].uses, 2);
     }
 
     #[test]
