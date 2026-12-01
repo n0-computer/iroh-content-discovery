@@ -48,7 +48,7 @@ frees nothing. Garbage collection deletes everything that nothing keeps.
 - Tag changes are queued with the change to the entries, under one lock and
   without an await, and applied in order. A dropped future leaves them
   queued for the next pass.
-- Above 90% of the limit, entries go until the cached bytes are at 70%.
+- Above 95% of the limit, entries go until the cached bytes are at 85%.
   Entries used once go first while they take more than 10% of the limit
   (`probation_share`), as in SLRU and S3-FIFO. Then the least recently used
   go. One visit to a large site thus does not push out what is used again.

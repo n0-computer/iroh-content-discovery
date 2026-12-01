@@ -42,6 +42,9 @@ fn config(max_bytes: u64) -> CacheConfig {
     config.eviction_interval = Duration::from_secs(3600);
     // Tests use blobs again at once, and expect each use to count.
     config.use_gap = Duration::ZERO;
+    // The sizes in the tests are chosen for these watermarks.
+    config.high_water = 0.9;
+    config.low_water = 0.7;
     config
 }
 

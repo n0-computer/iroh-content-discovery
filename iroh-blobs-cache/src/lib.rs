@@ -125,7 +125,7 @@ impl CacheConfig {
     /// Returns a configuration with a limit of `max_bytes`.
     ///
     /// The other fields have defaults: 4 KiB at least per entry, 1 GiB kept
-    /// free, eviction from 90% down to 70%, 10% of the limit for entries used
+    /// free, eviction from 95% down to 85%, 10% of the limit for entries used
     /// once, a minute between uses that count, an eviction pass every 10
     /// seconds, a save every 5 minutes, no directories, and the tag prefix
     /// `cache/`.
@@ -135,8 +135,10 @@ impl CacheConfig {
             max_bytes,
             min_entry_bytes: 4 * 1024,
             min_free_bytes: 1024 * 1024 * 1024,
-            high_water: 0.9,
-            low_water: 0.7,
+            // Bytes that wait for garbage collection do not count as cached,
+            // so the gap needs no room for them.
+            high_water: 0.95,
+            low_water: 0.85,
             probation_share: 0.1,
             use_gap: Duration::from_secs(60),
             eviction_interval: Duration::from_secs(10),
