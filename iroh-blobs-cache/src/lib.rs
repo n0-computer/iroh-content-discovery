@@ -89,6 +89,8 @@ pub struct CacheConfig {
     /// Small blobs take more of the disk than their size: the store keeps
     /// them in its database, with their tags, and the database never shrinks.
     pub min_entry_bytes: u64,
+    /// Largest share of the limit that one blob may take, see [`BlobCache::admits`].
+    pub max_entry_share: f64,
     /// Disk space to leave free, if [`Self::store_dir`] is set.
     pub min_free_bytes: u64,
     /// Share of the limit above which eviction starts.
@@ -124,16 +126,18 @@ pub struct CacheConfig {
 impl CacheConfig {
     /// Returns a configuration with a limit of `max_bytes`.
     ///
-    /// The other fields have defaults: 4 KiB at least per entry, 1 GiB kept
-    /// free, eviction from 95% down to 85%, 10% of the limit for entries used
-    /// once, a minute between uses that count, an eviction pass every 10
-    /// seconds, a save every 5 minutes, no directories, and the tag prefix
-    /// `cache/`.
+    /// The other fields have defaults: 4 KiB at least and an eighth of the
+    /// limit at most per entry, 1 GiB kept free, eviction from 95% down to
+    /// 85%, 10% of the limit for entries used once, a minute between uses
+    /// that count, an eviction pass every 10 seconds, a save every 5 minutes,
+    /// no directories, and the tag prefix `cache/`.
     #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         Self {
             max_bytes,
             min_entry_bytes: 4 * 1024,
+            // As Chromium's HTTP cache.
+            max_entry_share: 0.125,
             min_free_bytes: 1024 * 1024 * 1024,
             // Bytes that wait for garbage collection do not count as cached,
             // so the gap needs no room for them.
@@ -186,6 +190,8 @@ impl CacheConfig {
             "watermarks must satisfy 0 < low_water <= high_water <= 1"
         } else if !(0.0..=1.0).contains(&self.probation_share) {
             "probation_share must be between 0 and 1"
+        } else if !(0.0..=1.0).contains(&self.max_entry_share) {
+            "max_entry_share must be between 0 and 1"
         } else if self.eviction_interval.is_zero() || self.save_interval.is_zero() {
             "intervals must not be zero"
         } else if let Some(prefix) = Prefix::new(&self.tag_prefix) {
@@ -352,6 +358,8 @@ struct Inner {
     pass_ms: AtomicU64,
     /// Whether the last pass could not read the free disk space.
     free_unknown: AtomicBool,
+    /// Whether the last pass found less than half of the minimum free on disk.
+    disk_low: AtomicBool,
     /// Whether evicted blobs stayed in the store for long at the last pass.
     reclaim_stalled: AtomicBool,
     shut_down: AtomicBool,
@@ -391,6 +399,7 @@ impl BlobCache {
             reconciled: Mutex::new(Instant::now()),
             pass_ms: AtomicU64::new(0),
             free_unknown: AtomicBool::new(false),
+            disk_low: AtomicBool::new(false),
             reclaim_stalled: AtomicBool::new(false),
             shut_down: AtomicBool::new(false),
         });
@@ -506,6 +515,20 @@ impl BlobCache {
             self.inner.flush_locked().await?;
         }
         self.inner.save().await
+    }
+
+    /// Returns whether to cache a blob of `size` bytes that is about to be read.
+    ///
+    /// Returns `false` for a blob larger than [`CacheConfig::max_entry_share`]
+    /// of the limit, which would push out too much else, and while the last
+    /// pass found less than half of [`CacheConfig::min_free_bytes`] free on
+    /// disk. The cache does not enforce it: a reader that gets `false` keeps
+    /// the blob with a temp tag only, without [`Self::touch`], so that it goes
+    /// with the next garbage collection.
+    #[must_use]
+    pub fn admits(&self, size: u64) -> bool {
+        size <= share(self.max_bytes(), self.inner.config.max_entry_share)
+            && !self.inner.disk_low.load(Ordering::Relaxed)
     }
 
     /// Returns the upper bound for cached content.
@@ -896,12 +919,24 @@ impl Inner {
         let limit = match &disk.free {
             Some(Ok(free)) => {
                 self.free_unknown.store(false, Ordering::Relaxed);
+                // A stop below the floor of the limit, as `bstop` below
+                // `bcull` in cachefilesd: a fast download can fill the disk
+                // before the next pass and garbage collection free it.
+                let low = *free < self.config.min_free_bytes / 2;
+                if self.disk_low.swap(low, Ordering::Relaxed) != low {
+                    if low {
+                        warn!(free, "little free disk space; admitting no new blobs");
+                    } else {
+                        info!(free, "enough free disk space again; admitting new blobs");
+                    }
+                }
                 // The cache may use what is free above the minimum, what it
                 // uses now, and what garbage collection is about to free.
                 let room = free.saturating_sub(self.config.min_free_bytes);
                 max_bytes.min(cached + reclaiming_bytes + room)
             }
             Some(Err(error)) => {
+                self.disk_low.store(false, Ordering::Relaxed);
                 if !self.free_unknown.swap(true, Ordering::Relaxed) {
                     warn!(%error, "cannot read the free disk space; only the maximum limits the cache");
                 }
