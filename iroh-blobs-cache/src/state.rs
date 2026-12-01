@@ -117,7 +117,7 @@ pub(crate) struct Membership {
 pub(crate) struct Entry {
     /// Last use in any group, in milliseconds since the Unix epoch.
     ///
-    /// Zero for an entry that only its tag told the cache about.
+    /// Zero for an entry that only its tag told the cache about, after the start.
     pub(crate) last_used_ms: u64,
     /// Number of uses at least the use gap apart, up to 255.
     pub(crate) uses: u8,
@@ -533,14 +533,15 @@ impl State {
     }
 
     /// Gives entries not used since the start their saved last use and use count.
-    pub(crate) fn seed_uses(&mut self, saved: &HashMap<Hash, (u64, u8)>) {
+    ///
+    /// Entries without a saved use get `unknown_ms` as their last use, and
+    /// stay on probation.
+    pub(crate) fn seed_uses(&mut self, saved: &HashMap<Hash, (u64, u8)>, unknown_ms: u64) {
         for (hash, entry) in &mut self.entries {
-            let Some(&(last_used_ms, uses)) = saved.get(hash) else {
-                continue;
-            };
             if entry.last_used_ms != 0 {
                 continue;
             }
+            let (last_used_ms, uses) = saved.get(hash).copied().unwrap_or((unknown_ms, 1));
             entry.last_used_ms = last_used_ms;
             entry.uses = entry.uses.max(uses);
             // The use per group is not saved. The last use of all is the
@@ -571,9 +572,13 @@ impl State {
 }
 
 /// Returns the time in milliseconds since the Unix epoch.
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
+pub(crate) fn now_ms() -> u64 {
+    time_ms(SystemTime::now())
+}
+
+/// Returns `time` in milliseconds since the Unix epoch.
+pub(crate) fn time_ms(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
         .map(|duration| u64::try_from(duration.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or_default()
 }
@@ -685,7 +690,7 @@ mod tests {
         let observed = Observed::from([(hash(1), vec![Some("a".into())]), (hash(2), vec![None])]);
         state.reconcile(observed);
         state.touch(hash(2), None);
-        state.seed_uses(&HashMap::from([(hash(1), (5, 3)), (hash(2), (7, 9))]));
+        state.seed_uses(&HashMap::from([(hash(1), (5, 3)), (hash(2), (7, 9))]), 1);
         let one = &state.entries[&hash(1)];
         assert_eq!(
             (one.last_used_ms, one.uses, one.groups[0].last_used_ms),
@@ -693,6 +698,15 @@ mod tests {
         );
         // Used since the start: the newer use stays.
         assert_ne!(state.entries[&hash(2)].last_used_ms, 7);
+    }
+
+    #[test]
+    fn entries_without_a_saved_use_get_the_time_of_the_save() {
+        let mut state = State::default();
+        state.reconcile(Observed::from([(hash(1), vec![None])]));
+        state.seed_uses(&HashMap::new(), 9);
+        let entry = &state.entries[&hash(1)];
+        assert_eq!((entry.last_used_ms, entry.uses), (9, 1));
     }
 
     #[test]

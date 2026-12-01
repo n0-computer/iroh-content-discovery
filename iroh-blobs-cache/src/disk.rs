@@ -12,6 +12,7 @@ use std::{
     io::{self, Write},
     path::{Path, PathBuf},
     sync::Mutex,
+    time::SystemTime,
 };
 
 use iroh_blobs::Hash;
@@ -102,9 +103,12 @@ impl Snapshot {
     }
 
     /// Reads the saved uses, or none if the file is missing or unreadable. This blocks.
-    pub(crate) fn load(&self) -> Uses {
+    ///
+    /// Also returns the time of the save, if the file is there.
+    pub(crate) fn load(&self) -> (Uses, Option<SystemTime>) {
         let path = self.path();
-        match std::fs::read(&path) {
+        let saved_at = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        let uses = match std::fs::read(&path) {
             Ok(bytes) => decode(&bytes).unwrap_or_else(|| {
                 warn!(path = %path.display(), "ignoring an unreadable cache state");
                 Uses::new()
@@ -114,7 +118,8 @@ impl Snapshot {
                 warn!(%error, path = %path.display(), "cannot read the cache state");
                 Uses::new()
             }
-        }
+        };
+        (uses, saved_at)
     }
 
     /// Writes the uses in `state` to a new file, syncs it, and renames it over the old one.

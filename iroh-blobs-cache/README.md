@@ -72,8 +72,9 @@ frees nothing. Garbage collection deletes everything that nothing keeps.
   bytes count as reclaiming until the store no longer has them. A warning
   comes if they stay for 10 minutes: then garbage collection is off.
 - With `state_dir`, the last use and use count of each entry are saved to
-  `cache-state` every `save_interval` and on `shutdown`. Without it, or if
-  the file is lost, entries without a saved use count as the oldest.
+  `cache-state` every `save_interval` and on `shutdown`. An entry without a
+  saved use, most likely added after the last save, gets the time of that
+  save (or of the start, without a file) as its last use, on probation.
 - `stats()` counts hits, misses, evictions, and refetches of the last 4096
   evicted blobs. Readers report hits and misses.
 
