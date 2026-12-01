@@ -56,7 +56,10 @@ frees nothing. Garbage collection deletes everything that nothing keeps.
   range requests of one read count once.
 - Readers keep a blob with a temp tag while they fetch and read it. A
   download fetched under one and never touched is not counted, and goes
-  with the next garbage collection after the temp tag. iroh-blobs garbage
+  with the next garbage collection after the temp tag. `admits(size)` tells
+  a reader not to touch a blob larger than an eighth of the limit
+  (`max_entry_share`, as in Chromium), or anything while less than half of
+  `min_free_bytes` is free on disk (as `bstop` in cachefilesd). iroh-blobs garbage
   collection lists the temp tags before the named tags. A temp tag taken
   between the two lists, of a blob whose membership tag is already gone,
   does not keep it. The fix belongs in iroh-blobs.
