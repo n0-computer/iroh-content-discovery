@@ -1025,6 +1025,39 @@ fn with_charset(mime: String, prefix: &[u8]) -> String {
     format!("{mime}; charset={charset}")
 }
 
+/// Returns whether a request with `headers` is a navigation that saves a response of type `mime`.
+///
+/// Browsers send `Sec-Fetch-Dest: empty` on the navigation of a link with
+/// a `download` attribute. They save the response of any other navigation
+/// whose type they do not show.
+fn is_download(headers: &HeaderMap, mime: &str) -> bool {
+    let value = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    if value("sec-fetch-mode") != Some("navigate") {
+        return false;
+    }
+    match value("sec-fetch-dest") {
+        Some("empty") => true,
+        Some("document") => !is_shown(mime),
+        _ => false,
+    }
+}
+
+/// Returns whether browsers show a response of type `mime`, rather than save it.
+///
+/// Browsers save types they do not know, so this lists the ones they show.
+fn is_shown(mime: &str) -> bool {
+    let essence = mime.split(';').next().unwrap_or_default();
+    let essence = essence.trim().to_ascii_lowercase();
+    let Some((kind, subtype)) = essence.split_once('/') else {
+        return false;
+    };
+    matches!(kind, "text" | "image" | "audio" | "video")
+        || subtype.ends_with("+xml")
+        || subtype.ends_with("+json")
+        || (kind == "application"
+            && matches!(subtype, "pdf" | "json" | "xml" | "wasm" | "javascript"))
+}
+
 /// Returns whether the query string sets `name`, as `?name` or `?name=...`.
 fn has_flag(query: Option<&str>, name: &str) -> bool {
     query.is_some_and(|query| {
@@ -1587,7 +1620,11 @@ fn html_escape(value: &str) -> String {
     out
 }
 
-/// Serves `hash`, a file of `root_hash`, or as a download named `download`, which is not cached.
+/// Serves `hash`, a file of `root_hash`, or as a download named `download`.
+///
+/// Downloads are not cached, and neither are navigations that browsers
+/// save, nor blobs that the cache does not admit, unless the site is saved
+/// offline. Garbage collection deletes what they fetched.
 async fn serve_blob(
     gateway: &Gateway,
     root: &Root,
@@ -1601,8 +1638,16 @@ async fn serve_blob(
         method, headers, ..
     } = incoming;
     let caching = root.caching;
-    // A download is not a use of the site.
-    let group = download.is_none().then(|| root.group.clone());
+    // A download is not a use of the site. Decided before the first read,
+    // which touches the blob before it fetches anything.
+    let mut group =
+        (download.is_none() && !is_download(headers, &source.mime)).then(|| root.group.clone());
+    if let (Some(name), Some(local)) = (&group, &gateway.0.local)
+        && !local.caches(name, source.size).await
+    {
+        debug!(%hash, size = source.size, "not caching a blob the cache does not admit");
+        group = None;
+    }
     let etag = format!("\"{}\"", z32::encode(hash.as_bytes()));
     let builder = Response::builder()
         .header(header::CONTENT_TYPE, &source.mime)
@@ -2108,6 +2153,27 @@ pub async fn open_cache(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn navigations_to_types_browsers_save_are_downloads() {
+        let headers = |dest: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("sec-fetch-mode", HeaderValue::from_static("navigate"));
+            headers.insert("sec-fetch-dest", HeaderValue::from_str(dest).unwrap());
+            headers
+        };
+        let page = headers("document");
+        assert!(is_download(&page, "application/zip"));
+        assert!(is_download(&page, "application/octet-stream"));
+        assert!(!is_download(&page, "text/html; charset=utf-8"));
+        assert!(!is_download(&page, "image/svg+xml"));
+        assert!(!is_download(&page, "application/pdf"));
+        // A link with a `download` attribute saves any type.
+        assert!(is_download(&headers("empty"), "image/png"));
+        // A script's fetch, or a request without the headers, is no download.
+        assert!(!is_download(&headers("script"), "application/octet-stream"));
+        assert!(!is_download(&HeaderMap::new(), "application/zip"));
+    }
 
     #[tokio::test]
     async fn collection_limits_cover_root_and_names() {
