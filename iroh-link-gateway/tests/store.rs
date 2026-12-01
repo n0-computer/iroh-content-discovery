@@ -217,10 +217,10 @@ async fn saving_a_site_does_not_evict_cached_content() {
         let cache = cache(dir.path(), SMALL_LIMIT).await;
         let gateway = Gateway::with_cache(provider.client().await, None, cache.clone());
         let base = serve(gateway.clone()).await;
-        // Fill most of the cache, below its high water mark.
+        // Fill part of the cache with blobs it admits, below an eighth of it.
         let mut cached = Vec::new();
         for seed in 0..4 {
-            let hash = provider.add(data(seed, 200 * 1024)).await;
+            let hash = provider.add(data(seed, 100 * 1024)).await;
             cached.push(hash);
             let hash = z32::encode(hash.as_bytes());
             get(&format!("{base}/blake3/{hash}?{}", provider.hint())).await;

@@ -1,8 +1,9 @@
 //! The gateway's cache: an iroh-blobs store behind the gateway.
 //!
 //! Reads fetch the chunks the store lacks into it, and serve from it. Every
-//! blob served for a site is touched in the site's group. Downloads are not:
-//! garbage collection deletes them after the response.
+//! blob served for a site is touched in the site's group. Downloads and
+//! blobs the cache does not admit are not: garbage collection deletes them
+//! after the response.
 
 use std::{ops::Range, sync::Arc};
 
@@ -71,6 +72,21 @@ impl Local {
         if let Err(error) = self.cache.touch(hash, group).await {
             warn!(%error, %hash, ?group, "cannot record a use in the cache");
         }
+    }
+
+    /// Returns whether to cache a blob of `size` bytes that is read for the site `group`.
+    ///
+    /// Blobs that the cache does not admit, such as large ones, are cached
+    /// only for a site saved offline.
+    pub(crate) async fn caches(&self, group: &str, size: u64) -> bool {
+        if self.cache.admits(size) {
+            return true;
+        }
+        let Ok(site) = group.parse::<Site>() else {
+            return false;
+        };
+        let offline = self.store().tags().get(offline_tag(&site)).await;
+        matches!(offline, Ok(Some(_)))
     }
 
     /// Returns the verified size of `hash` if the store can prove it.
@@ -202,7 +218,8 @@ impl Local {
     /// The first window is in the store before this returns, so a request
     /// that cannot get it fails with a status instead of a body that stops
     /// short. Later windows are fetched while the body streams. A read
-    /// records a use in the site `group`, a download (`None`) does not.
+    /// records a use in the site `group` before its first fetch. A read that
+    /// is not cached, such as a download, has no group.
     pub(crate) async fn read(
         self,
         gateway: Gateway,

@@ -273,8 +273,16 @@ default 1024, on the command line) adds an iroh-blobs store, bounded by
 - The newest verified Pkarr record of each name is stored under
   `pkarr/<key>`, and used when a lookup fails or finds an older one.
 - Every blob served for a site is cached in the site's group, its host
-  label (`<z32>.blake3` or `<z32>.pkarr`). `?download` responses are not
-  cached: garbage collection deletes what they fetched.
+  label (`<z32>.blake3` or `<z32>.pkarr`). Some are not, and garbage
+  collection deletes what they fetched:
+  - `?download` responses.
+  - Navigations that the browser saves: `Sec-Fetch-Mode: navigate` with
+    `Sec-Fetch-Dest: empty` (a link with a `download` attribute), or with
+    `Sec-Fetch-Dest: document` and a type that browsers do not show, such
+    as an archive or `application/octet-stream`.
+  - Blobs larger than an eighth of the limit, and every blob while the
+    disk is nearly full (`BlobCache::admits`), unless the site is
+    available offline.
 - `http://localhost:<port>/debug/cache` shows the cache's usage, counters,
   and sites. It answers only when opened directly, not to a page.
 
