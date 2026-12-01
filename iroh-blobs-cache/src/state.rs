@@ -121,7 +121,7 @@ pub(crate) struct Entry {
     pub(crate) last_used_ms: u64,
     /// Number of uses at least the use gap apart, up to 255.
     pub(crate) uses: u8,
-    /// Bytes that evicting the entry frees, as the last pass measured them.
+    /// Bytes that evicting the entry frees, as the last pass measured them, at least the minimum.
     pub(crate) bytes: u64,
     /// Size of the blob once it is complete, after which it does not change.
     pub(crate) size: Option<u64>,

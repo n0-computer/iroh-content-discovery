@@ -84,6 +84,11 @@ const RECLAIM_STALL: Duration = Duration::from_secs(600);
 pub struct CacheConfig {
     /// Upper bound for cached content. Tagged content and overhead do not count.
     pub max_bytes: u64,
+    /// Bytes each entry counts at least, for its records in the store's database.
+    ///
+    /// Small blobs take more of the disk than their size: the store keeps
+    /// them in its database, with their tags, and the database never shrinks.
+    pub min_entry_bytes: u64,
     /// Disk space to leave free, if [`Self::store_dir`] is set.
     pub min_free_bytes: u64,
     /// Share of the limit above which eviction starts.
@@ -119,14 +124,16 @@ pub struct CacheConfig {
 impl CacheConfig {
     /// Returns a configuration with a limit of `max_bytes`.
     ///
-    /// The other fields have defaults: 1 GiB kept free, eviction from 90%
-    /// down to 70%, 10% of the limit for entries used once, a minute between
-    /// uses that count, an eviction pass every 10 seconds, a save every 5
-    /// minutes, no directories, and the tag prefix `cache/`.
+    /// The other fields have defaults: 4 KiB at least per entry, 1 GiB kept
+    /// free, eviction from 90% down to 70%, 10% of the limit for entries used
+    /// once, a minute between uses that count, an eviction pass every 10
+    /// seconds, a save every 5 minutes, no directories, and the tag prefix
+    /// `cache/`.
     #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         Self {
             max_bytes,
+            min_entry_bytes: 4 * 1024,
             min_free_bytes: 1024 * 1024 * 1024,
             high_water: 0.9,
             low_water: 0.7,
@@ -811,6 +818,7 @@ impl Inner {
             };
             match measured {
                 Some((bytes, size)) => {
+                    let bytes = bytes.max(self.config.min_entry_bytes);
                     (entry.bytes, entry.size, entry.missing) = (bytes, size, false);
                 }
                 None if protected => {}
