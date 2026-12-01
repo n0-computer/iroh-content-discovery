@@ -52,6 +52,8 @@ frees nothing. Garbage collection deletes everything that nothing keeps.
   Entries used once go first while they take more than 10% of the limit
   (`probation_share`), as in SLRU and S3-FIFO. Then the least recently used
   go. One visit to a large site thus does not push out what is used again.
+  A use counts only a minute (`use_gap`) after the last one, so that the
+  range requests of one read count once.
 - Readers keep a blob with a temp tag while they fetch and read it. A
   download fetched under one and never touched is not counted, and goes
   with the next garbage collection after the temp tag. iroh-blobs garbage

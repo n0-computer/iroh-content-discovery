@@ -95,6 +95,11 @@ pub struct CacheConfig {
     /// Zero makes them always go first. One makes eviction least recently
     /// used first, without regard to the number of uses.
     pub probation_share: f64,
+    /// Shortest time since the last use for a use to count as another one.
+    ///
+    /// A video read in many range requests then counts as one use, and stays
+    /// on probation.
+    pub use_gap: Duration,
     /// Interval of eviction passes, longer if passes take more than a tenth of the time.
     pub eviction_interval: Duration,
     /// How often the order of use is saved, if [`Self::state_dir`] is set.
@@ -115,9 +120,9 @@ impl CacheConfig {
     /// Returns a configuration with a limit of `max_bytes`.
     ///
     /// The other fields have defaults: 1 GiB kept free, eviction from 90%
-    /// down to 70%, 10% of the limit for entries used once, an eviction pass
-    /// every 10 seconds, a save every 5 minutes, no directories, and the tag
-    /// prefix `cache/`.
+    /// down to 70%, 10% of the limit for entries used once, a minute between
+    /// uses that count, an eviction pass every 10 seconds, a save every 5
+    /// minutes, no directories, and the tag prefix `cache/`.
     #[must_use]
     pub fn new(max_bytes: u64) -> Self {
         Self {
@@ -126,6 +131,7 @@ impl CacheConfig {
             high_water: 0.9,
             low_water: 0.7,
             probation_share: 0.1,
+            use_gap: Duration::from_secs(60),
             eviction_interval: Duration::from_secs(10),
             save_interval: Duration::from_secs(300),
             store_dir: None,
@@ -358,11 +364,12 @@ impl BlobCache {
             .state_dir
             .clone()
             .map(|dir| Arc::new(Snapshot::new(dir)));
+        let state = State::new(prefix.clone(), config.use_gap);
         let inner = Arc::new(Inner {
             store: store.into(),
             max_bytes: AtomicU64::new(config.max_bytes),
             config,
-            state: Arc::new(Mutex::new(State::new(prefix.clone()))),
+            state: Arc::new(Mutex::new(state)),
             prefix,
             snapshot,
             wake: Notify::new(),

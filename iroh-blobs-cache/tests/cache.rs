@@ -40,6 +40,8 @@ fn config(max_bytes: u64) -> CacheConfig {
     let mut config = CacheConfig::new(max_bytes).with_min_free_bytes(0);
     // Passes only when a test asks for one.
     config.eviction_interval = Duration::from_secs(3600);
+    // Tests use blobs again at once, and expect each use to count.
+    config.use_gap = Duration::ZERO;
     config
 }
 
