@@ -12,7 +12,7 @@ use std::{
 use clap::Parser;
 use data_encoding::HEXLOWER_PERMISSIVE;
 use iroh::endpoint::presets;
-use iroh_link_gateway::{Gateway, validate_listen_addr};
+use iroh_link_gateway::{Gateway, PkarrRelays, validate_listen_addr};
 use iroh_mainline_endpoint_discovery::{
     AddrIndex, AddrIndexBuilder, Resolver, decode_signed_packet, encode_signed_packet,
 };
@@ -42,6 +42,13 @@ struct Args {
     /// Local Mainline UDP port; zero selects an available port.
     #[arg(long, default_value_t = 0)]
     dht_port: u16,
+    /// HTTP Pkarr relay to ask together with Mainline. The option can repeat.
+    ///
+    /// For example `https://relay.pkarr.org`. A relay learns each key that the
+    /// gateway looks up. Packets from a relay must verify like those from
+    /// Mainline.
+    #[arg(long = "pkarr-relay", env = "IROH_PKARR_RELAYS", value_delimiter = ',')]
+    pkarr_relays: Vec<String>,
 }
 
 impl Args {
@@ -79,11 +86,14 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     let endpoint = iroh::Endpoint::bind(presets::N0).await?;
     let dht = Dht::builder().port(args.dht_port).build()?;
+    let relays = (!args.pkarr_relays.is_empty())
+        .then(|| PkarrRelays::new(&args.pkarr_relays))
+        .transpose()?;
     if let Some(runtime) = &runtime {
         runtime.ready()?;
     }
     let result = tokio::select! {
-        result = serve(args, listener, endpoint.clone(), dht) => result,
+        result = serve(args, listener, endpoint.clone(), dht, relays) => result,
         _ = shutdown(runtime.as_ref()) => Ok(()),
     };
     endpoint.close().await;
@@ -120,6 +130,7 @@ async fn serve(
     listener: tokio::net::TcpListener,
     endpoint: iroh::Endpoint,
     dht: Dht,
+    relays: Option<PkarrRelays>,
 ) -> Result<()> {
     let mut builder = args.index(dht.clone());
     if let Some(item) = args.state_dir.as_deref().and_then(load_index_list) {
@@ -143,7 +154,10 @@ async fn serve(
         warn!(%error, "cannot store the signed index list");
     }
     let resolver = Resolver::new(dht, index);
-    let gateway = Gateway::new(endpoint, resolver);
+    let mut gateway = Gateway::new(endpoint, resolver);
+    if let Some(relays) = relays {
+        gateway = gateway.with_pkarr_relays(relays);
+    }
     info!(listen = %listener.local_addr()?, "gateway ready");
     Ok(gateway.serve(listener, std::future::pending()).await?)
 }

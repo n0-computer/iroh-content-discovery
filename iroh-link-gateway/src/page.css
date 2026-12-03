@@ -1,0 +1,151 @@
+/* Error and debug pages, plain like a browser's own pages.
+   The error pages of the iroh-link app use the same values. */
+:root {
+  color-scheme: light dark;
+  --text: #202124;
+  --muted: #5f6368;
+  --background: #fff;
+  --link: #1a73e8;
+  --border: #dadce0;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --text: #e8eaed;
+    --muted: #9aa0a6;
+    --background: #202124;
+    --link: #8ab4f8;
+    --border: #3c4043;
+  }
+}
+
+body {
+  margin: 0;
+  padding: 0 24px;
+  font: 15px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  color: var(--text);
+  background: var(--background);
+}
+
+main {
+  max-width: 600px;
+  margin: 14vh auto 2em;
+}
+
+h1 {
+  font-size: 1.6em;
+  font-weight: 500;
+  line-height: 1.25;
+  margin: 0 0 0.75em;
+  overflow-wrap: anywhere;
+}
+
+p,
+ul {
+  margin: 0 0 1em;
+}
+
+ul {
+  padding-left: 1.25em;
+}
+
+a {
+  color: var(--link);
+}
+
+.code {
+  margin-top: 1.5em;
+  font: 12px var(--mono);
+  color: var(--muted);
+}
+
+.button {
+  display: inline-block;
+  margin-top: 0.5em;
+  padding: 8px 20px;
+  border: 0;
+  border-radius: 4px;
+  font: 500 14px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  background: var(--link);
+  color: var(--background);
+  text-decoration: none;
+  cursor: pointer;
+}
+
+.meta,
+.more {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.more {
+  margin-top: 2.5em;
+}
+
+.more a {
+  color: inherit;
+}
+
+/* Debug pages: wide, with plain tables. */
+main.wide {
+  max-width: 64rem;
+  margin-top: 2em;
+}
+
+main.wide h1 {
+  font-size: 1.3em;
+}
+
+h2 {
+  font-size: 1.1em;
+  font-weight: 500;
+  margin: 1.5em 0 0.5em;
+}
+
+table {
+  border-collapse: collapse;
+  width: 100%;
+  margin: 0 0 1em;
+  font-size: 13px;
+}
+
+th,
+td {
+  padding: 4px 16px 4px 0;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  vertical-align: top;
+  overflow-wrap: anywhere;
+}
+
+th {
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.size {
+  text-align: right;
+  white-space: nowrap;
+}
+
+pre,
+.hash {
+  font-family: var(--mono);
+  font-size: 12px;
+}
+
+pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+td.hash span {
+  display: block;
+  width: 12ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  -webkit-user-select: all;
+  user-select: all;
+}
