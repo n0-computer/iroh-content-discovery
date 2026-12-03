@@ -596,7 +596,7 @@ mod tests {
         // A use without a group adds no membership.
         state.touch(hash(1), None);
         assert_eq!(state.entries[&hash(1)].groups.len(), 2);
-        assert!(drain_ops(&mut state).is_empty());
+        assert_eq!(drain_ops(&mut state), []);
     }
 
     #[test]
