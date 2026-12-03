@@ -13,7 +13,9 @@ use clap::Parser;
 use data_encoding::HEXLOWER_PERMISSIVE;
 use iroh::endpoint::presets;
 use iroh_blobs_cache::{BlobCache, CacheConfig};
-use iroh_link_gateway::{Gateway, STORE_GC_INTERVAL, open_cache, validate_listen_addr};
+use iroh_link_gateway::{
+    Gateway, PkarrRelays, STORE_GC_INTERVAL, open_cache, validate_listen_addr,
+};
 use iroh_mainline_endpoint_discovery::{
     AddrIndex, AddrIndexBuilder, Resolver, decode_signed_packet, encode_signed_packet,
 };
@@ -54,6 +56,13 @@ struct Args {
     /// not count against it.
     #[arg(long, default_value_t = 1024)]
     store_max_mib: u64,
+    /// HTTP Pkarr relay to ask together with Mainline. The option can repeat.
+    ///
+    /// For example `https://relay.pkarr.org`. A relay learns each key that the
+    /// gateway looks up. Packets from a relay must verify like those from
+    /// Mainline.
+    #[arg(long = "pkarr-relay", env = "IROH_PKARR_RELAYS", value_delimiter = ',')]
+    pkarr_relays: Vec<String>,
 }
 
 impl Args {
@@ -98,11 +107,14 @@ async fn main() -> Result<()> {
         }
         None => None,
     };
+    let relays = (!args.pkarr_relays.is_empty())
+        .then(|| PkarrRelays::new(&args.pkarr_relays))
+        .transpose()?;
     if let Some(runtime) = &runtime {
         runtime.ready()?;
     }
     let result = tokio::select! {
-        result = serve(args, listener, endpoint.clone(), dht, cache.clone()) => result,
+        result = serve(args, listener, endpoint.clone(), dht, cache.clone(), relays) => result,
         _ = shutdown(runtime.as_ref()) => Ok(()),
     };
     endpoint.close().await;
@@ -148,14 +160,15 @@ async fn serve(
     endpoint: iroh::Endpoint,
     dht: Dht,
     cache: Option<BlobCache>,
+    relays: Option<PkarrRelays>,
 ) -> Result<()> {
     let Some(cache) = cache else {
-        let gateway = Gateway::new(endpoint, resolver(&args, dht).await?);
+        let gateway = with_relays(Gateway::new(endpoint, resolver(&args, dht).await?), relays);
         info!(listen = %listener.local_addr()?, "gateway ready");
         return Ok(gateway.serve(listener, std::future::pending()).await?);
     };
     // The store needs no network, so it is served while discovery runs.
-    let gateway = Gateway::with_cache(endpoint, None, cache);
+    let gateway = with_relays(Gateway::with_cache(endpoint, None, cache), relays);
     info!(listen = %listener.local_addr()?, "gateway ready, serving the store");
     let discovery = async {
         gateway.set_resolver(resolver(&args, dht).await?);
@@ -165,6 +178,14 @@ async fn serve(
     tokio::select! {
         result = gateway.serve(listener, std::future::pending()) => Ok(result?),
         result = discovery => result,
+    }
+}
+
+/// Adds the Pkarr relays from the command line, if any.
+fn with_relays(gateway: Gateway, relays: Option<PkarrRelays>) -> Gateway {
+    match relays {
+        Some(relays) => gateway.with_pkarr_relays(relays),
+        None => gateway,
     }
 }
 

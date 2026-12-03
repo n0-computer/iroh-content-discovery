@@ -42,7 +42,7 @@ use simple_dns::{
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
-    Gateway, LISTING_CSS, PkarrName, Private, Site, format_size, html_escape, pkarr_redirect,
+    Gateway, PAGE_CSS, PkarrName, Private, Site, format_size, html_escape, pkarr_redirect,
 };
 
 /// How long to keep collecting answers from Mainline.
@@ -101,7 +101,7 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
         .await;
     let mut html = format!(
         "<p class=\"meta\">{} providers named by links, asked before Mainline.</p>\n\
-         <table>\n<tr><td>Endpoint</td><td class=\"size\">Probe</td></tr>\n",
+         <table>\n<tr><th>Endpoint</th><th class=\"size\">Probe</th></tr>\n",
         probes.len()
     );
     for (provider, probe) in &probes {
@@ -154,7 +154,7 @@ pub(crate) async fn pkarr(
             let lookup = async {
                 let mut answers = gateway
                     .resolver_now()
-                    .ok_or_else(|| crate::NOT_CONNECTED.1.to_owned())?
+                    .ok_or_else(|| crate::NOT_CONNECTED.message.into_owned())?
                     .dht()
                     .get_mutable(&key, None, None)
                     .await
@@ -232,8 +232,8 @@ impl PkarrPage<'_> {
         }
         if !answers.is_empty() {
             body.push_str(
-                "<table>\n<tr><td>Sequence</td><td class=\"size\">Published</td>\
-                 <td class=\"size\">Answers</td></tr>\n",
+                "<table>\n<tr><th>Sequence</th><th class=\"size\">Published</th>\
+                 <th class=\"size\">Answers</th></tr>\n",
             );
             for (seq, count) in answers.iter().rev() {
                 body.push_str(&format!(
@@ -253,7 +253,7 @@ impl PkarrPage<'_> {
             Some(item) => {
                 match text(&z32::encode(key), item.value()) {
                     Ok(text) => body.push_str(&format!(
-                        "<h1>Record</h1>\n<pre>{}</pre>\n",
+                        "<h2>Record</h2>\n<pre>{}</pre>\n",
                         html_escape(&text)
                     )),
                     Err(error) => body.push_str(&format!(
@@ -286,7 +286,7 @@ impl PkarrPage<'_> {
         }
         if !previous.is_empty() {
             // Pages loaded before the name moved still get their files from these.
-            body.push_str("<h1>Served before</h1>\n<ul>\n");
+            body.push_str("<h2>Served before</h2>\n<ul>\n");
             for hash in previous {
                 let hash = z32::encode(hash.as_bytes());
                 body.push_str(&format!(
@@ -353,7 +353,7 @@ async fn providers_section(
     let lookup = async {
         let mut batches = gateway
             .resolver_now()
-            .ok_or_else(|| crate::NOT_CONNECTED.1.to_owned())?
+            .ok_or_else(|| crate::NOT_CONNECTED.message.into_owned())?
             .dht()
             .get_peers(infohash.into())
             .await
@@ -520,8 +520,8 @@ fn render_providers(
         html.push_str(&format!("<p class=\"meta\">{}</p>\n", html_escape(note)));
     }
     html.push_str(
-        "<table>\n<tr><td>Peer</td><td>Endpoint</td><td class=\"size\">Record age</td>\
-         <td class=\"size\">Probe</td></tr>\n",
+        "<table>\n<tr><th>Peer</th><th>Endpoint</th><th class=\"size\">Record age</th>\
+         <th class=\"size\">Probe</th></tr>\n",
     );
     for (peer, resolution) in rows.iter().copied() {
         let (endpoint, age, probe) = match resolution {
@@ -613,7 +613,8 @@ where
         "<!DOCTYPE html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n\
          <meta name=\"color-scheme\" content=\"light dark\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{title}</title>\n<style>{LISTING_CSS}</style>\n<h1>{title}</h1>\n"
+         <title>{title}</title>\n<style>{PAGE_CSS}</style>\n\
+         <main class=\"wide\">\n<h1>{title}</h1>\n"
     );
     let (tx, rx) = mpsc::channel(4);
     let closed = tx.clone();

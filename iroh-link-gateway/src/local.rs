@@ -628,7 +628,7 @@ async fn finish(
 /// Logs a failed store `operation` on `hash` and returns the answer to the request.
 fn store_failed(operation: &'static str, hash: Hash, error: impl std::fmt::Display) -> HttpError {
     warn!(%error, operation, %hash, "store failed");
-    HttpError(StatusCode::INTERNAL_SERVER_ERROR, "store failed")
+    HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "store failed")
 }
 
 #[cfg(test)]

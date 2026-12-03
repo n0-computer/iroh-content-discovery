@@ -7,6 +7,7 @@
 //! see [`Site`] and [`Gateway::set_offline`].
 
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     net::SocketAddr,
     num::NonZeroUsize,
@@ -48,14 +49,17 @@ use n0_error::{StdResultExt, anyerr, bail_any, e, ensure, ensure_any};
 use n0_future::{BufferedStreamExt, StreamExt, stream};
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
 use tower_http::cors::{Any, CorsLayer};
-use tracing::{Instrument, debug, debug_span, warn};
+use tracing::{Instrument, debug, debug_span, info, warn};
 
 use crate::local::Stored;
 
 mod debug_page;
+mod error_page;
 mod hints;
 mod local;
 mod pkarr_redirect;
+mod pkarr_relay;
+pub use pkarr_relay::PkarrRelays;
 mod provider_cache;
 mod providers;
 mod ranges;
@@ -82,6 +86,14 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(45);
 /// still usually wins, since Mainline peers need DHT round trips and probes of
 /// their own.
 const HINT_HEAD_START: Duration = Duration::from_secs(1);
+/// Time after the first provider lookup started in which a new one may start.
+///
+/// A lookup that ends empty is repeated only if the pause before the next
+/// one ends within this time. A Mainline lookup takes some seconds, so most
+/// requests get one repeat at most.
+const PROVIDER_RETRY: Duration = Duration::from_secs(10);
+/// Pause before the second provider lookup. It doubles before each later one.
+const PROVIDER_BACKOFF: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SNIFF_BYTES: u64 = 8192;
 /// Maximum HashSeq size: one metadata hash and at most 32,767 file hashes.
@@ -122,17 +134,20 @@ const PATH_SEGMENT: &AsciiSet = &CONTROLS
     .add(b'\'')
     .add(b'&');
 
-/// The answer while a gateway without a resolver cannot look anything up.
+/// The answer while the gateway cannot look anything up.
 ///
-/// Apps can recognize it by its status and replace it with a page of their own.
-pub(crate) const NOT_CONNECTED: HttpError = HttpError(
-    StatusCode::SERVICE_UNAVAILABLE,
-    "not connected to the network yet",
-);
+/// That is while a gateway without a resolver waits for one, and while no
+/// Mainline node answers its lookups. Apps can recognize it by its status and
+/// replace it with a page of their own.
+pub(crate) const NOT_CONNECTED: HttpError = HttpError {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    message: Cow::Borrowed("not connected to the network yet"),
+    retry: Some(error_page::RETRY_NOT_CONNECTED),
+};
 
 /// The answer when a collection has nothing at the requested path.
 pub(crate) const PATH_NOT_FOUND: HttpError =
-    HttpError(StatusCode::NOT_FOUND, "path not found in collection");
+    HttpError::new(StatusCode::NOT_FOUND, "path not found in collection");
 
 /// Providers kept for repeated seeks, and collections kept for repeated paths.
 const SOURCE_SLOTS: NonZeroUsize = NonZeroUsize::new(128).expect("nonzero");
@@ -142,6 +157,8 @@ const SIZE_SLOTS: NonZeroUsize = NonZeroUsize::new(4096).expect("nonzero");
 /// Concurrent size requests per collection listing.
 const SIZE_REQUESTS: usize = 16;
 const LISTING_CSS: &str = include_str!("listing.css");
+/// Styles of the error and debug pages.
+const PAGE_CSS: &str = include_str!("page.css");
 /// The file a directory serves instead of its listing.
 const INDEX_FILE: &str = "index.html";
 /// Path separator in listing headings; `<wbr>` lets long paths wrap after it.
@@ -155,6 +172,8 @@ struct Inner {
     endpoint: Endpoint,
     /// `None` until the caller has one, see [`Gateway::set_resolver`].
     resolver: tokio::sync::watch::Sender<Option<Resolver>>,
+    /// HTTP relays asked together with Mainline for Pkarr packets.
+    pkarr_relays: Mutex<Option<PkarrRelays>>,
     classifier: MimeClassifier,
     pkarr: Mutex<pkarr_redirect::Cache>,
     /// Recently verified providers and recently failed lookups, per hash.
@@ -240,6 +259,7 @@ impl Gateway {
         Self(Arc::new(Inner {
             endpoint,
             resolver: tokio::sync::watch::Sender::new(resolver),
+            pkarr_relays: Mutex::default(),
             classifier: MimeClassifier::new(),
             pkarr: Mutex::new(pkarr_redirect::Cache::default()),
             providers: Arc::default(),
@@ -251,6 +271,21 @@ impl Gateway {
             lookups: Mutex::default(),
             sites: site::Sites::default(),
         }))
+    }
+
+    /// Asks `relays` for Pkarr packets, at the same time as Mainline.
+    ///
+    /// Relays help where Mainline is out of reach, as on a network that
+    /// blocks UDP. A relay may hold an older packet, so the first Mainline
+    /// lookup can still replace its answer with a newer one. Each relay
+    /// learns every key that this gateway looks up and does not have in its
+    /// cache.
+    ///
+    /// The relays apply to every clone of the gateway.
+    #[must_use]
+    pub fn with_pkarr_relays(self, relays: PkarrRelays) -> Self {
+        *self.0.pkarr_relays.lock().expect("poisoned") = Some(relays);
+        self
     }
 
     /// Returns the routes for blobs and paths inside collections, plus CORS preflight.
@@ -287,6 +322,8 @@ impl Gateway {
             .fallback_service(routes)
             // Inside the rewrite, so it sees which requests came by subdomain.
             .layer(from_fn(sandbox_path_routes))
+            // Outside the sandbox, which would stop the reload script of an error page.
+            .layer(from_fn(error_page::html))
             .layer(map_request(rewrite_subdomain))
             .layer(
                 CorsLayer::new()
@@ -354,10 +391,6 @@ impl Gateway {
         use provider_cache::Miss;
         use providers::{Provenance, verified_providers};
 
-        const NOT_FOUND: HttpError = HttpError(
-            StatusCode::NOT_FOUND,
-            "no verified provider found for this hash",
-        );
         // A page asking for the same unavailable hash many times costs one
         // lookup. Other failures, like a blob that is not a collection, are
         // not remembered, so they cannot poison valid requests.
@@ -370,28 +403,20 @@ impl Gateway {
         {
             Some(Miss::NotFound) => {
                 debug!("no provider found recently; not looking again yet");
-                return Err(NOT_FOUND);
+                return Err(not_found(hash));
             }
             Some(Miss::TimedOut) => {
                 debug!("provider lookup timed out recently; not looking again yet");
-                return Err(HttpError(
+                return Err(HttpError::transient(
                     StatusCode::GATEWAY_TIMEOUT,
-                    "provider lookup or transfer timed out",
+                    "provider lookup timed out",
+                    error_page::RETRY_SOON,
                 ));
             }
             None => {}
         }
         let infohash = infohash_from_blake3(&blake3::Hash::from_bytes(*hash.as_bytes()));
         let started = Instant::now();
-        // Providers that recently served this hash go first, so their probes
-        // start before the lookup has found anyone; the fastest probe wins.
-        let known = self.0.providers.providers(hash);
-        debug!(
-            infohash = %iroh_mainline_endpoint_discovery::infohash_hex(&infohash),
-            hinted = hinted.len(),
-            known = known.len(),
-            "looking up content provider"
-        );
         // Providers named by links go first and get a head start: if one
         // answers in time, the lookup ends before Mainline is asked.
         let head_start = if hinted.is_empty() {
@@ -399,36 +424,67 @@ impl Gateway {
         } else {
             HINT_HEAD_START
         };
-        // Hinted and known providers need no resolver, so their probes
-        // start at once. Only the Mainline lookup waits for one.
-        let gateway = self.clone();
-        let discovered = stream::once_future(async move {
-            tokio::time::sleep(head_start).await;
-            gateway.resolver().await.ok()
-        })
-        .flat_map(move |resolver| {
-            stream::iter(resolver).flat_map(move |resolver| {
-                resolver
-                    .resolve_stream(infohash.into())
-                    .map(|provider| (provider, Provenance::Discovered))
-            })
-        });
-        let candidates = stream::iter(
-            hinted
-                .into_iter()
-                .map(|provider| (provider, Provenance::Linked)),
-        )
-        .chain(stream::iter(known.into_iter().map(|(provider, probed)| {
-            (provider, Provenance::Verified(probed))
-        })))
-        .chain(discovered);
-        let mut verified = verified_providers(
-            self.0.endpoint.clone(),
-            hash,
-            candidates,
-            Some(self.0.providers.clone()),
-        );
-        let provider = match tokio::time::timeout(DISCOVERY_TIMEOUT, verified.next()).await {
+        // A lookup that ends empty is tried again, see `PROVIDER_RETRY`. A
+        // publisher that just restarted has not announced itself yet, and a
+        // single Mainline lookup can miss a provider that is there.
+        let lookups = async {
+            let mut backoff = PROVIDER_BACKOFF;
+            let mut attempt = 1;
+            loop {
+                // Providers that recently served this hash go first, so their
+                // probes start before the lookup has found anyone; the fastest
+                // probe wins. A failed probe removes a provider from this list.
+                let known = self.0.providers.providers(hash);
+                debug!(
+                    infohash = %iroh_mainline_endpoint_discovery::infohash_hex(&infohash),
+                    attempt,
+                    hinted = hinted.len(),
+                    known = known.len(),
+                    "looking up content provider"
+                );
+                // Hinted and known providers need no resolver, so their probes
+                // start at once. Only the Mainline lookup waits for one.
+                let gateway = self.clone();
+                let discovered = stream::once_future(async move {
+                    tokio::time::sleep(head_start).await;
+                    gateway.resolver().await.ok()
+                })
+                .flat_map(move |resolver| {
+                    stream::iter(resolver).flat_map(move |resolver| {
+                        resolver
+                            .resolve_stream(infohash.into())
+                            .map(|provider| (provider, Provenance::Discovered))
+                    })
+                });
+                let candidates = stream::iter(
+                    hinted
+                        .clone()
+                        .into_iter()
+                        .map(|provider| (provider, Provenance::Linked)),
+                )
+                .chain(stream::iter(known.into_iter().map(|(provider, probed)| {
+                    (provider, Provenance::Verified(probed))
+                })))
+                .chain(discovered);
+                let mut verified = verified_providers(
+                    self.0.endpoint.clone(),
+                    hash,
+                    candidates,
+                    Some(self.0.providers.clone()),
+                );
+                if let Some(provider) = verified.next().await {
+                    return Some(provider);
+                }
+                if started.elapsed() + backoff > PROVIDER_RETRY {
+                    return None;
+                }
+                debug!(%hash, attempt, ?backoff, "no verified provider found. Looking again after the pause.");
+                tokio::time::sleep(backoff).await;
+                backoff *= 2;
+                attempt += 1;
+            }
+        };
+        let provider = match tokio::time::timeout(DISCOVERY_TIMEOUT, lookups).await {
             Ok(Some(provider)) => {
                 // Only a provider that passed its probe renews its hint.
                 self.0.hints.confirm(hash, provider);
@@ -440,10 +496,12 @@ impl Gateway {
                 return Err(NOT_CONNECTED);
             }
             Ok(None) => {
+                info!(%hash, elapsed_ms = started.elapsed().as_millis(), "no verified provider found");
                 self.0.providers.record_missing(hash, Miss::NotFound);
-                return Err(NOT_FOUND);
+                return Err(not_found(hash));
             }
             Err(elapsed) => {
+                info!(%hash, "provider lookup timed out");
                 self.0.providers.record_missing(hash, Miss::TimedOut);
                 return Err(HttpError::timeout(elapsed));
             }
@@ -636,9 +694,9 @@ impl Gateway {
             .map_err(|error| {
                 debug!(%hash, ?error, "read collection failed");
                 if error.not_collection {
-                    HttpError(StatusCode::UNPROCESSABLE_ENTITY, "not a collection")
+                    HttpError::new(StatusCode::UNPROCESSABLE_ENTITY, "not a collection")
                 } else {
-                    HttpError(StatusCode::BAD_GATEWAY, "cannot read the collection")
+                    HttpError::new(StatusCode::BAD_GATEWAY, "cannot read the collection")
                 }
             })
     }
@@ -780,38 +838,96 @@ pub enum ServeError {
     },
 }
 
+/// No provider of `hash` passed its probe.
+fn not_found(hash: Hash) -> HttpError {
+    HttpError::transient(
+        StatusCode::NOT_FOUND,
+        format!(
+            "no verified provider found for BLAKE3 hash {}. \
+             The publisher may be offline, or it may have restarted and not announced the hash yet.",
+            z32::encode(hash.as_bytes())
+        ),
+        error_page::RETRY_SOON,
+    )
+}
+
+/// A failed request, with the reason given to the client.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct HttpError(StatusCode, &'static str);
+struct HttpError {
+    status: StatusCode,
+    message: Cow<'static, str>,
+    /// How long a client waits before it tries again, if the failure can pass.
+    retry: Option<Duration>,
+}
 
 impl HttpError {
+    const fn new(status: StatusCode, message: &'static str) -> Self {
+        Self {
+            status,
+            message: Cow::Borrowed(message),
+            retry: None,
+        }
+    }
+
+    /// Creates a failure that can pass, which a browser retries after `retry`.
+    fn transient(
+        status: StatusCode,
+        message: impl Into<Cow<'static, str>>,
+        retry: Duration,
+    ) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            retry: Some(retry),
+        }
+    }
+
     fn upstream(error: impl std::fmt::Display + std::fmt::Debug) -> Self {
         debug!(?error, "gateway upstream error details");
         warn!(%error, "gateway upstream failed");
-        Self(
+        Self::transient(
             StatusCode::BAD_GATEWAY,
             "provider lookup or transfer failed",
+            error_page::RETRY_SOON,
         )
     }
 
     fn timeout(_: tokio::time::error::Elapsed) -> Self {
         debug!("gateway operation deadline exceeded");
-        Self(
+        Self::transient(
             StatusCode::GATEWAY_TIMEOUT,
             "provider lookup or transfer timed out",
+            error_page::RETRY_SOON,
         )
     }
 }
 
 impl From<HttpError> for std::io::Error {
     fn from(error: HttpError) -> Self {
-        std::io::Error::other(error.1)
+        std::io::Error::other(error.message.into_owned())
     }
 }
 
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
-        debug!(status = %self.0, reason = self.1, "returning gateway error");
-        (self.0, [(header::CACHE_CONTROL, "no-store")], self.1).into_response()
+        debug!(status = %self.status, reason = %self.message, "returning gateway error");
+        let mut response = (
+            self.status,
+            [(header::CACHE_CONTROL, "no-store")],
+            Body::from(self.message.clone().into_owned()),
+        )
+            .into_response();
+        if let Some(retry) = self.retry {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, retry.as_secs().into());
+        }
+        // Browsers get the failure as a page, see `error_page::html`.
+        response.extensions_mut().insert(error_page::Failure {
+            message: self.message,
+            retry: self.retry,
+        });
+        response
     }
 }
 
@@ -1066,7 +1182,7 @@ impl Root {
 /// Parses a hash from a path segment, reporting a bad request if invalid.
 fn parse_path_hash(encoded: &str) -> Result<Hash, HttpError> {
     parse_hash(encoded)
-        .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "invalid z-base-32 BLAKE3 hash"))
+        .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid z-base-32 BLAKE3 hash"))
 }
 
 /// The parts of a request that serving content looks at.
@@ -1596,7 +1712,7 @@ async fn serve_blob(
                 .expect("valid response")
                 .remove(header::CONTENT_TYPE);
             let boundary = format!("iroh-{:032x}", rand::random::<u128>());
-            let length = multipart_length(&source, &ranges, &boundary).ok_or(HttpError(
+            let length = multipart_length(&source, &ranges, &boundary).ok_or(HttpError::new(
                 StatusCode::BAD_REQUEST,
                 "multipart response too large",
             ))?;
@@ -1716,7 +1832,7 @@ async fn open_range(
             .map_err(HttpError::timeout)?
             .map_err(HttpError::upstream)?;
     if size != source.size {
-        return Err(HttpError(
+        return Err(HttpError::new(
             StatusCode::BAD_GATEWAY,
             "provider changed blob size",
         ));

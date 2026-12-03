@@ -248,7 +248,7 @@ pub enum SiteError {
 
 /// Turns the answer to a request into a [`SiteError`].
 pub(crate) fn fetch_failed(error: HttpError) -> SiteError {
-    match error.0 {
+    match error.status {
         StatusCode::SERVICE_UNAVAILABLE => e!(SiteError::NotConnected),
         StatusCode::NOT_FOUND => e!(SiteError::NotFound),
         StatusCode::GATEWAY_TIMEOUT => e!(SiteError::TimedOut),
@@ -930,7 +930,7 @@ impl Gateway {
                 Err(error) if error.not_collection => Ok(HashAndFormat::raw(root)),
                 Err(error) => {
                     debug!(%root, %error, "cannot read the root");
-                    Err(HttpError(
+                    Err(HttpError::new(
                         StatusCode::BAD_GATEWAY,
                         "cannot read the collection",
                     ))
