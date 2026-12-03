@@ -536,7 +536,8 @@ impl Gateway {
     /// Removes everything the gateway stores for `site`.
     ///
     /// Turns offline availability off, and removes the cache entries that no
-    /// other site used, and for a name, its stored record. Returns the bytes
+    /// other site used. For a name, it also removes the key's stored record,
+    /// unless another name of the key is available offline. Returns the bytes
     /// the removed entries counted as cached.
     ///
     /// # Errors
@@ -548,12 +549,21 @@ impl Gateway {
         info!(%site, "forgetting site");
         let _guard = self.turn_off(local, site).await?;
         if let Site::Name(name) = site {
-            local
-                .store()
-                .tags()
-                .delete(record_tag(name.key.as_bytes()))
-                .await
-                .map_err(store_failed)?;
+            // All names of a key share its record. As in `clear`, it stays
+            // while another name of the key is available offline.
+            let shared = self
+                .offline_sites()
+                .await?
+                .into_iter()
+                .any(|other| matches!(other, Site::Name(other) if other.key == name.key));
+            if !shared {
+                local
+                    .store()
+                    .tags()
+                    .delete(record_tag(name.key.as_bytes()))
+                    .await
+                    .map_err(store_failed)?;
+            }
             self.0.pkarr.lock().expect("poisoned").remove(name);
         }
         let bytes = local

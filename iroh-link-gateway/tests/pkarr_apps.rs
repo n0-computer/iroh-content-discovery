@@ -87,5 +87,13 @@ async fn apps_of_a_key() {
     let apex_info = gateway.site(&apex_site).await.unwrap();
     assert_eq!(apex_info.offline, Offline::Off);
     assert_eq!(apex_info.version, Some(apex));
+
+    // The key's record stays while one of its names is offline.
+    let record = format!("pkarr/{encoded}");
+    assert!(tags.get(&record).await.unwrap().is_some());
+    gateway.forget(&apex_site).await.unwrap();
+    assert!(tags.get(&record).await.unwrap().is_some());
+    gateway.forget(&site).await.unwrap();
+    assert!(tags.get(&record).await.unwrap().is_none());
     close(&cache).await;
 }
