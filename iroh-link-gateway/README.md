@@ -198,6 +198,19 @@ localhost; the extension also routes
 `https://<public-key>.pkarr.net/path?query` to
 `http://<public-key>.pkarr.localhost:<port>/path?query`.
 
+A page loaded before its name moved still gets files that only its own
+version has, such as lazily loaded chunks with hashed names. The gateway
+remembers in memory the last three contents each key served before the
+current one. A file missing from the current content is served from the
+newest of them that has it, with `iroh-link-version: <hash>`. Directories,
+navigations (`Sec-Fetch-Mode: navigate`), and requests whose `Sec-Fetch-Site`
+is not `same-origin` get no fallback, so other sites cannot read files the
+key no longer names; sandboxed pages on the `/pkarr/<key>/` route are
+`cross-site`. A client without these headers, such as `curl`, gets it for
+every path. Earlier contents are read from memory or the store, so a miss
+needs no network; the newest is fetched in the background if missing. The
+key's `?debug` page lists them when opened directly.
+
 ## Discovery
 
 The gateway computes `SHA-1(blake3_hash_bytes)`, queries Mainline for content

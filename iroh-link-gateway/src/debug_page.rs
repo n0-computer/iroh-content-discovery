@@ -41,7 +41,7 @@ use simple_dns::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::{Gateway, LISTING_CSS, Site, format_size, html_escape, pkarr_redirect};
+use crate::{Gateway, LISTING_CSS, Private, Site, format_size, html_escape, pkarr_redirect};
 
 /// How long to keep collecting answers from Mainline.
 const MAINLINE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -126,12 +126,19 @@ pub(crate) async fn pkarr(
     key: &[u8; 32],
     encoded: &str,
     host: Option<&str>,
+    headers: &HeaderMap,
 ) -> Response {
     let gateway = gateway.clone();
     let key = *key;
     let encoded = encoded.to_owned();
     let host = host.map(str::to_owned);
-    streamed_page(
+    let previous = if from_page(headers) {
+        Vec::new()
+    } else {
+        gateway.0.pkarr.lock().expect("poisoned").previous(&key)
+    };
+    let private = !previous.is_empty();
+    let mut response = streamed_page(
         &format!("Pkarr {encoded}"),
         move |mut snapshots| async move {
             let started = Instant::now();
@@ -156,6 +163,7 @@ pub(crate) async fn pkarr(
                                 encoded: &encoded,
                                 host: host.as_deref(),
                                 items: &items,
+                                previous: &previous,
                             };
                             page.render(None, started.elapsed())
                         })
@@ -169,11 +177,17 @@ pub(crate) async fn pkarr(
                 encoded: &encoded,
                 host: host.as_deref(),
                 items: &items,
+                previous: &previous,
             };
             let body = page.render(note.as_deref(), started.elapsed());
             snapshots.show(format!("{body}{}", status("Done."))).await;
         },
-    )
+    );
+    if private {
+        // The content served before tells which pages the user opened.
+        response.extensions_mut().insert(Private);
+    }
+    response
 }
 
 /// What the Pkarr page shows: the answers Mainline returned for a key.
@@ -183,6 +197,8 @@ struct PkarrPage<'a> {
     /// The request's `Host` header when it came in on a Pkarr subdomain.
     host: Option<&'a str>,
     items: &'a [n0_mainline::MutableItem],
+    /// Content this gateway served for the key before the latest, newest first.
+    previous: &'a [Hash],
 }
 
 impl PkarrPage<'_> {
@@ -193,6 +209,7 @@ impl PkarrPage<'_> {
             encoded,
             host,
             items,
+            previous,
         } = *self;
         let mut body = format!(
             "<p class=\"meta\">{} answers from Mainline in {:.1} s.</p>\n",
@@ -244,23 +261,34 @@ impl PkarrPage<'_> {
                     .and_then(|authority| pkarr_redirect::content_hash(&authority));
             }
         }
+        // A subdomain request links to the content's own origin on the same
+        // port. A path request stays on this origin.
+        let port = host.map_or(String::new(), |host| {
+            host.rsplit_once(':')
+                .map_or(String::new(), |(_, port)| format!(":{port}"))
+        });
+        let link = |hash: &str| match host {
+            Some(_) => format!("http://{hash}.blake3.localhost{port}/?debug"),
+            None => format!("/blake3/{hash}/?debug"),
+        };
         if let Some(hash) = content {
             let hash = z32::encode(hash.as_bytes());
-            // A subdomain request links to the content's own origin on the same
-            // port; a path request stays on this origin.
-            let link = match host {
-                Some(host) => {
-                    let port = host
-                        .rsplit_once(':')
-                        .map_or(String::new(), |(_, port)| format!(":{port}"));
-                    format!("http://{hash}.blake3.localhost{port}/?debug")
-                }
-                None => format!("/blake3/{hash}/?debug"),
-            };
             body.push_str(&format!(
                 "<p><a href=\"{}\">Providers of {hash}</a></p>\n",
-                html_escape(&link)
+                html_escape(&link(&hash))
             ));
+        }
+        if !previous.is_empty() {
+            // Pages loaded before the name moved still get their files from these.
+            body.push_str("<h1>Served before</h1>\n<ul>\n");
+            for hash in previous {
+                let hash = z32::encode(hash.as_bytes());
+                body.push_str(&format!(
+                    "<li><a href=\"{}\">{hash}</a></li>\n",
+                    html_escape(&link(&hash))
+                ));
+            }
+            body.push_str("</ul>\n");
         }
         body
     }
@@ -608,19 +636,24 @@ where
         .into_response()
 }
 
+/// Returns whether a page sent the request, not the user by typing the URL.
+///
+/// Any origin may read the gateway's answers, so a page could otherwise
+/// learn which sites the user visited.
+fn from_page(headers: &HeaderMap) -> bool {
+    headers.contains_key(header::ORIGIN)
+        || headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site.as_bytes() != b"none")
+}
+
 /// Renders the cache page.
 ///
-/// A request with an `Origin` header, or one that a browser marks as sent
-/// from a site, gets 403: pages the gateway serves could otherwise read
-/// which sites the user visited. Typing the URL sends neither. The response
+/// A request that a page sent gets 403, see [`from_page`]. The response
 /// also has no CORS headers, so a page cannot read it if a client sends
 /// neither header.
 pub(crate) fn cache(gateway: &Gateway, headers: &HeaderMap) -> Response {
-    let from_page = headers.contains_key(header::ORIGIN)
-        || headers
-            .get("sec-fetch-site")
-            .is_some_and(|site| site.as_bytes() != b"none");
-    if from_page {
+    if from_page(headers) {
         return (StatusCode::FORBIDDEN, "open this page directly").into_response();
     }
     let Some(local) = &gateway.0.local else {
