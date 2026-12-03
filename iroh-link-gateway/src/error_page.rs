@@ -48,16 +48,24 @@ pub(crate) struct Failure {
 ///
 /// Other clients, such as media elements and `curl`, keep the plain text
 /// reason.
+///
+/// A `?download` request gets a failure that can pass as 503, with its
+/// `Retry-After`. Download managers, such as Android's, retry only that
+/// status, and give up on a 404, 502 or 504.
 pub(crate) async fn html(request: Request, next: Next) -> Response {
     let wants_html = request
         .headers()
         .get(header::ACCEPT)
         .and_then(|accept| accept.to_str().ok())
         .is_some_and(|accept| accept.contains("text/html"));
+    let download = crate::has_flag(request.uri().query(), "download");
     let mut response = next.run(request).await;
     let Some(failure) = response.extensions_mut().remove::<Failure>() else {
         return response;
     };
+    if download && failure.retry.is_some() {
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+    }
     // The body depends on `Accept`.
     response
         .headers_mut()
@@ -201,6 +209,31 @@ mod tests {
         let page = render(StatusCode::UNPROCESSABLE_ENTITY, &failure(None));
         assert!(!page.contains("<script>"));
         assert!(page.contains("Try again"));
+    }
+
+    #[tokio::test]
+    async fn a_download_gets_a_failure_that_can_pass_as_503() {
+        let app = axum::Router::new()
+            .route(
+                "/",
+                axum::routing::get(|| async {
+                    crate::HttpError::transient(StatusCode::BAD_GATEWAY, "gone", RETRY_SOON)
+                }),
+            )
+            .layer(axum::middleware::from_fn(html));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let addr = listener.local_addr().expect("address");
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let client = reqwest::Client::new();
+        let get = |path: &str| client.get(format!("http://{addr}{path}")).send();
+        let download = get("/?download").await.expect("download request");
+        assert_eq!(download.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(download.headers()[header::RETRY_AFTER], "10");
+        let other = get("/").await.expect("plain request");
+        assert_eq!(other.status(), StatusCode::BAD_GATEWAY);
     }
 
     #[test]
