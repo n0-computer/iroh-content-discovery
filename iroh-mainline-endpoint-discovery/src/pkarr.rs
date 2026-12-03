@@ -1,7 +1,7 @@
 //! Publishes signed Pkarr names and keeps them alive on Mainline.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -15,7 +15,7 @@ use simple_dns::{
 };
 use tokio::sync::{Notify, watch};
 
-use crate::RETRY;
+use crate::{AppName, RETRY};
 use tracing::{debug, warn};
 
 /// How often each packet is republished.
@@ -119,6 +119,8 @@ struct State {
 #[derive(Debug)]
 struct Entry {
     key: SigningKey,
+    /// Target of each record set with [`PkarrPublisher::set_https`], by record name.
+    records: BTreeMap<String, String>,
     packet: Vec<u8>,
 }
 
@@ -147,30 +149,48 @@ impl PkarrPublisher {
     ///
     /// `name` is the label inside the key's zone; an empty label is the apex,
     /// which is what resolvers look up for the bare name. `target` is a
-    /// hostname without a scheme, port or path.
+    /// hostname without a scheme, port or path. The records of other names
+    /// of the key stay, so one key can publish its apex and several apps.
     ///
     /// # Errors
     ///
     /// Fails if `target` is not a hostname or the packet exceeds the BEP44
-    /// size limit.
+    /// size limit. Nothing changes then.
     pub fn set_https(&self, key: &SigningKey, name: &str, target: &str) -> Result<()> {
         n0_error::ensure_any!(
             is_hostname(target),
             "target must be a hostname, without a scheme, port, or path"
         );
-        let zone = pkarr_name(&key.verifying_key().to_bytes());
+        let public_key = key.verifying_key().to_bytes();
+        let zone = pkarr_name(&public_key);
         let record = match name {
             "" | "@" => zone,
             label => format!("{label}.{zone}"),
         };
+        let mut packets = self.state.packets.lock().expect("poisoned");
+        let mut records = packets
+            .get(&public_key)
+            .map(|entry| entry.records.clone())
+            .unwrap_or_default();
+        records.insert(record, target.to_owned());
         let mut packet = Packet::new_reply(0);
-        packet.answers.push(ResourceRecord::new(
-            Name::new(&record).anyerr()?,
-            CLASS::IN,
-            TTL,
-            RData::HTTPS(HTTPS(SVCB::new(0, Name::new(target).anyerr()?))),
-        ));
-        self.set_raw(key, &packet)
+        for (name, target) in &records {
+            packet.answers.push(ResourceRecord::new(
+                Name::new(name).anyerr()?,
+                CLASS::IN,
+                TTL,
+                RData::HTTPS(HTTPS(SVCB::new(0, Name::new(target).anyerr()?))),
+            ));
+        }
+        let entry = Entry {
+            key: key.clone(),
+            packet: encode(&packet)?,
+            records,
+        };
+        packets.insert(public_key, entry);
+        drop(packets);
+        self.state.edited();
+        Ok(())
     }
 
     /// Publishes `hash` under `key`, as an apex `HTTPS` record on [`BLAKE3_DOMAIN`].
@@ -182,26 +202,34 @@ impl PkarrPublisher {
     ///
     /// Fails like [`Self::set_https`].
     pub fn set_blake3(&self, key: &SigningKey, hash: &[u8; 32]) -> Result<()> {
-        self.set_https(key, "", &format!("{}.{BLAKE3_DOMAIN}", z32::encode(hash)))
+        self.set_https(key, "", &blake3_target(hash))
+    }
+
+    /// Publishes `hash` as the app `app` of `key`, served at `<app>-<key>.pkarr.net`.
+    ///
+    /// The apex and the other apps of the key stay. See [`AppName`].
+    ///
+    /// # Errors
+    ///
+    /// Fails like [`Self::set_https`].
+    pub fn set_app(&self, key: &SigningKey, app: &AppName, hash: &[u8; 32]) -> Result<()> {
+        self.set_https(key, app.as_str(), &blake3_target(hash))
     }
 
     /// Publishes `packet` under `key`, replacing anything set for it.
     ///
     /// Record names are not checked; resolvers only read records named for
-    /// the key's own zone.
+    /// the key's own zone. A later [`Self::set_https`] starts from an empty
+    /// packet.
     ///
     /// # Errors
     ///
     /// Fails if the packet cannot be encoded or exceeds the BEP44 size limit.
     pub fn set_raw(&self, key: &SigningKey, packet: &Packet<'_>) -> Result<()> {
-        let bytes = packet.build_bytes_vec_compressed().anyerr()?;
-        n0_error::ensure_any!(
-            bytes.len() <= 1000,
-            "DNS packet exceeds the BEP44 size limit"
-        );
         let entry = Entry {
             key: key.clone(),
-            packet: bytes,
+            records: BTreeMap::new(),
+            packet: encode(packet)?,
         };
         self.state
             .packets
@@ -323,6 +351,21 @@ impl State {
     }
 }
 
+/// Returns the target host that names the content `hash`.
+fn blake3_target(hash: &[u8; 32]) -> String {
+    format!("{}.{BLAKE3_DOMAIN}", z32::encode(hash))
+}
+
+/// Encodes `packet`, which must fit the BEP44 size limit.
+fn encode(packet: &Packet<'_>) -> Result<Vec<u8>> {
+    let bytes = packet.build_bytes_vec_compressed().anyerr()?;
+    n0_error::ensure_any!(
+        bytes.len() <= 1000,
+        "DNS packet exceeds the BEP44 size limit"
+    );
+    Ok(bytes)
+}
+
 /// Returns whether `value` is a plain DNS hostname.
 ///
 /// Publisher and gateway must agree on this, or a name a publisher accepts is
@@ -381,6 +424,61 @@ mod tests {
         assert!(publisher.set_https(&key, "", "example.com").is_ok());
         assert!(publisher.set_https(&key, "www", "sub.example.com.").is_ok());
         assert!(publisher.set_blake3(&key, &[3; 32]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn apps_keep_the_other_names_of_a_key() {
+        let publisher = publisher();
+        let key = SigningKey::from_bytes(&[31; 32]);
+        let public = key.verifying_key().to_bytes();
+        let zone = pkarr_name(&public);
+        let records = || {
+            let packets = publisher.state.packets.lock().unwrap();
+            let packet = Packet::parse(&packets[&public].packet).unwrap();
+            let mut records: Vec<(String, String)> = packet
+                .answers
+                .iter()
+                .map(|record| {
+                    let RData::HTTPS(https) = &record.rdata else {
+                        panic!("expected an HTTPS record")
+                    };
+                    (record.name.to_string(), https.0.target.to_string())
+                })
+                .collect();
+            records.sort();
+            records
+        };
+        let chat: AppName = "chat".parse().unwrap();
+        publisher.set_blake3(&key, &[1; 32]).unwrap();
+        publisher.set_app(&key, &chat, &[2; 32]).unwrap();
+        publisher.set_app(&key, &chat, &[3; 32]).unwrap();
+        let mut expected = vec![
+            (zone.clone(), blake3_target(&[1; 32])),
+            (format!("chat.{zone}"), blake3_target(&[3; 32])),
+        ];
+        expected.sort();
+        assert_eq!(records(), expected);
+
+        // A packet over the size limit fails and leaves the packet as it was.
+        let mut apps = 0;
+        while publisher
+            .set_https(
+                &key,
+                &format!("app{apps}"),
+                "a-long-target-name.example.com",
+            )
+            .is_ok()
+        {
+            apps += 1;
+        }
+        assert!(apps > 3, "{apps}");
+        let full = records();
+        assert!(
+            !full
+                .iter()
+                .any(|(name, _)| name.starts_with(&format!("app{apps}.")))
+        );
+        assert_eq!(full.len(), apps + 2);
     }
 
     #[tokio::test]
