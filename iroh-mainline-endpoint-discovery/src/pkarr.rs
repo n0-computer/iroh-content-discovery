@@ -370,10 +370,25 @@ fn encode(packet: &Packet<'_>) -> Result<Vec<u8>> {
 ///
 /// Publisher and gateway must agree on this, or a name a publisher accepts is
 /// one the gateway will not serve.
+///
+/// IP addresses and `localhost` names are not hostnames here. A record that
+/// points at one would send a gateway user to their own machine or local
+/// network, where a page could read services that never meant to be public.
+/// A name whose last label is a decimal or `0x` hexadecimal number counts as
+/// an IP address, as in the URL standard.
 pub fn is_hostname(value: &str) -> bool {
     let value = value.strip_suffix('.').unwrap_or(value);
+    let last = value.rsplit('.').next().unwrap_or_default();
+    let local = last.eq_ignore_ascii_case("localhost");
+    let hex = last
+        .strip_prefix("0x")
+        .or_else(|| last.strip_prefix("0X"))
+        .is_some_and(|digits| digits.bytes().all(|byte| byte.is_ascii_hexdigit()));
+    let numeric = hex || last.bytes().all(|byte| byte.is_ascii_digit());
     value.len() <= 253
         && value.contains('.')
+        && !local
+        && !numeric
         && value.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -418,7 +433,18 @@ mod tests {
     async fn rejects_targets_that_are_not_hostnames() {
         let publisher = publisher();
         let key = SigningKey::from_bytes(&[17; 32]);
-        for target in ["https://example.com", "example.com/path", "localhost", "."] {
+        for target in [
+            "https://example.com",
+            "example.com/path",
+            "localhost",
+            ".",
+            "192.168.1.1",
+            "127.0.0.1.",
+            "0x7f.1",
+            "a.0x7f",
+            "router.localhost",
+            "x.blake3.LOCALHOST",
+        ] {
             assert!(publisher.set_https(&key, "", target).is_err(), "{target}");
         }
         assert!(publisher.set_https(&key, "", "example.com").is_ok());
