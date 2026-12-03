@@ -17,6 +17,7 @@ use std::{
 use axum::http::StatusCode;
 use iroh::PublicKey;
 use iroh_blobs::{Hash, HashAndFormat, api::Tag};
+use iroh_mainline_endpoint_discovery::AppName;
 use n0_error::{AnyError, e, stack_error};
 use n0_future::{Stream, StreamExt, task::AbortOnDropHandle};
 use tokio::sync::{OwnedMutexGuard, oneshot, watch};
@@ -39,8 +40,9 @@ const FOLLOW_RETRY: Duration = Duration::from_secs(5 * 60);
 
 /// A site: content named by its hash, or a Pkarr name.
 ///
-/// It displays and parses as its host label, `<z32>.blake3` or
-/// `<z32>.pkarr`, the subdomain of `localhost` the gateway serves it on.
+/// It displays and parses as its host label, `<z32>.blake3`, `<z32>.pkarr`
+/// or `<app>-<z32>.pkarr`, the subdomain of `localhost` the gateway serves
+/// it on.
 ///
 /// # Examples
 ///
@@ -58,21 +60,14 @@ pub enum Site {
     /// A blob or a collection, named by its root hash.
     Content(Hash),
     /// A Pkarr name, whose record points at content.
-    Name(PublicKey),
-}
-
-impl Site {
-    /// Returns the site of a Pkarr name given as its 32 key bytes.
-    pub(crate) fn name(key: &[u8; 32]) -> Option<Self> {
-        PublicKey::from_bytes(key).ok().map(Self::Name)
-    }
+    Name(PkarrName),
 }
 
 impl fmt::Display for Site {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Content(hash) => write!(f, "{}.blake3", z32::encode(hash.as_bytes())),
-            Self::Name(key) => write!(f, "{}.pkarr", z32::encode(key.as_bytes())),
+            Self::Name(name) => write!(f, "{name}.pkarr"),
         }
     }
 }
@@ -80,21 +75,91 @@ impl fmt::Display for Site {
 impl FromStr for Site {
     type Err = ParseSiteError;
 
-    /// Parses a host label, `<z32>.blake3` or `<z32>.pkarr`.
+    /// Parses a host label, `<z32>.blake3`, `<z32>.pkarr` or `<app>-<z32>.pkarr`.
     fn from_str(label: &str) -> Result<Self, Self::Err> {
         let (encoded, kind) = label.split_once('.').ok_or(e!(ParseSiteError))?;
-        let bytes = parse_z32_bytes(encoded).map_err(|_| e!(ParseSiteError))?;
         match kind {
-            "blake3" => Ok(Self::Content(Hash::from_bytes(bytes))),
-            "pkarr" => Self::name(&bytes).ok_or(e!(ParseSiteError)),
+            "blake3" => parse_z32_bytes(encoded)
+                .map(|bytes| Self::Content(Hash::from_bytes(bytes)))
+                .map_err(|_| e!(ParseSiteError)),
+            "pkarr" => encoded.parse().map(Self::Name),
             _ => Err(e!(ParseSiteError)),
         }
     }
 }
 
+/// A Pkarr name: the apex of a key, or an app of the key.
+///
+/// It displays and parses as its label, `<z32>` or `<app>-<z32>`. The
+/// record it selects in the key's packet is named `<z32>` or `<app>.<z32>`.
+/// See [`AppName`].
+///
+/// # Examples
+///
+/// ```
+/// use iroh_link_gateway::PkarrName;
+///
+/// let key = "yj4cnq6xi8ypq5jrdpb6dwzyqqbsh5cm4gpgnjbp7bt6z6fo8m6y";
+/// let name: PkarrName = format!("chat-{key}").parse().unwrap();
+/// assert_eq!(name.app.unwrap().as_str(), "chat");
+/// assert_eq!(name.record_name(), format!("chat.{key}"));
+/// assert_eq!(name.to_string(), format!("chat-{key}"));
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PkarrName {
+    /// The key whose signed packet has the record.
+    pub key: PublicKey,
+    /// The app, or `None` for the apex.
+    pub app: Option<AppName>,
+}
+
+impl PkarrName {
+    /// Returns the name of this name's record in the key's packet.
+    pub fn record_name(&self) -> String {
+        let key = z32::encode(self.key.as_bytes());
+        match self.app {
+            Some(app) => format!("{app}.{key}"),
+            None => key,
+        }
+    }
+}
+
+impl fmt::Display for PkarrName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(app) = self.app {
+            write!(f, "{app}-")?;
+        }
+        f.write_str(&z32::encode(self.key.as_bytes()))
+    }
+}
+
+impl FromStr for PkarrName {
+    type Err = ParseSiteError;
+
+    /// Parses a label, `<z32>` or `<app>-<z32>`.
+    fn from_str(label: &str) -> Result<Self, Self::Err> {
+        // z-base-32 has no `-`, so the key is the last 52 characters.
+        let split = label.len().checked_sub(52).filter(|_| label.is_ascii());
+        let (app, key) = match split {
+            Some(0) => (None, label),
+            Some(split) => {
+                let app = label[..split]
+                    .strip_suffix('-')
+                    .and_then(|app| app.parse::<AppName>().ok())
+                    .ok_or(e!(ParseSiteError))?;
+                (Some(app), &label[split..])
+            }
+            None => return Err(e!(ParseSiteError)),
+        };
+        let key = parse_z32_bytes(key).map_err(|_| e!(ParseSiteError))?;
+        let key = PublicKey::from_bytes(&key).map_err(|_| e!(ParseSiteError))?;
+        Ok(Self { key, app })
+    }
+}
+
 /// Rejection of a string that is not a site's host label.
 #[stack_error(derive, add_meta)]
-#[error("expected <z32>.blake3 or <z32>.pkarr")]
+#[error("expected <z32>.blake3, <z32>.pkarr or <app>-<z32>.pkarr")]
 pub struct ParseSiteError {}
 
 /// What the gateway stores for a site.
@@ -288,11 +353,11 @@ impl Gateway {
         let next = tag(local, offline_next_tag(site)).await?;
         let version = match site {
             Site::Content(hash) => Some(*hash),
-            Site::Name(key) => local
-                .record(&record_tag(key.as_bytes()), key.as_bytes())
+            Site::Name(name) => local
+                .record(&record_tag(name.key.as_bytes()), name.key.as_bytes())
                 .await
                 .as_ref()
-                .and_then(pkarr_redirect::record_content),
+                .and_then(|record| pkarr_redirect::record_content(record, name)),
         };
         let running = self.0.sites.saves().get(site).map(|s| (s.done, s.total));
         let state = match (&offline, next) {
@@ -415,7 +480,7 @@ impl Gateway {
         self.stop_save(site).await;
         let tags = local.store().tags();
         let record = match site {
-            Site::Name(key) => Some(offline_record_tag(key.as_bytes())),
+            Site::Name(name) => Some(offline_record_tag(name)),
             Site::Content(_) => None,
         };
         for name in [offline_next_tag(site), offline_tag(site)]
@@ -482,18 +547,14 @@ impl Gateway {
         let local = self.local()?;
         info!(%site, "forgetting site");
         let _guard = self.turn_off(local, site).await?;
-        if let Site::Name(key) = site {
+        if let Site::Name(name) = site {
             local
                 .store()
                 .tags()
-                .delete(record_tag(key.as_bytes()))
+                .delete(record_tag(name.key.as_bytes()))
                 .await
                 .map_err(store_failed)?;
-            self.0
-                .pkarr
-                .lock()
-                .expect("poisoned")
-                .remove(key.as_bytes());
+            self.0.pkarr.lock().expect("poisoned").remove(name);
         }
         let bytes = local
             .cache()
@@ -521,7 +582,7 @@ impl Gateway {
             .await?
             .into_iter()
             .filter_map(|site| match site {
-                Site::Name(key) => Some(*key.as_bytes()),
+                Site::Name(name) => Some(*name.key.as_bytes()),
                 Site::Content(_) => None,
             })
             .collect();
@@ -569,14 +630,12 @@ impl Gateway {
         self.0.sites.manual_updates.store(!on, Ordering::Relaxed);
     }
 
-    /// Starts saving the name `key` at `record`, unless an update to it failed recently.
-    pub(crate) fn follow(&self, key: &[u8; 32], record: n0_mainline::MutableItem) {
+    /// Starts saving `name` at `record`, unless an update to it failed recently.
+    pub(crate) fn follow(&self, name: PkarrName, record: n0_mainline::MutableItem) {
         if self.0.sites.manual_updates.load(Ordering::Relaxed) {
             return;
         }
-        let Some(site) = Site::name(key) else {
-            return;
-        };
+        let site = Site::Name(name);
         let failed = self.0.sites.failed_follows().get(&site).copied();
         if let Some((sequence, at)) = failed
             && sequence == record.seq()
@@ -782,15 +841,15 @@ impl Gateway {
         };
         let (root, record) = match site {
             Site::Content(hash) => (*hash, None),
-            Site::Name(key) => {
+            Site::Name(name) => {
                 let record = match record {
                     Some(record) => record,
-                    None => pkarr_redirect::lookup(self, *key.as_bytes(), Lookup::Save)
+                    None => pkarr_redirect::lookup(self, *name, Lookup::Save)
                         .await
                         .map_err(fetch_failed)?,
                 };
-                let root =
-                    pkarr_redirect::record_content(&record).ok_or(e!(SiteError::NotContent))?;
+                let root = pkarr_redirect::record_content(&record, name)
+                    .ok_or(e!(SiteError::NotContent))?;
                 (root, Some(record))
             }
         };
@@ -805,10 +864,9 @@ impl Gateway {
         }
         if current.is_some_and(|tag| tag.hash == root) {
             // The same content, perhaps under a newer record.
-            if let (Site::Name(key), Some(record)) = (site, &record) {
-                let key = key.as_bytes();
-                let tag = offline_record_tag(key);
-                let stored = local.record(&tag, key).await;
+            if let (Site::Name(name), Some(record)) = (site, &record) {
+                let tag = offline_record_tag(name);
+                let stored = local.record(&tag, name.key.as_bytes()).await;
                 if stored.is_none_or(|stored| stored.seq() < record.seq()) {
                     local.write_record(&tag, record).await;
                 }
@@ -842,10 +900,8 @@ impl Gateway {
             .map_err(store_failed)?;
         // A stop before this leaves the older record, which the next lookup
         // that finds the newer one replaces.
-        if let (Site::Name(key), Some(record)) = (site, &plan.record) {
-            local
-                .write_record(&offline_record_tag(key.as_bytes()), record)
-                .await;
+        if let (Site::Name(name), Some(record)) = (site, &plan.record) {
+            local.write_record(&offline_record_tag(name), record).await;
         }
         info!(%site, content = ?plan.content, "site available offline");
         Ok(())
@@ -947,10 +1003,14 @@ mod tests {
             // A complete blob that cannot be a hash sequence needs no network.
             let root = store.blobs().add_bytes(vec![1; 100]).await.unwrap().hash;
             let key = n0_mainline::SigningKey::from_bytes(&[5; 32]);
-            let site = Site::name(key.verifying_key().as_bytes()).unwrap();
+            let name = PkarrName {
+                key: PublicKey::from_bytes(key.verifying_key().as_bytes()).unwrap(),
+                app: None,
+            };
+            let site = Site::Name(name);
 
             // The lookup started while the name was on, and ends now.
-            gateway.follow(key.verifying_key().as_bytes(), record(&key, root, 2));
+            gateway.follow(name, record(&key, root, 2));
             while gateway.0.sites.saves().contains_key(&site) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
@@ -971,15 +1031,28 @@ mod tests {
         let content = Site::Content(Hash::new(b"site"));
         assert_eq!(content.to_string().parse::<Site>().unwrap(), content);
         let key = iroh::SecretKey::from_bytes(&[3; 32]).public();
-        let name = Site::Name(key);
+        let encoded = z32::encode(key.as_bytes());
+        let name = Site::Name(PkarrName { key, app: None });
         let label = name.to_string();
-        assert_eq!(label, format!("{}.pkarr", z32::encode(key.as_bytes())));
+        assert_eq!(label, format!("{encoded}.pkarr"));
         assert_eq!(label.parse::<Site>().unwrap(), name);
+        let app = Site::Name(PkarrName {
+            key,
+            app: Some("my-app".parse().unwrap()),
+        });
+        assert_eq!(app.to_string(), format!("my-app-{encoded}.pkarr"));
+        assert_eq!(app.to_string().parse::<Site>().unwrap(), app);
         for bad in [
             "",
             "x.blake3",
             "example.com",
             &label.replace(".pkarr", ".dns"),
+            &format!("-{encoded}.pkarr"),
+            &format!("app{encoded}.pkarr"),
+            &format!("a--b-{encoded}.pkarr"),
+            &format!("Chat-{encoded}.pkarr"),
+            &format!("much-too-long-{encoded}.pkarr"),
+            &format!("app-{encoded}.blake3"),
         ] {
             assert!(bad.parse::<Site>().is_err(), "{bad}");
         }

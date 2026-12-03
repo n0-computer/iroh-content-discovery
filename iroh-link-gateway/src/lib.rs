@@ -63,9 +63,10 @@ mod site;
 /// The cache crate, whose [`BlobCache`] the gateway stores content in.
 pub use iroh_blobs_cache;
 use iroh_blobs_cache::{BlobCache, CacheConfig};
+pub use iroh_mainline_endpoint_discovery::AppName;
 pub use providers::filter_verified_providers;
 use ranges::Selection;
-pub use site::{Offline, ParseSiteError, Site, SiteError, SiteInfo, Storage};
+pub use site::{Offline, ParseSiteError, PkarrName, Site, SiteError, SiteInfo, Storage};
 
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(60);
 /// Deadline for finding a verified provider.
@@ -843,8 +844,13 @@ async fn rewrite_subdomain(mut request: Request) -> Request {
     let Some((label, route)) = host.as_deref().and_then(|host| {
         SUBDOMAIN_ROUTES.iter().find_map(|(suffix, route)| {
             let label = host.strip_suffix(suffix)?;
-            // Hashes and keys are both 32 bytes in z-base-32.
-            parse_z32_bytes(label).ok().map(|_| (label, route))
+            // Hashes and keys are both 32 bytes in z-base-32. A Pkarr key
+            // may have an app before it, as `<app>-<key>`.
+            let valid = match *route {
+                "pkarr" => label.parse::<PkarrName>().is_ok(),
+                _ => parse_z32_bytes(label).is_ok(),
+            };
+            valid.then_some((label, route))
         })
     }) else {
         return request;

@@ -1,4 +1,4 @@
-//! Publishes an apex HTTPS record and keeps its signed packet alive on Mainline.
+//! Publishes an HTTPS record of a key, at its apex or as an app, and keeps it alive on Mainline.
 
 use std::{
     fs::{File, OpenOptions},
@@ -7,7 +7,7 @@ use std::{
 };
 
 use clap::Parser;
-use iroh_mainline_endpoint_discovery::{PKARR_DOMAIN, PkarrPublisher, pkarr_name};
+use iroh_mainline_endpoint_discovery::{AppName, PKARR_DOMAIN, PkarrPublisher, pkarr_name};
 use n0_error::{Result, StackResultExt, StdResultExt, anyerr};
 use n0_mainline::{Dht, SigningKey};
 
@@ -21,6 +21,11 @@ struct Args {
     /// Without this option, a temporary identity is generated for this run.
     #[arg(long)]
     key_file: Option<PathBuf>,
+    /// Publish the target as this app of the key, at `<app>-<key>.pkarr.net`.
+    ///
+    /// 1 to 10 lowercase letters and digits, in groups joined by single hyphens.
+    #[arg(long)]
+    app: Option<AppName>,
 }
 
 fn load_key(path: Option<&Path>) -> Result<SigningKey> {
@@ -67,8 +72,13 @@ async fn main() -> Result<()> {
         .build()
         .std_context("failed to bind the Mainline socket")?;
     let publisher = PkarrPublisher::new(dht);
-    publisher.set_https(&key, "", &args.target)?;
+    let app = args.app.map_or(String::new(), |app| app.to_string());
+    publisher.set_https(&key, &app, &args.target)?;
     let public_key = pkarr_name(&key.verifying_key().to_bytes());
+    let label = match args.app {
+        Some(app) => format!("{app}-{public_key}"),
+        None => public_key.clone(),
+    };
     println!(
         "Publishing HTTPS target {} on the public Mainline DHT...",
         args.target
@@ -81,8 +91,8 @@ async fn main() -> Result<()> {
         // The first publish reports failures; the publisher's own task then
         // keeps the name alive.
         publisher.publish_all().await?;
-        println!("Published: https://{public_key}.{PKARR_DOMAIN}/");
-        println!("Local origin: http://{public_key}.pkarr.localhost:45475/");
+        println!("Published: https://{label}.{PKARR_DOMAIN}/");
+        println!("Local origin: http://{label}.pkarr.localhost:45475/");
         println!("Republishing every ten minutes. Press Ctrl-C to stop.");
         std::future::pending().await
     };

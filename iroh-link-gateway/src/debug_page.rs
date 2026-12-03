@@ -41,7 +41,9 @@ use simple_dns::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::{Gateway, LISTING_CSS, Private, Site, format_size, html_escape, pkarr_redirect};
+use crate::{
+    Gateway, LISTING_CSS, PkarrName, Private, Site, format_size, html_escape, pkarr_redirect,
+};
 
 /// How long to keep collecting answers from Mainline.
 const MAINLINE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -117,25 +119,28 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
     html
 }
 
-/// Renders the Pkarr page for `key`, linking to its content target's debug page.
+/// Renders the Pkarr page for `name`, linking to its content target's debug page.
+///
+/// It shows the whole packet of the key, with the records of its apps.
 ///
 /// `host` is the request's `Host` header when it came in on a Pkarr
 /// subdomain, used to link to the content's debug page on the same port.
 pub(crate) async fn pkarr(
     gateway: &Gateway,
-    key: &[u8; 32],
+    name: &PkarrName,
     encoded: &str,
     host: Option<&str>,
     headers: &HeaderMap,
 ) -> Response {
     let gateway = gateway.clone();
-    let key = *key;
+    let key = *name.key.as_bytes();
+    let record = name.record_name();
     let encoded = encoded.to_owned();
     let host = host.map(str::to_owned);
     let previous = if from_page(headers) {
         Vec::new()
     } else {
-        gateway.0.pkarr.lock().expect("poisoned").previous(&key)
+        gateway.0.pkarr.lock().expect("poisoned").previous(name)
     };
     let private = !previous.is_empty();
     let mut response = streamed_page(
@@ -160,7 +165,7 @@ pub(crate) async fn pkarr(
                         .show({
                             let page = PkarrPage {
                                 key: &key,
-                                encoded: &encoded,
+                                record: &record,
                                 host: host.as_deref(),
                                 items: &items,
                                 previous: &previous,
@@ -174,7 +179,7 @@ pub(crate) async fn pkarr(
             let note = mainline_note(tokio::time::timeout(MAINLINE_TIMEOUT, lookup).await);
             let page = PkarrPage {
                 key: &key,
-                encoded: &encoded,
+                record: &record,
                 host: host.as_deref(),
                 items: &items,
                 previous: &previous,
@@ -193,7 +198,8 @@ pub(crate) async fn pkarr(
 /// What the Pkarr page shows: the answers Mainline returned for a key.
 struct PkarrPage<'a> {
     key: &'a [u8; 32],
-    encoded: &'a str,
+    /// The name of the record that the page's name selects.
+    record: &'a str,
     /// The request's `Host` header when it came in on a Pkarr subdomain.
     host: Option<&'a str>,
     items: &'a [n0_mainline::MutableItem],
@@ -206,7 +212,7 @@ impl PkarrPage<'_> {
     fn render(&self, note: Option<&str>, elapsed: Duration) -> String {
         let Self {
             key,
-            encoded,
+            record,
             host,
             items,
             previous,
@@ -245,7 +251,7 @@ impl PkarrPage<'_> {
         match newest {
             None => body.push_str("<p>No record found.</p>\n"),
             Some(item) => {
-                match text(encoded, item.value()) {
+                match text(&z32::encode(key), item.value()) {
                     Ok(text) => body.push_str(&format!(
                         "<h1>Record</h1>\n<pre>{}</pre>\n",
                         html_escape(&text)
@@ -257,7 +263,7 @@ impl PkarrPage<'_> {
                 }
                 content = Packet::parse(item.value())
                     .ok()
-                    .and_then(|packet| pkarr_redirect::target(&packet, encoded))
+                    .and_then(|packet| pkarr_redirect::target(&packet, record))
                     .and_then(|authority| pkarr_redirect::content_hash(&authority));
             }
         }
