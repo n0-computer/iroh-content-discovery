@@ -8,6 +8,7 @@
 use std::{ops::Range, sync::Arc};
 
 use axum::http::StatusCode;
+use bao_tree::{ChunkNum, ChunkRanges};
 use bytes::Bytes;
 use iroh::endpoint::Connection;
 use iroh_blobs::{
@@ -266,29 +267,59 @@ impl Local {
         let store = self.store().clone();
         Ok(async_stream::try_stream! {
             let _temp_tag = temp_tag;
+            // The first window is in the store already.
+            let mut first = true;
             while let Some(current) = window {
-                let mut data = store.export_ranges(hash, current.clone()).stream();
+                if first {
+                    first = false;
+                    let mut data = std::pin::pin!(export(&store, hash, current.clone()));
+                    while let Some(bytes) = data.next().await {
+                        yield bytes?;
+                    }
+                    window = windows.next();
+                    continue;
+                }
+                // Later windows go out as their chunks arrive. A client such
+                // as Android's download manager gives up after 20 s without
+                // a byte, and a window can take longer than that.
+                let updates = store.observe(hash).stream().await.map_err(std::io::Error::other)?;
+                let mut updates = std::pin::pin!(updates);
+                let mut fill = std::pin::pin!(fetcher.fill(&current));
+                let (mut filled, mut observing) = (false, true);
                 let mut offset = current.start;
-                while let Some(item) = data.next().await {
-                    match item {
-                        ExportRangesItem::Size(_) => {}
-                        ExportRangesItem::Data(leaf) => {
-                            if leaf.offset != offset {
-                                Err(std::io::Error::other("noncontiguous data in the store"))?;
-                            }
-                            offset += leaf.data.len() as u64;
-                            yield leaf.data;
+                while offset < current.end {
+                    let event = tokio::select! {
+                        result = &mut fill, if !filled => Event::Filled(result),
+                        update = updates.next(), if observing => Event::Update(update),
+                    };
+                    let have = match event {
+                        Event::Filled(result) => {
+                            result?;
+                            filled = true;
+                            store.observe(hash).await.map_err(std::io::Error::other)?.ranges
                         }
-                        ExportRangesItem::Error(error) => Err(std::io::Error::other(error))?,
+                        Event::Update(Some(bitfield)) => bitfield.ranges,
+                        Event::Update(None) => {
+                            observing = false;
+                            continue;
+                        }
+                    };
+                    let end = available_end(&have, offset, current.end);
+                    if end > offset {
+                        let mut data = std::pin::pin!(export(&store, hash, offset..end));
+                        while let Some(bytes) = data.next().await {
+                            yield bytes?;
+                        }
+                        offset = end;
+                    } else if filled {
+                        Err(std::io::Error::other("incomplete data in the store"))?;
                     }
                 }
-                if offset != current.end {
-                    Err(std::io::Error::other("incomplete data in the store"))?;
+                // All bytes arrived. The fill still checks the range and counts the miss.
+                if !filled {
+                    fill.await?;
                 }
                 window = windows.next();
-                if let Some(next) = &window {
-                    fetcher.fill(next).await?;
-                }
             }
         })
     }
@@ -499,7 +530,7 @@ impl Fetcher {
     }
 
     /// Returns the chunks of the blob in the store.
-    async fn have(&self) -> Result<bao_tree::ChunkRanges, HttpError> {
+    async fn have(&self) -> Result<ChunkRanges, HttpError> {
         let bitfield = self
             .cache
             .store()
@@ -507,6 +538,52 @@ impl Fetcher {
             .await
             .map_err(|error| store_failed("observe", self.hash, error))?;
         Ok(bitfield.ranges)
+    }
+}
+
+/// What a window's stream waits for: the end of its fill, or new chunks in the store.
+enum Event<U> {
+    Filled(Result<(), HttpError>),
+    Update(Option<U>),
+}
+
+/// Streams `range` of `hash` from the store, which must have all of it.
+fn export(
+    store: &Store,
+    hash: Hash,
+    range: Range<u64>,
+) -> impl Stream<Item = std::io::Result<Bytes>> + use<> {
+    let data = store.export_ranges(hash, range.clone()).stream();
+    async_stream::try_stream! {
+        let mut data = std::pin::pin!(data);
+        let mut offset = range.start;
+        while let Some(item) = data.next().await {
+            match item {
+                ExportRangesItem::Size(_) => {}
+                ExportRangesItem::Data(leaf) => {
+                    if leaf.offset != offset {
+                        Err(std::io::Error::other("noncontiguous data in the store"))?;
+                    }
+                    offset += leaf.data.len() as u64;
+                    yield leaf.data;
+                }
+                ExportRangesItem::Error(error) => Err(std::io::Error::other(error))?,
+            }
+        }
+        if offset != range.end {
+            Err(std::io::Error::other("incomplete data in the store"))?;
+        }
+    }
+}
+
+/// Returns where the bytes from `offset` that the chunks `have` cover end, at most at `end`.
+///
+/// Returns `offset` if the chunk at `offset` is missing.
+fn available_end(have: &ChunkRanges, offset: u64, end: u64) -> u64 {
+    let wanted = ChunkRanges::from(ChunkNum::full_chunks(offset)..ChunkNum::chunks(end));
+    match (wanted - have.clone()).boundaries().first() {
+        Some(missing) => missing.to_bytes().clamp(offset, end),
+        None => end,
     }
 }
 
@@ -554,6 +631,18 @@ fn store_failed(operation: &'static str, hash: Hash, error: impl std::fmt::Displ
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn available_bytes_end_at_the_first_missing_chunk() {
+        let have = ChunkRanges::from(ChunkNum(0)..ChunkNum(4)) | ChunkRanges::from(ChunkNum(6)..);
+        // Chunks are 1024 bytes. The run from chunk 0 ends before chunk 4.
+        assert_eq!(available_end(&have, 100, 10_000), 4096);
+        assert_eq!(available_end(&have, 100, 3000), 3000);
+        // Chunk 4 is missing, so nothing from inside it is available.
+        assert_eq!(available_end(&have, 4096, 10_000), 4096);
+        assert_eq!(available_end(&have, 4500, 10_000), 4500);
+        assert_eq!(available_end(&have, 6144, 10_000), 10_000);
+    }
 
     #[test]
     fn windows_double_up_to_the_largest_and_cover_the_range() {

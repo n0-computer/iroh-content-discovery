@@ -388,6 +388,30 @@ async fn a_download_of_cached_content_comes_from_the_store() {
 }
 
 #[tokio::test]
+async fn a_read_of_several_windows_is_served_whole_and_cached() {
+    within(60, async {
+        let provider = Provider::new().await;
+        // Larger than the first windows, so later ones stream while they arrive.
+        let bytes = data(6, 20 * PART);
+        let hash = provider.add(bytes.clone()).await;
+        let (_dir, cache) = temp_cache().await;
+        let base = serve(Gateway::with_cache(
+            provider.client().await,
+            None,
+            cache.clone(),
+        ))
+        .await;
+        let encoded = z32::encode(hash.as_bytes());
+        let url = format!("{base}/blake3/{encoded}?{}", provider.hint());
+        assert_eq!(get(&url).await.as_ref(), bytes.as_slice());
+        let stored = cache.store().observe(hash).await.unwrap();
+        assert!(stored.is_complete(), "{stored:?}");
+        close(&cache).await;
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn multiple_ranges_are_served_from_the_store() {
     within(60, async {
         let provider = Provider::new().await;
