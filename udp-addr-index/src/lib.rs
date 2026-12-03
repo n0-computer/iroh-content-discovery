@@ -44,7 +44,8 @@ pub struct Limits {
     /// Maximum number of live mappings per publishing IPv4 address.
     ///
     /// The map key includes the port, so without this one host could claim a
-    /// mapping per source port.
+    /// mapping per source port. At the limit, a new mapping of that address
+    /// displaces its mapping nearest to expiry.
     pub max_entries_per_ip: usize,
     /// How long an accepted value remains live.
     pub value_ttl_secs: u64,
