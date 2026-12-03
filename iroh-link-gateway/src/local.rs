@@ -20,7 +20,10 @@ use iroh_blobs::{
 };
 use iroh_blobs_cache::BlobCache;
 use iroh_mainline_endpoint_discovery::{decode_signed_packet, encode_signed_packet};
-use n0_future::{Stream, StreamExt};
+use n0_future::{
+    Stream, StreamExt,
+    task::{self, AbortOnDropHandle},
+};
 use tracing::{debug, warn};
 
 use crate::{
@@ -266,6 +269,7 @@ impl Local {
             fetcher.fill(first).await?;
         }
         let store = self.store().clone();
+        let mut fetcher = Some(fetcher);
         Ok(async_stream::try_stream! {
             let _temp_tag = temp_tag;
             // The first window is in the store already.
@@ -285,7 +289,17 @@ impl Local {
                 // a byte, and a window can take longer than that.
                 let updates = store.observe(hash).stream().await.map_err(std::io::Error::other)?;
                 let mut updates = std::pin::pin!(updates);
-                let mut fill = std::pin::pin!(fetcher.fill(&current));
+                // The fill runs in a task of its own, so it goes on while the
+                // client pauses reading. Its read timeout is for the provider,
+                // not for the client.
+                let mut fill = AbortOnDropHandle::new(task::spawn({
+                    let window = current.clone();
+                    let mut fetcher = fetcher.take().expect("each fill returns the fetcher");
+                    async move {
+                        let result = fetcher.fill(&window).await;
+                        (fetcher, result)
+                    }
+                }));
                 let (mut filled, mut observing) = (false, true);
                 let mut offset = current.start;
                 while offset < current.end {
@@ -294,7 +308,9 @@ impl Local {
                         update = updates.next(), if observing => Event::Update(update),
                     };
                     let have = match event {
-                        Event::Filled(result) => {
+                        Event::Filled(joined) => {
+                            let (returned, result) = joined.map_err(std::io::Error::other)?;
+                            fetcher = Some(returned);
                             result?;
                             filled = true;
                             store.observe(hash).await.map_err(std::io::Error::other)?.ranges
@@ -318,7 +334,9 @@ impl Local {
                 }
                 // All bytes arrived. The fill still checks the range and counts the miss.
                 if !filled {
-                    fill.await?;
+                    let (returned, result) = fill.await.map_err(std::io::Error::other)?;
+                    fetcher = Some(returned);
+                    result?;
                 }
                 window = windows.next();
             }
@@ -545,8 +563,8 @@ impl Fetcher {
 }
 
 /// What a window's stream waits for: the end of its fill, or new chunks in the store.
-enum Event<U> {
-    Filled(Result<(), HttpError>),
+enum Event<F, U> {
+    Filled(F),
     Update(Option<U>),
 }
 
