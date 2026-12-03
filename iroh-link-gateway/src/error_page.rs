@@ -10,7 +10,7 @@ use axum::{
     response::Response,
 };
 
-use crate::html_escape;
+use crate::{PAGE_CSS, PATH_NOT_FOUND, html_escape};
 
 /// When to try again after a failure that should pass within seconds.
 pub(crate) const RETRY_SOON: Duration = Duration::from_secs(10);
@@ -77,35 +77,52 @@ pub(crate) async fn html(request: Request, next: Next) -> Response {
     response
 }
 
+/// Renders the page for `failure`, in the style of a browser's own error pages.
+///
+/// The headline says what happened in plain words. The gateway's reason
+/// follows, then the status as a small code line.
 fn render(status: StatusCode, failure: &Failure) -> String {
-    let title = format!(
-        "{} {}",
-        status.as_str(),
-        status.canonical_reason().unwrap_or("")
-    );
+    let headline = headline(status, &failure.message);
     let mut message = html_escape(&failure.message);
     if let Some(first) = message.get_mut(..1) {
         first.make_ascii_uppercase();
     }
-    let reload = failure.retry.map(reload_script).unwrap_or_default();
+    let code = status.as_str();
+    let (reload_line, reload) = match failure.retry {
+        Some(retry) => (
+            "<p class=\"meta\" id=\"reload\"></p>\n",
+            reload_script(retry),
+        ),
+        None => ("", String::new()),
+    };
     format!(
         r#"<!doctype html>
 <html lang="en">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{title}</title>
-<style>
-body {{ font: 16px/1.5 system-ui, sans-serif; max-width: 40rem; margin: 4rem auto; padding: 0 1rem; color-scheme: light dark; }}
-h1 {{ font-size: 1.25rem; font-weight: 600; }}
-.status {{ color: GrayText; }}
-</style>
-<h1>{message}</h1>
-<p><span id="reload"></span><a href="">Try again</a></p>
+<title>{headline}</title>
+<style>{PAGE_CSS}</style>
+<main>
+<h1>{headline}</h1>
+<p>{message}</p>
+{reload_line}<p class="code">HTTP ERROR {code}</p>
+<a class="button" href="">Try again</a>
+</main>
 {reload}
-<p class="status">iroh-link gateway: {title}</p>
 </html>
 "#
     )
+}
+
+/// Returns the headline for a failure with `status` and `message`.
+fn headline(status: StatusCode, message: &str) -> &'static str {
+    if message == PATH_NOT_FOUND.message {
+        "This page can't be found"
+    } else if status == StatusCode::BAD_REQUEST {
+        "This link isn't valid"
+    } else {
+        "This site can't be reached"
+    }
 }
 
 /// Returns a script that reloads the page with backoff, starting at `retry`.
@@ -128,7 +145,7 @@ fn reload_script(retry: Duration) -> String {
     if (saved && Date.now() - saved.at < {forget_ms}) reloads = saved.reloads;
     if (reloads >= {MAX_RELOADS}) {{
       sessionStorage.removeItem(key);
-      status.textContent = "Stopped trying again after {MAX_RELOADS} attempts. ";
+      status.textContent = "Stopped trying again after {MAX_RELOADS} attempts.";
       return;
     }}
     sessionStorage.setItem(key, JSON.stringify({{ reloads: reloads + 1, at: Date.now() }}));
@@ -136,7 +153,7 @@ fn reload_script(retry: Duration) -> String {
     return;
   }}
   let left = Math.min({first} * 2 ** reloads, {max_delay});
-  const show = () => {{ status.textContent = `Trying again in ${{left}} s. `; }};
+  const show = () => {{ status.textContent = `Trying again in ${{left}} s.`; }};
   show();
   setInterval(() => {{
     left -= 1;
@@ -162,7 +179,9 @@ mod tests {
     #[test]
     fn the_message_is_escaped() {
         let page = render(StatusCode::NOT_FOUND, &failure(None));
-        assert!(page.contains("<h1>No &lt;packet&gt;</h1>"));
+        assert!(page.contains("<p>No &lt;packet&gt;</p>"));
+        assert!(page.contains("<h1>This site can't be reached</h1>"));
+        assert!(page.contains("HTTP ERROR 404"));
     }
 
     #[test]
@@ -182,5 +201,22 @@ mod tests {
         let page = render(StatusCode::UNPROCESSABLE_ENTITY, &failure(None));
         assert!(!page.contains("<script>"));
         assert!(page.contains("Try again"));
+    }
+
+    #[test]
+    fn the_headline_names_the_failure() {
+        let page = |status, message: &'static str| {
+            render(
+                status,
+                &Failure {
+                    message: message.into(),
+                    retry: None,
+                },
+            )
+        };
+        let missing = page(StatusCode::NOT_FOUND, "path not found in collection");
+        assert!(missing.contains("<h1>This page can't be found</h1>"));
+        let invalid = page(StatusCode::BAD_REQUEST, "invalid z-base-32 BLAKE3 hash");
+        assert!(invalid.contains("<h1>This link isn't valid</h1>"));
     }
 }

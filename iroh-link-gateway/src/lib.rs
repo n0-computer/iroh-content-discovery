@@ -156,6 +156,8 @@ const SIZE_SLOTS: NonZeroUsize = NonZeroUsize::new(4096).expect("nonzero");
 /// Concurrent size requests per collection listing.
 const SIZE_REQUESTS: usize = 16;
 const LISTING_CSS: &str = include_str!("listing.css");
+/// Styles of the error and debug pages.
+const PAGE_CSS: &str = include_str!("page.css");
 /// The file a directory serves instead of its listing.
 const INDEX_FILE: &str = "index.html";
 /// Path separator in listing headings; `<wbr>` lets long paths wrap after it.
