@@ -8,7 +8,7 @@ use common::{
     Network, Provider, close, data, get, get_with, serve, temp_cache, until_offline, within,
 };
 use iroh_blobs::Hash;
-use iroh_link_gateway::{Gateway, Offline, Site, iroh_blobs_cache::BlobCache};
+use iroh_link_gateway::{Gateway, Offline, PkarrName, Site, iroh_blobs_cache::BlobCache};
 use iroh_mainline_endpoint_discovery::{BLAKE3_DOMAIN, encode_signed_packet};
 use n0_future::StreamExt;
 use n0_mainline::{MutableItem, SigningKey};
@@ -181,7 +181,10 @@ impl Moved {
     }
 
     fn site_of(key: &SigningKey) -> Site {
-        Site::Name(iroh::PublicKey::from_bytes(key.verifying_key().as_bytes()).unwrap())
+        Site::Name(PkarrName {
+            key: iroh::PublicKey::from_bytes(key.verifying_key().as_bytes()).unwrap(),
+            app: None,
+        })
     }
 
     fn site(&self) -> Site {

@@ -22,7 +22,8 @@ use n0_future::{Stream, StreamExt};
 use tracing::{debug, warn};
 
 use crate::{
-    Gateway, HttpError, MAX_COLLECTION_ROOT_BYTES, READ_TIMEOUT, Site, SiteError, chunks_for,
+    Gateway, HttpError, MAX_COLLECTION_ROOT_BYTES, PkarrName, READ_TIMEOUT, Site, SiteError,
+    chunks_for,
     site::{fetch_failed, store_failed as site_store_failed},
 };
 
@@ -404,9 +405,11 @@ pub(crate) fn offline_next_tag(site: &Site) -> String {
     format!("{OFFLINE_NEXT_PREFIX}{site}")
 }
 
-/// Returns the tag of the record that points at an offline name's content.
-pub(crate) fn offline_record_tag(key: &[u8; 32]) -> String {
-    format!("offline-record/{}", z32::encode(key))
+/// Returns the tag of the record that points at the content of `name` offline.
+///
+/// The apex of a key keeps the tag `offline-record/<key>`.
+pub(crate) fn offline_record_tag(name: &PkarrName) -> String {
+    format!("offline-record/{name}")
 }
 
 /// Tag prefix of the content of sites available offline.

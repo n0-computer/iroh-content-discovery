@@ -163,6 +163,40 @@ It republishes every ten minutes, retries transient failures after thirty
 seconds, and exits on Ctrl-C or a sequence conflict. Stopping does not delete
 the record immediately; the DHT eventually expires it without republication.
 
+### Apps of a key
+
+One key can publish several apps besides its apex. Each app has its own
+origin, and its link puts the app before the key in one DNS label:
+
+| | Apex | App `chat` |
+| --- | --- | --- |
+| Link | `https://<key>.pkarr.net/` | `https://chat-<key>.pkarr.net/` |
+| Local origin | `http://<key>.pkarr.localhost:45475/` | `http://chat-<key>.pkarr.localhost:45475/` |
+| Path | `/pkarr/<key>/` | `/pkarr/chat-<key>/` |
+| Record in the packet | `<key>` | `chat.<key>` |
+
+One label keeps the link under the `*.pkarr.net` certificate, which does not
+cover a deeper name such as `chat.<key>.pkarr.net`. A label has at most 63
+bytes and the key takes 52, so an app name has 1 to 10 lowercase letters and
+digits, in groups joined by single hyphens. z-base-32 has no `-`, so the key
+is always the last 52 characters.
+
+All apps of a key share its one signed packet, so one lookup serves them all.
+Each app is a site of its own: it has its own cache group, its own earlier
+contents, and is kept offline on its own. Publish an app with
+`PkarrPublisher::set_app`, or with the example:
+
+```sh
+cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --key-file /tmp/pkarr-apps.key --app chat
+```
+
+The example publishes one name per process, so it uses a key file of its own
+here. With the key file of the apex example, it would replace the apex.
+
+One publisher process holds all names of a key. A second process that
+publishes the same key replaces the packet, with the names of the first one
+gone, at its next round.
+
 `/pkarr/<public-key>` and `/pkarr/<public-key>/path?query` resolve a Pkarr
 public key (canonical lowercase z-base-32) through the same Mainline node.
 On a cache miss, the gateway uses the first verified BEP44 item returned by
@@ -286,7 +320,7 @@ default 1024, on the command line) adds an iroh-blobs store, bounded by
 - The newest verified Pkarr record of each name is stored under
   `pkarr/<key>`, and used when a lookup fails or finds an older one.
 - Every blob served for a site is cached in the site's group, its host
-  label (`<z32>.blake3` or `<z32>.pkarr`). `?download` responses are not
+  label (`<z32>.blake3`, `<z32>.pkarr` or `<app>-<z32>.pkarr`). `?download` responses are not
   cached: garbage collection deletes what they fetched.
 - `http://localhost:<port>/debug/cache` shows the cache's usage, counters,
   and sites. It answers only when opened directly, not to a page.
