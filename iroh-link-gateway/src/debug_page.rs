@@ -37,7 +37,7 @@ use simple_dns::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::{Gateway, LISTING_CSS, html_escape, pkarr_redirect};
+use crate::{Gateway, PAGE_CSS, html_escape, pkarr_redirect};
 
 /// How long to keep collecting answers from Mainline.
 const MAINLINE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -95,7 +95,7 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
         .await;
     let mut html = format!(
         "<p class=\"meta\">{} providers named by links, asked before Mainline.</p>\n\
-         <table>\n<tr><td>Endpoint</td><td class=\"size\">Probe</td></tr>\n",
+         <table>\n<tr><th>Endpoint</th><th class=\"size\">Probe</th></tr>\n",
         probes.len()
     );
     for (provider, probe) in &probes {
@@ -205,8 +205,8 @@ impl PkarrPage<'_> {
         }
         if !answers.is_empty() {
             body.push_str(
-                "<table>\n<tr><td>Sequence</td><td class=\"size\">Published</td>\
-                 <td class=\"size\">Answers</td></tr>\n",
+                "<table>\n<tr><th>Sequence</th><th class=\"size\">Published</th>\
+                 <th class=\"size\">Answers</th></tr>\n",
             );
             for (seq, count) in answers.iter().rev() {
                 body.push_str(&format!(
@@ -226,7 +226,7 @@ impl PkarrPage<'_> {
             Some(item) => {
                 match text(encoded, item.value()) {
                     Ok(text) => body.push_str(&format!(
-                        "<h1>Record</h1>\n<pre>{}</pre>\n",
+                        "<h2>Record</h2>\n<pre>{}</pre>\n",
                         html_escape(&text)
                     )),
                     Err(error) => body.push_str(&format!(
@@ -476,8 +476,8 @@ fn render_providers(
         html.push_str(&format!("<p class=\"meta\">{}</p>\n", html_escape(note)));
     }
     html.push_str(
-        "<table>\n<tr><td>Peer</td><td>Endpoint</td><td class=\"size\">Record age</td>\
-         <td class=\"size\">Probe</td></tr>\n",
+        "<table>\n<tr><th>Peer</th><th>Endpoint</th><th class=\"size\">Record age</th>\
+         <th class=\"size\">Probe</th></tr>\n",
     );
     for (peer, resolution) in rows.iter().copied() {
         let (endpoint, age, probe) = match resolution {
@@ -569,7 +569,8 @@ where
         "<!DOCTYPE html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n\
          <meta name=\"color-scheme\" content=\"light dark\">\n\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n\
-         <title>{title}</title>\n<style>{LISTING_CSS}</style>\n<h1>{title}</h1>\n"
+         <title>{title}</title>\n<style>{PAGE_CSS}</style>\n\
+         <main class=\"wide\">\n<h1>{title}</h1>\n"
     );
     let (tx, rx) = mpsc::channel(4);
     let closed = tx.clone();
