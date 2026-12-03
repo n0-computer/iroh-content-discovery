@@ -125,6 +125,10 @@ pub(crate) const NOT_CONNECTED: HttpError = HttpError {
     retry: Some(error_page::RETRY_NOT_CONNECTED),
 };
 
+/// The answer when a collection has nothing at the requested path.
+pub(crate) const PATH_NOT_FOUND: HttpError =
+    HttpError::new(StatusCode::NOT_FOUND, "path not found in collection");
+
 /// Providers kept for repeated seeks, and collections kept for repeated paths.
 const SOURCE_SLOTS: NonZeroUsize = NonZeroUsize::new(128).expect("nonzero");
 /// Verified sizes kept for listings, which are cheap to hold and slow to fetch.
@@ -133,6 +137,8 @@ const SIZE_SLOTS: NonZeroUsize = NonZeroUsize::new(4096).expect("nonzero");
 /// Concurrent size requests per collection listing.
 const SIZE_REQUESTS: usize = 16;
 const LISTING_CSS: &str = include_str!("listing.css");
+/// Styles of the error and debug pages.
+const PAGE_CSS: &str = include_str!("page.css");
 /// The file a directory serves instead of its listing.
 const INDEX_FILE: &str = "index.html";
 /// Path separator in listing headings; `<wbr>` lets long paths wrap after it.
@@ -1121,10 +1127,7 @@ async fn collection_entry(
     } else {
         format!("{path}/")
     };
-    let entries = Entries::new(&dir, &collection).ok_or(HttpError::new(
-        StatusCode::NOT_FOUND,
-        "path not found in collection",
-    ))?;
+    let entries = Entries::new(&dir, &collection).ok_or(PATH_NOT_FOUND)?;
     let listing_flag = has_flag(query.as_deref(), "listing");
     if !listing_flag
         && let Some(&(_, hash)) = entries.files.iter().find(|(name, _)| *name == INDEX_FILE)
