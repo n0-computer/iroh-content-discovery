@@ -95,7 +95,14 @@ async fn served_content_is_cached_and_served_offline() {
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CONTENT_TYPE], "application/wasm");
         assert_eq!(res.bytes().await.unwrap().as_ref(), big.as_slice());
-        let stats = cache.stats();
+        // A window's fill counts its hit as it ends, which can be just
+        // after the client has the last byte.
+        let start = Instant::now();
+        let mut stats = cache.stats();
+        while stats.hit_bytes < BIG as u64 && start.elapsed() < Duration::from_secs(5) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            stats = cache.stats();
+        }
         assert!(stats.hit_bytes >= BIG as u64, "{stats:?}");
         get(&format!("{base}/blake3/{hash}/?listing&sizes")).await;
         // What the store lacks fails with a status, not with a body cut short.
