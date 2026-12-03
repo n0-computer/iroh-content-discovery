@@ -187,8 +187,11 @@ contents, and is kept offline on its own. Publish an app with
 `PkarrPublisher::set_app`, or with the example:
 
 ```sh
-cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --key-file /tmp/pkarr-test.key --app chat
+cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --key-file /tmp/pkarr-apps.key --app chat
 ```
+
+The example publishes one name per process, so it uses a key file of its own
+here. With the key file of the apex example, it would replace the apex.
 
 One publisher process holds all names of a key. A second process that
 publishes the same key replaces the packet, with the names of the first one
