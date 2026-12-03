@@ -1793,7 +1793,11 @@ fn multipart_content(
 
 /// Opens `range` of `hash`, a file of `root`, from the store, or else from the provider.
 ///
-/// `group` is the site to record the read in, `None` for a download.
+/// `group` is the site to record the read in, `None` for a download or a
+/// blob the cache does not keep. Such a read streams from the provider as
+/// the bytes arrive, unless the store has the range already. Through the
+/// store, each window would arrive only once it is complete, and clients
+/// like Android's download manager give up after 20 s without a byte.
 async fn open_range(
     gateway: &Gateway,
     source: &Source,
@@ -1803,11 +1807,19 @@ async fn open_range(
     group: Option<&str>,
 ) -> Result<n0_future::boxed::BoxStream<std::io::Result<Bytes>>, HttpError> {
     let connection = source.connection.clone();
-    if let Some(local) = gateway.0.local.clone() {
+    if let Some(local) = gateway.0.local.clone()
+        && (group.is_some() || local.has(hash, &range).await)
+    {
         let data = local.read(gateway.clone(), root, hash, connection, range, group);
         return Ok(Box::pin(data.await?));
     }
-    let connection = connection.expect("without a store, every source has a provider");
+    let connection = match connection {
+        Some(connection) if usable(Some(&connection)) => connection,
+        // The source came from the store, or its provider went away.
+        _ => tokio::time::timeout(READ_TIMEOUT, gateway.connection(root))
+            .await
+            .map_err(HttpError::timeout)??,
+    };
     let (content, size) =
         tokio::time::timeout(READ_TIMEOUT, start(&connection, hash, chunks_for(&range)))
             .await
