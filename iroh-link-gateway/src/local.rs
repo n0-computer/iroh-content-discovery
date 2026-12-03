@@ -2,8 +2,8 @@
 //!
 //! Reads fetch the chunks the store lacks into it, and serve from it. Every
 //! blob served for a site is touched in the site's group. Downloads and
-//! blobs the cache does not admit are not: garbage collection deletes them
-//! after the response.
+//! blobs the cache does not admit are not cached: they come from the store
+//! only if it has them, and stream from a provider otherwise.
 
 use std::{ops::Range, sync::Arc};
 
@@ -211,6 +211,17 @@ impl Local {
     pub(crate) async fn touch_collection(&self, hash: Hash, names: Hash, group: Option<&str>) {
         self.touch(hash, group).await;
         self.touch(names, group).await;
+    }
+
+    /// Returns whether the store has every chunk of `range` of `hash`.
+    pub(crate) async fn has(&self, hash: Hash, range: &Range<u64>) -> bool {
+        match self.store().observe(hash).await {
+            Ok(bitfield) => bitfield.ranges.is_superset(&chunks_for(range)),
+            Err(error) => {
+                debug!(%hash, %error, "cannot read which chunks the store has");
+                false
+            }
+        }
     }
 
     /// Opens `range` of `hash` for reading, fetching missing chunks into the store.

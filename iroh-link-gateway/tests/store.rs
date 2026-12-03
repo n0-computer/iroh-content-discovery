@@ -358,15 +358,30 @@ async fn a_download_is_not_cached_and_a_hint_needs_no_resolver() {
         assert!(started.elapsed() < Duration::from_secs(10));
         let usage = cache.evict().await.unwrap();
         assert_eq!(usage.entries, 0, "{usage:?}");
-        // Garbage collection deletes it once the response is done.
-        let store = cache.store().clone();
-        tokio::time::timeout(Duration::from_secs(10), async {
-            while store.observe(hash).await.unwrap().is_complete() {
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        })
-        .await
-        .expect("download still in the store");
+        // It streams from the provider and never enters the store.
+        let stored = cache.store().observe(hash).await.unwrap();
+        assert!(stored.ranges.is_empty(), "{stored:?}");
+        close(&cache).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_download_of_cached_content_comes_from_the_store() {
+    within(60, async {
+        let provider = Provider::new().await;
+        let bytes = data(5, PART);
+        let hash = provider.add(bytes.clone()).await;
+        let (_dir, cache) = temp_cache().await;
+        let endpoint = provider.client().await;
+        let base = serve(Gateway::with_cache(endpoint.clone(), None, cache.clone())).await;
+        let encoded = z32::encode(hash.as_bytes());
+        get(&format!("{base}/blake3/{encoded}?{}", provider.hint())).await;
+        provider.shutdown().await;
+
+        let base = serve(Gateway::with_cache(endpoint, None, cache.clone())).await;
+        let url = format!("{base}/blake3/{encoded}?download");
+        assert_eq!(get(&url).await.as_ref(), bytes.as_slice());
         close(&cache).await;
     })
     .await;
