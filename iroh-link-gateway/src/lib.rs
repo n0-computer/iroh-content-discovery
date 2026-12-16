@@ -291,7 +291,7 @@ impl Gateway {
         use providers::{Provenance, verified_providers};
 
         // A page asking for the same unavailable hash many times costs one
-        // lookup. Other failures, like a blob that is not a collection, are
+        // round of lookups. Other failures, like a blob that is not a collection, are
         // not remembered, so they cannot poison valid requests.
         let hinted = self.0.hints.get(hash);
         // A lookup that failed before a link named a provider must not block it.
