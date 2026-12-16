@@ -202,7 +202,8 @@ transfers. A `404` does not, because the key or hash may be mistyped. A browser
 (a request that accepts `text/html`) gets a page that says what failed. For a
 failure with `Retry-After`, the page reloads itself after that delay, which
 doubles with each reload. It stops after five reloads. Other clients get the
-plain text reason.
+plain text reason. A `?download` request gets a failure that carries
+`Retry-After` as `503`, the only status download managers retry.
 
 Content targets are served inline, so the key stays in the address bar, the
 bytes stay verified against the hash, and collections are served in place with
@@ -217,17 +218,17 @@ localhost; the extension also routes
 ## Discovery
 
 The gateway computes `SHA-1(blake3_hash_bytes)`, queries Mainline for content
-providers, and resolves signed endpoint records through the address index. The optional
-`filter_verified_providers(endpoint, hash, stream)` stage validates each distinct
-candidate with an iroh-blobs size request backed by a Bao proof. The gateway uses
-this filter with three concurrent probes and a ten-second deadline per probe,
-skipping failed candidates. A lookup that finds no verified provider is
-repeated after a pause of 2 seconds, then 4 seconds, while the next lookup
-starts within ten seconds of the first. This helps when a publisher that just
-restarted has not announced itself yet. The `404` names the hash. The gateway
-reconnects to the first validated endpoint to stream the blob. The provider must have
-published its signed endpoint record and announced the content infohash, as in
-the workspace's `Publisher` and blobs example.
+providers, and resolves signed endpoint records through the address index. The
+optional `filter_verified_providers(endpoint, hash, stream)` stage validates
+each distinct candidate with an iroh-blobs size request backed by a Bao proof.
+The gateway uses this filter with three concurrent probes and a ten-second
+deadline per probe, skipping failed candidates. A lookup that finds no verified
+provider is repeated after a pause of 2 seconds, then 4 seconds, while the next
+lookup starts within ten seconds of the first. This helps when a publisher that
+just restarted has not announced itself yet. The `404` names the hash. The
+gateway reconnects to the first validated endpoint to stream the blob. The
+provider must have published its signed endpoint record and announced the
+content infohash, as in the workspace's `Publisher` and blobs example.
 
 Server configuration follows one priority order:
 
