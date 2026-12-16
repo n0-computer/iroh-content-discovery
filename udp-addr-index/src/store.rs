@@ -119,11 +119,9 @@ impl Store {
 
     /// Removes expired entries in expiry order without scanning live entries.
     pub fn gc(&mut self, now: u64) {
-        while let Some(&(expires_at, addr)) = self.expirations.first() {
-            if expires_at > now {
-                break;
-            }
-            self.expirations.pop_first();
+        while let Some(&(expires_at, addr)) = self.expirations.first()
+            && expires_at <= now
+        {
             self.remove_entry(addr);
         }
     }
