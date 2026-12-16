@@ -27,7 +27,7 @@ use crate::{
 
 /// Targets under this domain name content this gateway can serve itself.
 use iroh_mainline_endpoint_discovery::{BLAKE3_DOMAIN, is_hostname};
-use n0_mainline::{Dht, MutableItem};
+use n0_mainline::{ActorShutdown, Dht, MutableItem, Node};
 use throttled_tracing::warn_every;
 use tracing::{debug, warn};
 
@@ -48,7 +48,7 @@ const QUERY_ATTEMPTS: u32 = 3;
 const QUERY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Shortest time between two warnings about the same Mainline failure.
-const WARN_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Verified packets kept between requests for the same key.
 const PACKET_SLOTS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
@@ -259,12 +259,12 @@ fn not_found(encoded: &str) -> HttpError {
     )
 }
 
-/// What Mainline knows about a key, after one lookup or after all retries.
+/// What Mainline knows about a target, after one lookup or after all retries.
 #[derive(Debug)]
-enum Outcome {
-    /// The newest verified packet.
-    Found(MutableItem),
-    /// Nodes answered, but none had a packet.
+pub(crate) enum Outcome<T> {
+    /// The lookup found what it looked for.
+    Found(T),
+    /// Nodes answered, but none had it.
     NotFound,
     /// No node answered.
     NotConnected,
@@ -273,9 +273,9 @@ enum Outcome {
 /// Repeats `lookup` with backoff while it finds nothing.
 ///
 /// Returns [`Outcome::NotFound`] if a node answered any of the lookups.
-async fn retry<F>(mut lookup: impl FnMut() -> F) -> Result<Outcome, HttpError>
+async fn retry<T, F>(mut lookup: impl FnMut() -> F) -> Result<Outcome<T>, HttpError>
 where
-    F: Future<Output = Result<Outcome, HttpError>>,
+    F: Future<Output = Result<Outcome<T>, HttpError>>,
 {
     let mut backoff = QUERY_BACKOFF;
     let mut answered = false;
@@ -304,38 +304,48 @@ where
 }
 
 /// Asks Mainline once, and reports whether any node answered.
-async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Outcome, HttpError> {
-    let shutdown = |_| {
-        warn_every!(WARN_INTERVAL, "the Mainline node has shut down");
-        HttpError::new(StatusCode::BAD_GATEWAY, "the Mainline node has shut down")
-    };
-    let mut items = dht.get_mutable(key, None, None).await.map_err(shutdown)?;
+async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Outcome<MutableItem>, HttpError> {
+    let mut items = dht.get_mutable(key, None, None).await.map_err(shut_down)?;
     // The same request joins the lookup that `get_mutable` started, and
     // returns the nodes that answered it once it ends. A routing table can be
     // full of nodes that went away, as after a sleep or a network change, so
     // its size says nothing about whether nodes answer.
     let responders = dht.get_closest_nodes(MutableItem::target_from_key(key, None));
-    let found = newest_verified(&mut items, key);
-    tokio::pin!(responders, found);
+    outcome(newest_verified(&mut items, key), responders).await
+}
+
+/// Runs `search`, and tells from `responders` whether any node answered.
+///
+/// Waits for `responders` only if `search` finds nothing.
+pub(crate) async fn outcome<T>(
+    search: impl Future<Output = Option<T>>,
+    responders: impl Future<Output = Result<Box<[Node]>, ActorShutdown>>,
+) -> Result<Outcome<T>, HttpError> {
+    tokio::pin!(search, responders);
     let mut nodes = None;
     let found = loop {
         tokio::select! {
-            found = &mut found => break found,
+            found = &mut search => break found,
             result = &mut responders, if nodes.is_none() => nodes = Some(result),
         }
     };
-    if let Some(item) = found {
-        return Ok(Outcome::Found(item));
+    if let Some(found) = found {
+        return Ok(Outcome::Found(found));
     }
     let nodes = match nodes {
         Some(nodes) => nodes,
         None => responders.await,
     };
-    if nodes.map_err(shutdown)?.is_empty() {
+    if nodes.map_err(shut_down)?.is_empty() {
         Ok(Outcome::NotConnected)
     } else {
         Ok(Outcome::NotFound)
     }
+}
+
+fn shut_down(_: ActorShutdown) -> HttpError {
+    warn_every!(WARN_INTERVAL, "the Mainline node has shut down");
+    HttpError::new(StatusCode::BAD_GATEWAY, "the Mainline node has shut down")
 }
 
 /// Takes the newest answer, waiting [`NEWEST_GRACE`] after the first one.
@@ -499,7 +509,9 @@ mod tests {
     }
 
     /// Runs [`retry`] over `outcomes`, one per lookup, in paused time.
-    async fn retry_over(outcomes: Vec<Outcome>) -> (Result<Outcome, HttpError>, usize) {
+    async fn retry_over(
+        outcomes: Vec<Outcome<MutableItem>>,
+    ) -> (Result<Outcome<MutableItem>, HttpError>, usize) {
         let mut outcomes = outcomes.into_iter();
         let mut lookups = 0;
         let result = retry(|| {

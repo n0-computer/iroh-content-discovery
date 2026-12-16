@@ -225,10 +225,13 @@ The gateway uses this filter with three concurrent probes and a ten-second
 deadline per probe, skipping failed candidates. A lookup that finds no verified
 provider is repeated after a pause of 2 seconds, then 4 seconds, while the next
 lookup starts within ten seconds of the first. This helps when a publisher that
-just restarted has not announced itself yet. The `404` names the hash. The
-gateway reconnects to the first validated endpoint to stream the blob. The
-provider must have published its signed endpoint record and announced the
-content infohash, as in the workspace's `Publisher` and blobs example.
+just restarted has not announced itself yet. If the first lookup finds
+nothing, the gateway also asks Mainline which nodes answer for the infohash.
+It answers `503` "not connected to the network yet" if none did, and otherwise
+a `404` that names the hash. The gateway reconnects to the first validated
+endpoint to stream the blob. The provider must have published its signed
+endpoint record and announced the content infohash, as in the workspace's
+`Publisher` and blobs example.
 
 Server configuration follows one priority order:
 
@@ -333,10 +336,10 @@ hashes do not need separate Mainline announcements. `/blake3/<z32>/` on a blob
 that is not a collection returns `422`, and a path that is neither a file nor
 a directory returns `404`.
 
-Malformed hashes return `400`; no verified provider returns `404`; failed
-upstream operations return `502`; setup timeouts return `504`. Once HTTP headers
-have been sent, transfer failures terminate the body rather than changing its
-status. Discovery, connection establishment, and MIME/size probing share a
+Malformed hashes return `400`; no verified provider returns `404`, or `503`
+when no Mainline node answered; failed upstream operations return `502`; setup
+timeouts return `504`. Once HTTP headers have been sent, transfer failures
+terminate the body rather than changing its status. Discovery, connection establishment, and MIME/size probing share a
 60-second budget; body reads have a 30-second inactivity timeout.
 
 A bounded 128-entry cache reuses peer connections and MIME/size metadata for

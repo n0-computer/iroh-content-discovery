@@ -352,6 +352,18 @@ async fn get_key(base: &str, key: &[u8; 32]) -> reqwest::Response {
         .unwrap()
 }
 
+/// Asks the gateway at `base` for the blob `hash`.
+async fn get_hash(base: &str, hash: &[u8; 32]) -> reqwest::Response {
+    let origin = base.strip_suffix("/pkarr").unwrap();
+    client_builder()
+        .build()
+        .unwrap()
+        .get(format!("{origin}/blake3/{}", z32::encode(hash)))
+        .send()
+        .await
+        .unwrap()
+}
+
 /// Checks that `response` says the gateway is not connected.
 async fn assert_not_connected(response: reqwest::Response) {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
@@ -362,7 +374,7 @@ async fn assert_not_connected(response: reqwest::Response) {
     );
 }
 
-/// A node without peers answers 503, not 404.
+/// A node without peers answers 503 to Pkarr and blob requests, not 404.
 #[tokio::test]
 async fn a_node_without_peers_says_so() {
     let lonely = Dht::builder().no_bootstrap().port(0).build().unwrap();
@@ -380,11 +392,14 @@ async fn a_node_without_peers_says_so() {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     common::assert_error_page_csp(&response);
     assert!(response.text().await.unwrap().contains("location.reload"));
+    // The miss is not remembered, so the second request looks again.
+    assert_not_connected(get_hash(&base, &[42; 32]).await).await;
+    assert_not_connected(get_hash(&base, &[42; 32]).await).await;
     task.abort();
     endpoint.close().await;
 }
 
-/// A node whose routing table holds only departed nodes answers 503.
+/// A node whose routing table holds only departed nodes answers 503 to both.
 #[tokio::test]
 async fn a_node_whose_peers_left_says_so() {
     let network = n0_mainline::Testnet::new(3).await.unwrap();
@@ -399,6 +414,7 @@ async fn a_node_whose_peers_left_says_so() {
     let (gateway, endpoint) = gateway_on(dht).await;
     let (base, task) = serve(gateway);
     assert_not_connected(get_key(&base, &[42; 32]).await).await;
+    assert_not_connected(get_hash(&base, &[42; 32]).await).await;
     task.abort();
     endpoint.close().await;
 }

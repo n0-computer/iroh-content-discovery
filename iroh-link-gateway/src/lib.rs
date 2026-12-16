@@ -40,7 +40,10 @@ use lru::LruCache;
 use mime_classifier::MimeClassifier;
 use n0_error::{StdResultExt, anyerr, bail_any, e, ensure, ensure_any};
 use n0_future::{BufferedStreamExt, StreamExt, stream};
+use n0_mainline::{ActorShutdown, Node};
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
+use pkarr_redirect::Outcome;
+use throttled_tracing::warn_every;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{Instrument, debug, debug_span, warn};
 
@@ -323,9 +326,11 @@ impl Gateway {
         } else {
             HINT_HEAD_START
         };
-        // A publisher that just restarted has not announced itself yet, and a
-        // single Mainline lookup can miss a provider that is there.
-        let lookups = retry_providers(|attempt| {
+        // The query returns only the nodes that answered it. `find_node` also
+        // returns routing table nodes, which may have gone away.
+        let dht = self.0.resolver.dht().clone();
+        let responders = move || async move { dht.get_closest_nodes(infohash.into()).await };
+        let lookup = |attempt: u32| {
             // Providers that recently served this hash go first, so their
             // probes start before the lookup has found anyone; the fastest
             // probe wins. A failed probe removes a provider from this list.
@@ -361,18 +366,30 @@ impl Gateway {
                 Some(self.0.providers.clone()),
             );
             async move { verified.next().await }
-        });
-        let provider = match tokio::time::timeout(DISCOVERY_TIMEOUT, lookups).await {
-            Ok(Some(provider)) => {
+        };
+        let search = find_provider(lookup, responders);
+        let provider = match tokio::time::timeout(DISCOVERY_TIMEOUT, search).await {
+            Ok(Ok(Outcome::Found(provider))) => {
                 // Only a provider that passed its probe renews its hint.
                 self.0.hints.confirm(hash, provider);
                 provider
             }
-            Ok(None) => {
+            Ok(Ok(Outcome::NotFound)) => {
                 debug!(%hash, elapsed_ms = started.elapsed().as_millis(), "no verified provider found");
                 self.0.providers.record_missing(hash, Miss::NotFound);
                 return Err(not_found(hash));
             }
+            // A remembered miss would answer 404 to the next request, even
+            // once the gateway is connected.
+            Ok(Ok(Outcome::NotConnected)) => {
+                warn_every!(
+                    pkarr_redirect::WARN_INTERVAL,
+                    "no Mainline node answered a provider lookup. Outbound UDP may be blocked, \
+                     the network may be IPv6 only, or it may have changed."
+                );
+                return Err(NOT_CONNECTED);
+            }
+            Ok(Err(error)) => return Err(error),
             Err(elapsed) => {
                 debug!(%hash, "provider lookup timed out");
                 self.0.providers.record_missing(hash, Miss::TimedOut);
@@ -636,6 +653,42 @@ where
         backoff *= 2;
         attempt += 1;
     }
+}
+
+/// Runs [`retry_providers`], and calls `responders` if the first lookup finds nothing.
+async fn find_provider<T, F, R>(
+    mut lookup: impl FnMut(u32) -> F,
+    responders: impl FnOnce() -> R,
+) -> Result<Outcome<T>, HttpError>
+where
+    F: Future<Output = Option<T>>,
+    R: Future<Output = Result<Box<[Node]>, ActorShutdown>>,
+{
+    let (first_missed, missed) = tokio::sync::oneshot::channel();
+    let mut first_missed = Some(first_missed);
+    // A publisher that just restarted has not announced itself yet, and a
+    // single Mainline lookup can miss a provider that is there.
+    let lookups = retry_providers(|attempt| {
+        let first_missed = first_missed.take();
+        let found = lookup(attempt);
+        async move {
+            let found = found.await;
+            if found.is_none()
+                && let Some(first_missed) = first_missed
+            {
+                first_missed.send(()).ok();
+            }
+            found
+        }
+    });
+    let responders = async move {
+        match missed.await {
+            Ok(()) => responders().await,
+            // The first lookup found a provider, so nobody waits for this.
+            Err(_) => std::future::pending().await,
+        }
+    };
+    pkarr_redirect::outcome(lookups, responders).await
 }
 
 /// No provider of `hash` passed its probe.
@@ -1772,6 +1825,56 @@ mod tests {
         let (found, starts) = retry_providers_over(Duration::from_secs(9), None).await;
         assert_eq!(found, None);
         assert_eq!(starts, [0]);
+    }
+
+    /// Runs [`find_provider`] with lookups that find on `found_at`, and responders `nodes`.
+    async fn find_provider_over(
+        found_at: Option<u32>,
+        nodes: usize,
+    ) -> (Result<Outcome<u32>, HttpError>, bool) {
+        let asked = std::cell::Cell::new(false);
+        let outcome = find_provider(
+            |attempt| async move { (Some(attempt) == found_at).then_some(attempt) },
+            || {
+                asked.set(true);
+                async move { Ok((0..nodes).map(|_| Node::random()).collect()) }
+            },
+        )
+        .await;
+        (outcome, asked.get())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_found_at_once_costs_no_responder_lookup() {
+        let (outcome, asked) = find_provider_over(Some(1), 0).await;
+        assert!(matches!(outcome, Ok(Outcome::Found(1))));
+        assert!(!asked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_found_on_a_retry_wins_over_no_responders() {
+        let (outcome, asked) = find_provider_over(Some(2), 0).await;
+        assert!(matches!(outcome, Ok(Outcome::Found(2))));
+        assert!(asked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_lookups_that_nodes_answer_end_as_not_found() {
+        let (outcome, _) = find_provider_over(None, 3).await;
+        assert!(matches!(outcome, Ok(Outcome::NotFound)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_lookups_that_no_node_answers_are_not_connected() {
+        let (outcome, _) = find_provider_over(None, 0).await;
+        assert!(matches!(outcome, Ok(Outcome::NotConnected)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_lookup_on_a_shut_down_node_is_a_bad_gateway() {
+        let outcome =
+            find_provider(|_| async { None::<()> }, || async { Err(ActorShutdown) }).await;
+        assert!(matches!(outcome, Err(error) if error.status == StatusCode::BAD_GATEWAY));
     }
 
     #[tokio::test]
