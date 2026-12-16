@@ -196,11 +196,13 @@ connected to the network yet" if no node answered any of the lookups, and
 
 Invalid keys return `400`, missing packets `404`, no answer from Mainline
 `503`, packets without a supported HTTPS target `422`, invalid packets or a
-stopped Mainline node `502`, and lookup timeouts `504`. Failures that can pass
-carry `Retry-After`. A browser (a request that accepts `text/html`) gets a page
-that says what failed. For a failure that can pass, the page reloads itself
-after that delay, which doubles with each reload. It stops after five reloads.
-Other clients get the plain text reason.
+stopped Mainline node `502`, and lookup timeouts `504`. Only failures that pass
+by themselves carry `Retry-After`: no answer from Mainline, timeouts and failed
+transfers. A `404` does not, because the key or hash may be mistyped. A browser
+(a request that accepts `text/html`) gets a page that says what failed. For a
+failure with `Retry-After`, the page reloads itself after that delay, which
+doubles with each reload. It stops after five reloads. Other clients get the
+plain text reason.
 
 Content targets are served inline, so the key stays in the address bar, the
 bytes stay verified against the hash, and collections are served in place with

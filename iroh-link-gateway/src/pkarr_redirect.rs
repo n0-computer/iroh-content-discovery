@@ -50,9 +50,6 @@ const QUERY_BACKOFF: Duration = Duration::from_secs(1);
 /// Shortest time between two warnings about the same Mainline failure.
 const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// When a browser tries again after Mainline had no packet.
-const RETRY_NOT_FOUND: Duration = Duration::from_secs(30);
-
 /// Verified packets kept between requests for the same key.
 const PACKET_SLOTS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 
@@ -253,13 +250,12 @@ fn not_found(encoded: &str) -> HttpError {
         lookups = QUERY_ATTEMPTS,
         "no Pkarr packet found"
     );
-    HttpError::transient(
+    HttpError::new(
         StatusCode::NOT_FOUND,
         format!(
             "no Pkarr packet found for this key after {QUERY_ATTEMPTS} lookups. \
              The publisher may be offline, or its record may have expired."
         ),
-        RETRY_NOT_FOUND,
     )
 }
 

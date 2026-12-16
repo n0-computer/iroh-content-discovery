@@ -640,14 +640,13 @@ where
 
 /// No provider of `hash` passed its probe.
 fn not_found(hash: Hash) -> HttpError {
-    HttpError::transient(
+    HttpError::new(
         StatusCode::NOT_FOUND,
         format!(
             "no verified provider found for BLAKE3 hash {}. \
              The publisher may be offline, or it may have restarted and not announced the hash yet.",
             z32::encode(hash.as_bytes())
         ),
-        error_page::RETRY_SOON,
     )
 }
 
@@ -656,28 +655,36 @@ fn not_found(hash: Hash) -> HttpError {
 struct HttpError {
     status: StatusCode,
     message: Cow<'static, str>,
-    /// How long a client waits before it tries again, if the failure can pass.
+    /// How long a client waits before it tries again, if the failure passes by itself.
+    ///
+    /// Only a server error passes by itself: no Mainline node answered, a
+    /// timeout or a failed transfer. A `404` may come from a mistyped key or
+    /// hash, so it gets no `Retry-After`, and its page does not reload.
     retry: Option<Duration>,
     /// What failed, for the headline of an error page.
     kind: ErrorKind,
 }
 
 impl HttpError {
-    const fn new(status: StatusCode, message: &'static str) -> Self {
+    fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
         Self {
             status,
-            message: Cow::Borrowed(message),
+            message: message.into(),
             retry: None,
             kind: ErrorKind::General,
         }
     }
 
-    /// Creates a failure that can pass, which a browser retries after `retry`.
+    /// Creates a failure that passes by itself. Clients retry it after `retry`.
     fn transient(
         status: StatusCode,
         message: impl Into<Cow<'static, str>>,
         retry: Duration,
     ) -> Self {
+        debug_assert!(
+            status.is_server_error(),
+            "a client error does not pass by itself"
+        );
         Self {
             status,
             message: message.into(),

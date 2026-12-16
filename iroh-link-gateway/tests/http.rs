@@ -533,7 +533,7 @@ async fn run() {
     let not_announced = Hash::new(b"not announced");
     let res = client.get(url(not_announced)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    assert_eq!(res.headers()["retry-after"], "10");
+    assert!(res.headers().get("retry-after").is_none());
     assert_eq!(res.headers()["content-type"], "text/plain; charset=utf-8");
     assert!(
         res.text()
@@ -542,7 +542,8 @@ async fn run() {
             .contains(&z32::encode(not_announced.as_bytes()))
     );
     // A failure is a page of the gateway, not content, so it gets its own
-    // policy in place of the sandbox, which would stop its reload script.
+    // policy in place of the sandbox. A hash may be mistyped, so the page of
+    // a missing one does not reload.
     let res = client
         .get(url(not_announced))
         .header("accept", "text/html")
@@ -551,7 +552,7 @@ async fn run() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     assert_error_page_csp(&res);
-    assert!(res.text().await.unwrap().contains("location.reload()"));
+    assert!(!res.text().await.unwrap().contains("location.reload()"));
     let res = client
         .request(reqwest::Method::OPTIONS, &video_url)
         .header("origin", "http://example.com")

@@ -236,13 +236,13 @@ async fn run() {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    // A key nobody published is asked for again before it is not found, and
-    // browsers get a page that tries again by itself.
+    // A key nobody published is asked for again before it is not found. The
+    // key may be mistyped, so the page does not try again by itself.
     let missing = SigningKey::from_bytes(&[43; 32]);
     let missing_url = format!("{base}/{}", z32::encode(missing.verifying_key().as_bytes()));
     let response = client.get(&missing_url).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    assert_eq!(response.headers()["retry-after"], "30");
+    assert!(response.headers().get("retry-after").is_none());
     assert!(
         response
             .text()
@@ -265,7 +265,7 @@ async fn run() {
     );
     assert_eq!(response.headers()["vary"], "accept");
     let html = response.text().await.unwrap();
-    assert!(html.contains("data-retry=\"30\""));
+    assert!(!html.contains("location.reload"));
     // A packet without a usable target is final, so it does not refresh.
     publish(&publisher, &key, ".").await;
     let response = client

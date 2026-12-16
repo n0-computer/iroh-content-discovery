@@ -165,7 +165,9 @@ mod tests {
 
     fn failure(retry: Option<Duration>) -> HttpError {
         match retry {
-            Some(retry) => HttpError::transient(StatusCode::NOT_FOUND, "no <packet>", retry),
+            Some(retry) => {
+                HttpError::transient(StatusCode::SERVICE_UNAVAILABLE, "no <packet>", retry)
+            }
             None => HttpError::new(StatusCode::NOT_FOUND, "no <packet>"),
         }
     }
@@ -205,6 +207,12 @@ mod tests {
                     crate::HttpError::transient(StatusCode::BAD_GATEWAY, "gone", RETRY_SOON)
                 }),
             )
+            .route(
+                "/missing",
+                axum::routing::get(|| async {
+                    crate::HttpError::new(StatusCode::NOT_FOUND, "missing")
+                }),
+            )
             .layer(axum::middleware::from_fn(html));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -219,6 +227,9 @@ mod tests {
         assert_eq!(download.headers()[header::RETRY_AFTER], "10");
         let other = get("/").await.expect("plain request");
         assert_eq!(other.status(), StatusCode::BAD_GATEWAY);
+        let missing = get("/missing?download").await.expect("missing download");
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+        assert!(missing.headers().get(header::RETRY_AFTER).is_none());
     }
 
     #[test]
