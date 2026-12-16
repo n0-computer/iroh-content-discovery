@@ -76,10 +76,9 @@ impl Store {
         }
         let fresh = !self.entries.contains_key(&addr);
         if fresh {
-            // A host at its quota loses its own entry nearest to expiry.
-            // Refusing would lock out a restarted publisher for a whole TTL.
-            // A minimum age would let a neighbor that keeps its own entries
-            // younger than that age lock out the other hosts for good.
+            // A refusal would lock out a restarted publisher for a whole TTL.
+            // A minimum age would let a neighbor that keeps refreshing its own
+            // entries lock out the other hosts on this address for good.
             if let Some(held) = self.per_ip.get(addr.ip())
                 && held.len() >= limits.max_entries_per_ip
                 && let Some((_, port)) = held
