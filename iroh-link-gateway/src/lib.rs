@@ -121,11 +121,16 @@ pub(crate) const NOT_CONNECTED: HttpError = HttpError {
     status: StatusCode::SERVICE_UNAVAILABLE,
     message: Cow::Borrowed("not connected to the network yet"),
     retry: Some(error_page::RETRY_NOT_CONNECTED),
+    kind: ErrorKind::General,
 };
 
 /// The answer when a collection has nothing at the requested path.
-pub(crate) const PATH_NOT_FOUND: HttpError =
-    HttpError::new(StatusCode::NOT_FOUND, "path not found in collection");
+const PATH_NOT_FOUND: HttpError = HttpError {
+    status: StatusCode::NOT_FOUND,
+    message: Cow::Borrowed("path not found in collection"),
+    retry: None,
+    kind: ErrorKind::MissingPath,
+};
 
 /// Providers kept for repeated seeks, and collections kept for repeated paths.
 const SOURCE_SLOTS: NonZeroUsize = NonZeroUsize::new(128).expect("nonzero");
@@ -653,6 +658,8 @@ struct HttpError {
     message: Cow<'static, str>,
     /// How long a client waits before it tries again, if the failure can pass.
     retry: Option<Duration>,
+    /// What failed, for the headline of an error page.
+    kind: ErrorKind,
 }
 
 impl HttpError {
@@ -661,6 +668,7 @@ impl HttpError {
             status,
             message: Cow::Borrowed(message),
             retry: None,
+            kind: ErrorKind::General,
         }
     }
 
@@ -674,6 +682,7 @@ impl HttpError {
             status,
             message: message.into(),
             retry: Some(retry),
+            kind: ErrorKind::General,
         }
     }
 
@@ -712,12 +721,18 @@ impl IntoResponse for HttpError {
                 .insert(header::RETRY_AFTER, retry.as_secs().into());
         }
         // Browsers get the failure as a page, see `error_page::html`.
-        response.extensions_mut().insert(error_page::Failure {
-            message: self.message,
-            retry: self.retry,
-        });
+        response.extensions_mut().insert(self);
         response
     }
+}
+
+/// What failed, for the headline of an error page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorKind {
+    /// Any other failure. The status picks the headline.
+    General,
+    /// A collection has nothing at the requested path.
+    MissingPath,
 }
 
 /// Marks a request that named its hash or key as a subdomain of `localhost`.

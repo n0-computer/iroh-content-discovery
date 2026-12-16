@@ -1,6 +1,6 @@
 //! Shows failures to browsers as pages that can try again by themselves.
 
-use std::{borrow::Cow, time::Duration};
+use std::time::Duration;
 
 use axum::{
     body::Body,
@@ -10,7 +10,7 @@ use axum::{
     response::Response,
 };
 
-use crate::{PATH_NOT_FOUND, html_escape};
+use crate::{ErrorKind, HttpError, html_escape};
 
 /// When to try again after a failure that should pass within seconds.
 pub(crate) const RETRY_SOON: Duration = Duration::from_secs(10);
@@ -40,13 +40,6 @@ const CSP: HeaderValue = HeaderValue::from_static(
     "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
 );
 
-/// A failure as `HttpError` describes it, kept for [`html`].
-#[derive(Debug, Clone)]
-pub(crate) struct Failure {
-    pub(crate) message: Cow<'static, str>,
-    pub(crate) retry: Option<Duration>,
-}
-
 /// Turns a failure into a page for requests that accept HTML.
 ///
 /// Other clients, such as media elements and `curl`, keep the plain text
@@ -63,7 +56,7 @@ pub(crate) async fn html(request: Request, next: Next) -> Response {
         .is_some_and(|accept| accept.contains("text/html"));
     let download = crate::has_flag(request.uri().query(), "download");
     let mut response = next.run(request).await;
-    let Some(failure) = response.extensions_mut().remove::<Failure>() else {
+    let Some(failure) = response.extensions_mut().remove::<HttpError>() else {
         return response;
     };
     if download && failure.retry.is_some() {
@@ -92,8 +85,8 @@ pub(crate) async fn html(request: Request, next: Next) -> Response {
 ///
 /// The headline says what happened in plain words. The gateway's reason
 /// follows, then the status as a small code line.
-fn render(status: StatusCode, failure: &Failure) -> String {
-    let headline = headline(status, &failure.message);
+fn render(status: StatusCode, failure: &HttpError) -> String {
+    let headline = headline(status, failure.kind);
     let mut message = html_escape(&failure.message);
     if let Some(first) = message.get_mut(..1) {
         first.make_ascii_uppercase();
@@ -125,14 +118,12 @@ fn render(status: StatusCode, failure: &Failure) -> String {
     )
 }
 
-/// Returns the headline for a failure with `status` and `message`.
-fn headline(status: StatusCode, message: &str) -> &'static str {
-    if message == PATH_NOT_FOUND.message {
-        "This page can't be found"
-    } else if status == StatusCode::BAD_REQUEST {
-        "This link isn't valid"
-    } else {
-        "This site can't be reached"
+/// Returns the headline for a failure of `kind` with `status`.
+fn headline(status: StatusCode, kind: ErrorKind) -> &'static str {
+    match kind {
+        ErrorKind::MissingPath => "This page can't be found",
+        ErrorKind::General if status == StatusCode::BAD_REQUEST => "This link isn't valid",
+        ErrorKind::General => "This site can't be reached",
     }
 }
 
@@ -180,10 +171,10 @@ fn reload_script(retry: Duration) -> String {
 mod tests {
     use super::*;
 
-    fn failure(retry: Option<Duration>) -> Failure {
-        Failure {
-            message: "no <packet>".into(),
-            retry,
+    fn failure(retry: Option<Duration>) -> HttpError {
+        match retry {
+            Some(retry) => HttpError::transient(StatusCode::NOT_FOUND, "no <packet>", retry),
+            None => HttpError::new(StatusCode::NOT_FOUND, "no <packet>"),
         }
     }
 
@@ -241,18 +232,13 @@ mod tests {
 
     #[test]
     fn the_headline_names_the_failure() {
-        let page = |status, message: &'static str| {
-            render(
-                status,
-                &Failure {
-                    message: message.into(),
-                    retry: None,
-                },
-            )
-        };
-        let missing = page(StatusCode::NOT_FOUND, "path not found in collection");
+        let missing = render(StatusCode::NOT_FOUND, &crate::PATH_NOT_FOUND);
         assert!(missing.contains("<h1>This page can't be found</h1>"));
-        let invalid = page(StatusCode::BAD_REQUEST, "invalid z-base-32 BLAKE3 hash");
+        let invalid = HttpError::new(StatusCode::BAD_REQUEST, "invalid z-base-32 BLAKE3 hash");
+        let invalid = render(StatusCode::BAD_REQUEST, &invalid);
         assert!(invalid.contains("<h1>This link isn't valid</h1>"));
+        let other = HttpError::new(StatusCode::NOT_FOUND, "path not found in collection");
+        let other = render(StatusCode::NOT_FOUND, &other);
+        assert!(other.contains("<h1>This site can't be reached</h1>"));
     }
 }
