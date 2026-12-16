@@ -635,7 +635,7 @@ fn not_found(hash: Hash) -> HttpError {
 }
 
 /// A failed request, with the reason given to the client.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, Clone)]
 struct HttpError {
     status: StatusCode,
     message: Cow<'static, str>,

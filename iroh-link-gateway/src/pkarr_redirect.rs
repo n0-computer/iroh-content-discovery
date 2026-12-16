@@ -232,9 +232,11 @@ fn parse_key(encoded: &str) -> Result<[u8; 32], HttpError> {
 
 /// Finds the newest packet for `key` on Mainline.
 async fn resolve(dht: &Dht, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
-    retry(|| lookup(dht, key))
-        .await?
-        .ok_or_else(|| not_found(&z32::encode(key)))
+    match retry(|| lookup(dht, key)).await? {
+        Outcome::Found(item) => Ok(item),
+        Outcome::NotFound => Err(not_found(&z32::encode(key))),
+        Outcome::NotConnected => Err(not_connected()),
+    }
 }
 
 /// Returns the error for a key that no node has a packet for.
@@ -254,23 +256,33 @@ fn not_found(encoded: &str) -> HttpError {
     )
 }
 
-/// The outcome of one Mainline lookup.
+/// Returns the error for a lookup that no node answered.
+fn not_connected() -> HttpError {
+    warn_every!(
+        WARN_INTERVAL,
+        "no Mainline node answered a Pkarr lookup. Outbound UDP may be blocked, \
+         the network may be IPv6 only, or it may have changed."
+    );
+    NOT_CONNECTED
+}
+
+/// What Mainline knows about a key, after one lookup or after all retries.
 #[derive(Debug)]
-enum Lookup {
+enum Outcome {
+    /// The newest verified packet.
     Found(MutableItem),
     /// Nodes answered, but none had a packet.
-    Empty,
+    NotFound,
     /// No node answered.
-    NoAnswer,
+    NotConnected,
 }
 
 /// Repeats `lookup` with backoff while it finds nothing.
 ///
-/// Returns `Ok(None)` if nodes answered but none had a packet, and
-/// [`NOT_CONNECTED`] if no node answered any lookup.
-async fn retry<F>(mut lookup: impl FnMut() -> F) -> Result<Option<MutableItem>, HttpError>
+/// Returns [`Outcome::NotFound`] if a node answered any of the lookups.
+async fn retry<F>(mut lookup: impl FnMut() -> F) -> Result<Outcome, HttpError>
 where
-    F: Future<Output = Result<Lookup, HttpError>>,
+    F: Future<Output = Result<Outcome, HttpError>>,
 {
     let mut backoff = QUERY_BACKOFF;
     let mut answered = false;
@@ -278,9 +290,9 @@ where
     let mut outcome = lookup().await?;
     loop {
         match outcome {
-            Lookup::Found(item) => return Ok(Some(item)),
-            Lookup::Empty => answered = true,
-            Lookup::NoAnswer => {}
+            found @ Outcome::Found(_) => return Ok(found),
+            Outcome::NotFound => answered = true,
+            Outcome::NotConnected => {}
         }
         debug!(attempt, answered, "Mainline lookup found no Pkarr packet");
         if attempt == QUERY_ATTEMPTS {
@@ -292,18 +304,14 @@ where
         outcome = lookup().await?;
     }
     if answered {
-        return Ok(None);
+        Ok(Outcome::NotFound)
+    } else {
+        Ok(Outcome::NotConnected)
     }
-    warn_every!(
-        WARN_INTERVAL,
-        "no Mainline node answered a Pkarr lookup. Outbound UDP may be blocked, \
-         the network may be IPv6 only, or it may have changed."
-    );
-    Err(NOT_CONNECTED)
 }
 
 /// Asks Mainline once, and reports whether any node answered.
-async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Lookup, HttpError> {
+async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Outcome, HttpError> {
     let shutdown = |_| {
         warn_every!(WARN_INTERVAL, "the Mainline node has shut down");
         HttpError::new(StatusCode::BAD_GATEWAY, "the Mainline node has shut down")
@@ -324,16 +332,16 @@ async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Lookup, HttpError> {
         }
     };
     if let Some(item) = found {
-        return Ok(Lookup::Found(item));
+        return Ok(Outcome::Found(item));
     }
     let nodes = match nodes {
         Some(nodes) => nodes,
         None => responders.await,
     };
     if nodes.map_err(shutdown)?.is_empty() {
-        Ok(Lookup::NoAnswer)
+        Ok(Outcome::NotConnected)
     } else {
-        Ok(Lookup::Empty)
+        Ok(Outcome::NotFound)
     }
 }
 
@@ -501,7 +509,7 @@ mod tests {
     }
 
     /// Runs [`retry`] over `outcomes`, one per lookup, in paused time.
-    async fn retry_over(outcomes: Vec<Lookup>) -> (Result<Option<MutableItem>, HttpError>, usize) {
+    async fn retry_over(outcomes: Vec<Outcome>) -> (Result<Outcome, HttpError>, usize) {
         let mut outcomes = outcomes.into_iter();
         let mut lookups = 0;
         let result = retry(|| {
@@ -516,26 +524,32 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_packet_published_after_the_first_lookup_is_found() {
         let (item, _) = signed_packet(300);
-        let (result, lookups) = retry_over(vec![Lookup::Empty, Lookup::Found(item)]).await;
-        assert!(matches!(result, Ok(Some(_))));
+        let (result, lookups) = retry_over(vec![Outcome::NotFound, Outcome::Found(item)]).await;
+        assert!(matches!(result, Ok(Outcome::Found(_))));
         assert_eq!(lookups, 2);
     }
 
     #[tokio::test(start_paused = true)]
     async fn lookups_that_nodes_answer_end_as_no_packet() {
-        let (result, lookups) =
-            retry_over(vec![Lookup::NoAnswer, Lookup::Empty, Lookup::NoAnswer]).await;
-        assert!(matches!(result, Ok(None)));
+        let (result, lookups) = retry_over(vec![
+            Outcome::NotConnected,
+            Outcome::NotFound,
+            Outcome::NotConnected,
+        ])
+        .await;
+        assert!(matches!(result, Ok(Outcome::NotFound)));
         assert_eq!(lookups, 3);
     }
 
     #[tokio::test(start_paused = true)]
     async fn lookups_that_no_node_answers_are_not_connected() {
-        let (result, _) =
-            retry_over(vec![Lookup::NoAnswer, Lookup::NoAnswer, Lookup::NoAnswer]).await;
-        let error = result.unwrap_err();
-        assert_eq!(error.status, StatusCode::SERVICE_UNAVAILABLE);
-        assert_eq!(error.message, NOT_CONNECTED.message);
+        let (result, _) = retry_over(vec![
+            Outcome::NotConnected,
+            Outcome::NotConnected,
+            Outcome::NotConnected,
+        ])
+        .await;
+        assert!(matches!(result, Ok(Outcome::NotConnected)));
     }
 
     #[test]
