@@ -320,59 +320,45 @@ impl Gateway {
         } else {
             HINT_HEAD_START
         };
-        // A lookup that ends empty is tried again, see `PROVIDER_RETRY`. A
-        // publisher that just restarted has not announced itself yet, and a
+        // A publisher that just restarted has not announced itself yet, and a
         // single Mainline lookup can miss a provider that is there.
-        let lookups = async {
-            let mut backoff = PROVIDER_BACKOFF;
-            let mut attempt = 1;
-            loop {
-                // Providers that recently served this hash go first, so their
-                // probes start before the lookup has found anyone; the fastest
-                // probe wins. A failed probe removes a provider from this list.
-                let known = self.0.providers.providers(hash);
-                debug!(
-                    infohash = %iroh_mainline_endpoint_discovery::infohash_hex(&infohash),
-                    attempt,
-                    hinted = hinted.len(),
-                    known = known.len(),
-                    "looking up content provider"
-                );
-                let resolver = self.0.resolver.clone();
-                let discovered =
-                    stream::once_future(tokio::time::sleep(head_start)).flat_map(move |()| {
-                        resolver
-                            .resolve_stream(infohash.into())
-                            .map(|provider| (provider, Provenance::Discovered))
-                    });
-                let candidates = stream::iter(
-                    hinted
-                        .clone()
-                        .into_iter()
-                        .map(|provider| (provider, Provenance::Linked)),
-                )
-                .chain(stream::iter(known.into_iter().map(|(provider, probed)| {
-                    (provider, Provenance::Verified(probed))
-                })))
-                .chain(discovered);
-                let mut verified = verified_providers(
-                    self.0.endpoint.clone(),
-                    hash,
-                    candidates,
-                    Some(self.0.providers.clone()),
-                );
-                if let Some(provider) = verified.next().await {
-                    return Some(provider);
-                }
-                if started.elapsed() + backoff > PROVIDER_RETRY {
-                    return None;
-                }
-                debug!(%hash, attempt, ?backoff, "no verified provider found. Looking again after the pause.");
-                tokio::time::sleep(backoff).await;
-                backoff *= 2;
-                attempt += 1;
-            }
-        };
+        let lookups = retry_providers(|attempt| {
+            // Providers that recently served this hash go first, so their
+            // probes start before the lookup has found anyone; the fastest
+            // probe wins. A failed probe removes a provider from this list.
+            let known = self.0.providers.providers(hash);
+            debug!(
+                infohash = %iroh_mainline_endpoint_discovery::infohash_hex(&infohash),
+                attempt,
+                hinted = hinted.len(),
+                known = known.len(),
+                "looking up content provider"
+            );
+            let resolver = self.0.resolver.clone();
+            let discovered =
+                stream::once_future(tokio::time::sleep(head_start)).flat_map(move |()| {
+                    resolver
+                        .resolve_stream(infohash.into())
+                        .map(|provider| (provider, Provenance::Discovered))
+                });
+            let candidates = stream::iter(
+                hinted
+                    .clone()
+                    .into_iter()
+                    .map(|provider| (provider, Provenance::Linked)),
+            )
+            .chain(stream::iter(known.into_iter().map(|(provider, probed)| {
+                (provider, Provenance::Verified(probed))
+            })))
+            .chain(discovered);
+            let mut verified = verified_providers(
+                self.0.endpoint.clone(),
+                hash,
+                candidates,
+                Some(self.0.providers.clone()),
+            );
+            async move { verified.next().await }
+        });
         let provider = match tokio::time::timeout(DISCOVERY_TIMEOUT, lookups).await {
             Ok(Some(provider)) => {
                 // Only a provider that passed its probe renews its hint.
@@ -619,6 +605,34 @@ pub enum ServeError {
         #[error(from, std_err, source)]
         source: std::io::Error,
     },
+}
+
+/// Repeats `lookup` with backoff while it finds nothing, see [`PROVIDER_RETRY`].
+///
+/// `lookup` gets the number of the attempt, starting at 1.
+async fn retry_providers<T, F>(mut lookup: impl FnMut(u32) -> F) -> Option<T>
+where
+    F: Future<Output = Option<T>>,
+{
+    let started = tokio::time::Instant::now();
+    let mut backoff = PROVIDER_BACKOFF;
+    let mut attempt = 1;
+    loop {
+        if let Some(found) = lookup(attempt).await {
+            return Some(found);
+        }
+        if started.elapsed() + backoff > PROVIDER_RETRY {
+            return None;
+        }
+        debug!(
+            attempt,
+            ?backoff,
+            "no verified provider found. Looking again after the pause."
+        );
+        tokio::time::sleep(backoff).await;
+        backoff *= 2;
+        attempt += 1;
+    }
 }
 
 /// No provider of `hash` passed its probe.
@@ -1700,6 +1714,45 @@ fn stream_content(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs [`retry_providers`] with lookups that take `took` each, and finds on `found_at`.
+    async fn retry_providers_over(
+        took: Duration,
+        found_at: Option<u32>,
+    ) -> (Option<u32>, Vec<u64>) {
+        let started = tokio::time::Instant::now();
+        let mut starts = Vec::new();
+        let found = retry_providers(|attempt| {
+            starts.push(started.elapsed().as_secs());
+            async move {
+                tokio::time::sleep(took).await;
+                (Some(attempt) == found_at).then_some(attempt)
+            }
+        })
+        .await;
+        (found, starts)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_announced_after_the_first_lookup_is_found() {
+        let (found, starts) = retry_providers_over(Duration::ZERO, Some(2)).await;
+        assert_eq!(found, Some(2));
+        assert_eq!(starts, [0, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_provider_lookups_repeat_within_the_retry_window() {
+        let (found, starts) = retry_providers_over(Duration::ZERO, None).await;
+        assert_eq!(found, None);
+        assert_eq!(starts, [0, 2, 6]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_provider_lookup_is_not_repeated() {
+        let (found, starts) = retry_providers_over(Duration::from_secs(9), None).await;
+        assert_eq!(found, None);
+        assert_eq!(starts, [0]);
+    }
 
     #[tokio::test]
     async fn collection_limits_cover_root_and_names() {
