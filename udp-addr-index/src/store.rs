@@ -21,7 +21,7 @@ impl std::fmt::Display for PutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooLarge => write!(f, "value is too large"),
-            Self::Full => write!(f, "address index is full or the quota is used up"),
+            Self::Full => write!(f, "address index is full"),
         }
     }
 }
