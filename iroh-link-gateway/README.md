@@ -194,13 +194,6 @@ an empty lookup twice, after 1 and 2 seconds. Then it answers `503` "not
 connected to the network yet" if no node answered any of the lookups, and
 `404` otherwise.
 
-`--pkarr-relay URL` (`IROH_PKARR_RELAYS`, comma separated) names HTTP Pkarr
-relays, for example `https://relay.pkarr.org`. The gateway asks them at the
-same time as Mainline, and uses the newest packet of the relays and the
-first Mainline lookup. A packet from a relay must verify like one from
-Mainline. No relay is asked by default, since a
-relay learns each key that the gateway looks up.
-
 Invalid keys return `400`, missing packets `404`, no answer from Mainline
 `503`, packets without a supported HTTPS target `422`, invalid packets or a
 stopped Mainline node `502`, and lookup timeouts `504`. Failures that can pass

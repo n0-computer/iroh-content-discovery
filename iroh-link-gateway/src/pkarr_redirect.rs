@@ -134,7 +134,7 @@ pub(crate) async fn redirect(
         debug!(key = encoded, "Pkarr cache hit");
         item
     } else {
-        tokio::time::timeout(LOOKUP_TIMEOUT, resolve(&gateway, &key))
+        tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
             .await
             .map_err(|_| {
                 warn_every!(
@@ -230,54 +230,14 @@ fn parse_key(encoded: &str) -> Result<[u8; 32], HttpError> {
     })
 }
 
-/// Finds the newest packet for `key` on Mainline and on the relays, if any.
-///
-/// The relays and the first Mainline lookup run at the same time, and the
-/// newest packet of both wins. A relay may hold an older packet, so its
-/// answer waits for that lookup. Relays also help when Mainline is out of
-/// reach, as with UDP blocked. If neither has a packet, Mainline tries
-/// again alone. If a relay answered without a packet, the key is not found,
-/// even if no Mainline node answered.
-async fn resolve(gateway: &Gateway, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
-    let encoded = z32::encode(key);
-    let dht = gateway.0.resolver.dht();
-    let relays = gateway.0.pkarr_relays.lock().expect("poisoned").clone();
-    let Some(relays) = relays else {
-        return mainline(dht, key).await?.ok_or_else(|| not_found(&encoded));
-    };
-    let (first, relayed) = tokio::join!(lookup(dht, key), relays.resolve(key));
-    if let Some(item) = &relayed.newest {
-        debug!(
-            key = encoded,
-            sequence = item.seq(),
-            "Pkarr packet found on a relay"
-        );
-    }
-    let first = match first {
-        Ok(first) => first,
-        Err(error) => return relayed.newest.ok_or(error),
-    };
-    let first = match first {
-        Lookup::Found(item) => {
-            return Ok(match relayed.newest {
-                Some(relayed) if relayed.seq() > item.seq() => relayed,
-                _ => item,
-            });
-        }
-        empty => empty,
-    };
-    if let Some(item) = relayed.newest {
-        return Ok(item);
-    }
-    match retry_after(first, || lookup(dht, key)).await {
-        Ok(Some(item)) => Ok(item),
-        Ok(None) => Err(not_found(&encoded)),
-        Err(error) if relayed.answered && error == NOT_CONNECTED => Err(not_found(&encoded)),
-        Err(error) => Err(error),
-    }
+/// Finds the newest packet for `key` on Mainline.
+async fn resolve(dht: &Dht, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
+    retry(|| lookup(dht, key))
+        .await?
+        .ok_or_else(|| not_found(&z32::encode(key)))
 }
 
-/// Returns the error for a key that no node or relay has a packet for.
+/// Returns the error for a key that no node has a packet for.
 fn not_found(encoded: &str) -> HttpError {
     info!(
         key = encoded,
@@ -294,14 +254,6 @@ fn not_found(encoded: &str) -> HttpError {
     )
 }
 
-/// Asks Mainline up to [`QUERY_ATTEMPTS`] times while lookups end empty.
-///
-/// Returns `Ok(None)` if nodes answered but none had a packet, and
-/// [`NOT_CONNECTED`] if no node answered any lookup.
-async fn mainline(dht: &Dht, key: &[u8; 32]) -> Result<Option<MutableItem>, HttpError> {
-    retry(|| lookup(dht, key)).await
-}
-
 /// The outcome of one Mainline lookup.
 #[derive(Debug)]
 enum Lookup {
@@ -313,26 +265,17 @@ enum Lookup {
 }
 
 /// Repeats `lookup` with backoff while it finds nothing.
+///
+/// Returns `Ok(None)` if nodes answered but none had a packet, and
+/// [`NOT_CONNECTED`] if no node answered any lookup.
 async fn retry<F>(mut lookup: impl FnMut() -> F) -> Result<Option<MutableItem>, HttpError>
-where
-    F: Future<Output = Result<Lookup, HttpError>>,
-{
-    let first = lookup().await?;
-    retry_after(first, lookup).await
-}
-
-/// Continues [`retry`] after a first lookup that ended with `first`.
-async fn retry_after<F>(
-    first: Lookup,
-    mut lookup: impl FnMut() -> F,
-) -> Result<Option<MutableItem>, HttpError>
 where
     F: Future<Output = Result<Lookup, HttpError>>,
 {
     let mut backoff = QUERY_BACKOFF;
     let mut answered = false;
     let mut attempt = 1;
-    let mut outcome = first;
+    let mut outcome = lookup().await?;
     loop {
         match outcome {
             Lookup::Found(item) => return Ok(Some(item)),
