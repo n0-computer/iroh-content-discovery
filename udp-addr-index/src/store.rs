@@ -39,11 +39,11 @@ struct Entry {
 pub struct Store {
     entries: HashMap<SocketAddrV4, Entry>,
     expirations: BTreeSet<(u64, SocketAddrV4)>,
-    /// Entries held per address, as (expiry, port), nearest expiry first.
+    /// Ports with an entry, per address.
     ///
     /// Capping them stops one host from claiming the whole store by publishing
     /// from many source ports.
-    per_ip: HashMap<Ipv4Addr, BTreeSet<(u64, u16)>>,
+    per_ip: HashMap<Ipv4Addr, Vec<u16>>,
 }
 
 impl Store {
@@ -81,9 +81,16 @@ impl Store {
             // that host (a restarted publisher, another device behind the
             // same NAT) for a whole TTL, while sockets that are gone keep
             // their entries. A host can still only displace its own entries.
+            // The quota is small, so a scan of the host's ports is cheap.
             if let Some(held) = self.per_ip.get(addr.ip())
                 && held.len() >= limits.max_entries_per_ip
-                && let Some(&(_, port)) = held.first()
+                && let Some((_, port)) = held
+                    .iter()
+                    .filter_map(|&port| {
+                        let entry = self.entries.get(&SocketAddrV4::new(*addr.ip(), port))?;
+                        Some((entry.expires_at, port))
+                    })
+                    .min()
             {
                 self.remove_entry(SocketAddrV4::new(*addr.ip(), port));
             }
@@ -97,12 +104,12 @@ impl Store {
             }
         }
         let expires_at = now.saturating_add(limits.value_ttl_secs);
-        let held = self.per_ip.entry(*addr.ip()).or_default();
-        if let Some(previous) = self.entries.insert(addr, Entry { value, expires_at }) {
-            self.expirations.remove(&(previous.expires_at, addr));
-            held.remove(&(previous.expires_at, addr.port()));
+        match self.entries.insert(addr, Entry { value, expires_at }) {
+            Some(previous) => {
+                self.expirations.remove(&(previous.expires_at, addr));
+            }
+            None => self.per_ip.entry(*addr.ip()).or_default().push(addr.port()),
         }
-        held.insert((expires_at, addr.port()));
         self.expirations.insert((expires_at, addr));
         Ok(())
     }
@@ -131,7 +138,7 @@ impl Store {
         };
         self.expirations.remove(&(entry.expires_at, addr));
         if let Some(held) = self.per_ip.get_mut(addr.ip()) {
-            held.remove(&(entry.expires_at, addr.port()));
+            held.retain(|&port| port != addr.port());
             if held.is_empty() {
                 self.per_ip.remove(addr.ip());
             }
@@ -215,7 +222,7 @@ mod tests {
         assert_eq!(store.get(other_host, 2), Some(vec![0]));
         assert_eq!(store.len(), 2);
         assert_eq!(store.expirations.len(), 2);
-        assert_eq!(store.per_ip.values().map(BTreeSet::len).sum::<usize>(), 2);
+        assert_eq!(store.per_ip.values().map(Vec::len).sum::<usize>(), 2);
     }
 
     #[test]
@@ -252,6 +259,7 @@ mod tests {
         assert_eq!(store.get(a, 3), Some(vec![1]));
         assert_eq!(store.get(b, 3), None);
         assert_eq!(store.get(c, 3), Some(vec![0]));
+        assert_eq!(store.per_ip.values().map(Vec::len).sum::<usize>(), 2);
         // Expiry returns the quota.
         store.gc(u64::MAX);
         assert!(store.is_empty());
