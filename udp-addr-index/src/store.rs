@@ -226,6 +226,28 @@ mod tests {
     }
 
     #[test]
+    fn a_host_at_its_quota_in_a_full_store_displaces_its_own_entry() {
+        let limits = Limits {
+            max_entries: 2,
+            max_entries_per_ip: 1,
+            ..Limits::for_tests()
+        };
+        let mut store = Store::new();
+        let other_host = "203.0.113.10:1".parse().unwrap();
+        let one = "203.0.113.9:1".parse().unwrap();
+        let two = "203.0.113.9:2".parse().unwrap();
+        store.put(other_host, vec![0], 0, &limits).unwrap();
+        store.put(one, vec![1], 1, &limits).unwrap();
+        store.put(two, vec![2], 2, &limits).unwrap();
+        assert_eq!(store.get(other_host, 2), Some(vec![0]));
+        assert_eq!(store.get(one, 2), None);
+        assert_eq!(store.get(two, 2), Some(vec![2]));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.expirations.len(), 2);
+        assert_eq!(store.per_ip.values().map(Vec::len).sum::<usize>(), 2);
+    }
+
+    #[test]
     fn a_quota_of_zero_counts_as_one() {
         let limits = Limits {
             max_entries_per_ip: 0,
