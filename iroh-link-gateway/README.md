@@ -339,8 +339,9 @@ a directory returns `404`.
 Malformed hashes return `400`; no verified provider returns `404`, or `503`
 when no Mainline node answered; failed upstream operations return `502`; setup
 timeouts return `504`. Once HTTP headers have been sent, transfer failures
-terminate the body rather than changing its status. Discovery, connection establishment, and MIME/size probing share a
-60-second budget; body reads have a 30-second inactivity timeout.
+terminate the body rather than changing its status. Discovery, connection
+establishment, and MIME/size probing share a 60-second budget; body reads have
+a 30-second inactivity timeout.
 
 A bounded 128-entry cache reuses peer connections and MIME/size metadata for
 successive video seeks. A second bounded cache retains collection manifests
