@@ -20,6 +20,16 @@ fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
 }
 
+/// Checks that `response` carries the error page policy, which allows no other inline code.
+fn assert_error_page_csp(response: &reqwest::Response) {
+    let csp = response.headers()["content-security-policy"]
+        .to_str()
+        .unwrap();
+    assert!(csp.starts_with("default-src 'none'; style-src 'sha256-"));
+    assert!(csp.contains("; script-src 'sha256-"));
+    assert!(!csp.contains("unsafe-inline"));
+}
+
 /// Path separator in listing headings.
 const SEP: &str = "&nbsp;/&nbsp;<wbr>";
 
@@ -539,10 +549,7 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        res.headers()["content-security-policy"],
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
-    );
+    assert_error_page_csp(&res);
     assert!(res.text().await.unwrap().contains("location.reload()"));
     let res = client
         .request(reqwest::Method::OPTIONS, &video_url)
@@ -680,10 +687,7 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    assert_eq!(
-        res.headers()["content-security-policy"],
-        "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
-    );
+    assert_error_page_csp(&res);
     assert!(!res.text().await.unwrap().contains("location.reload()"));
     let res = client
         .get(format!("{site}/notes/?sizes"))

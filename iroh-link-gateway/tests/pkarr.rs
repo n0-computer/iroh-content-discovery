@@ -265,7 +265,7 @@ async fn run() {
     );
     assert_eq!(response.headers()["vary"], "accept");
     let html = response.text().await.unwrap();
-    assert!(html.contains("Math.min(30 * 2 ** reloads"));
+    assert!(html.contains("data-retry=\"30\""));
     // A packet without a usable target is final, so it does not refresh.
     publish(&publisher, &key, ".").await;
     let response = client

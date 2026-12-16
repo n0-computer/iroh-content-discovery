@@ -21,24 +21,52 @@ pub(crate) const RETRY_NOT_CONNECTED: Duration = Duration::from_secs(5);
 /// Styles of the error pages.
 const PAGE_CSS: &str = include_str!("page.css");
 
-/// Reloads of one page before it stops trying again.
-const MAX_RELOADS: u32 = 5;
-
-/// Longest pause before a reload.
-const MAX_RELOAD_DELAY: Duration = Duration::from_secs(300);
-
-/// Time after which a page forgets its earlier reloads.
-///
-/// A tab that failed an hour ago, then worked, and fails again starts over.
-const RELOADS_FORGOTTEN_AFTER: Duration = Duration::from_secs(900);
-
-/// Lets scripts and styles inline in the page run, and nothing else.
+/// Lets the page's own script and style run, and nothing else.
 ///
 /// Error pages come from the gateway, not from content, so they do not need
-/// the sandbox of path routes, which would stop the refresh.
-const CSP: HeaderValue = HeaderValue::from_static(
-    "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'",
-);
+/// the sandbox of path routes, which would stop the refresh. The hashes must
+/// match [`PAGE_CSS`] and [`RELOAD_SCRIPT`], which a test checks.
+const CSP: HeaderValue = HeaderValue::from_static(concat!(
+    "default-src 'none'; ",
+    "style-src 'sha256-H4N46e//IezAZPrc8c1GWgxHrwyGyPuy/I7NjqvRA/Q='; ",
+    "script-src 'sha256-NmHc/ey7EeG82Tq6kxZaGWpdwbda2yvnfDhyV/IjszE='",
+));
+
+/// Reloads the page with backoff, starting at the delay in `data-retry`.
+///
+/// The script counts reloads per address in `sessionStorage` and stops after
+/// five, so a tab left open does not reload forever. It forgets reloads older
+/// than 15 minutes. Without storage it does not reload at all.
+const RELOAD_SCRIPT: &str = r#"
+(() => {
+  const maxReloads = 5;
+  const maxDelay = 300;
+  const forgetMs = 15 * 60 * 1000;
+  const key = "iroh-link-reloads " + location.href;
+  const status = document.getElementById("reload");
+  let reloads = 0;
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(key));
+    if (saved && Date.now() - saved.at < forgetMs) reloads = saved.reloads;
+    if (reloads >= maxReloads) {
+      sessionStorage.removeItem(key);
+      status.textContent = `Stopped trying again after ${maxReloads} attempts.`;
+      return;
+    }
+    sessionStorage.setItem(key, JSON.stringify({ reloads: reloads + 1, at: Date.now() }));
+  } catch {
+    return;
+  }
+  let left = Math.min(Number(status.dataset.retry) * 2 ** reloads, maxDelay);
+  const show = () => { status.textContent = `Trying again in ${left} s.`; };
+  show();
+  setInterval(() => {
+    left -= 1;
+    if (left <= 0) location.reload();
+    else show();
+  }, 1000);
+})();
+"#;
 
 /// Turns a failure into a page for requests that accept HTML.
 ///
@@ -94,10 +122,13 @@ fn render(status: StatusCode, failure: &HttpError) -> String {
     let code = status.as_str();
     let (reload_line, reload) = match failure.retry {
         Some(retry) => (
-            "<p class=\"meta\" id=\"reload\"></p>\n",
-            reload_script(retry),
+            format!(
+                "<p class=\"meta\" id=\"reload\" data-retry=\"{}\"></p>\n",
+                retry.as_secs().max(1)
+            ),
+            format!("<script>{RELOAD_SCRIPT}</script>\n"),
         ),
-        None => ("", String::new()),
+        None => (String::new(), String::new()),
     };
     format!(
         r#"<!doctype html>
@@ -112,8 +143,7 @@ fn render(status: StatusCode, failure: &HttpError) -> String {
 {reload_line}<p class="code">HTTP ERROR {code}</p>
 <a class="button" href="">Try again</a>
 </main>
-{reload}
-</html>
+{reload}</html>
 "#
     )
 }
@@ -127,48 +157,11 @@ fn headline(status: StatusCode, kind: ErrorKind) -> &'static str {
     }
 }
 
-/// Returns a script that reloads the page with backoff, starting at `retry`.
-///
-/// The script counts reloads per address in `sessionStorage` and stops after
-/// [`MAX_RELOADS`], so a tab left open does not reload forever. Without
-/// storage it does not reload at all.
-fn reload_script(retry: Duration) -> String {
-    let first = retry.as_secs().max(1);
-    let max_delay = MAX_RELOAD_DELAY.as_secs();
-    let forget_ms = RELOADS_FORGOTTEN_AFTER.as_millis();
-    format!(
-        r#"<script>
-(() => {{
-  const key = "iroh-link-reloads " + location.href;
-  const status = document.getElementById("reload");
-  let reloads = 0;
-  try {{
-    const saved = JSON.parse(sessionStorage.getItem(key));
-    if (saved && Date.now() - saved.at < {forget_ms}) reloads = saved.reloads;
-    if (reloads >= {MAX_RELOADS}) {{
-      sessionStorage.removeItem(key);
-      status.textContent = "Stopped trying again after {MAX_RELOADS} attempts.";
-      return;
-    }}
-    sessionStorage.setItem(key, JSON.stringify({{ reloads: reloads + 1, at: Date.now() }}));
-  }} catch {{
-    return;
-  }}
-  let left = Math.min({first} * 2 ** reloads, {max_delay});
-  const show = () => {{ status.textContent = `Trying again in ${{left}} s.`; }};
-  show();
-  setInterval(() => {{
-    left -= 1;
-    if (left <= 0) location.reload();
-    else show();
-  }}, 1000);
-}})();
-</script>"#
-    )
-}
-
 #[cfg(test)]
 mod tests {
+    use data_encoding::BASE64;
+    use sha2::{Digest, Sha256};
+
     use super::*;
 
     fn failure(retry: Option<Duration>) -> HttpError {
@@ -192,9 +185,8 @@ mod tests {
             StatusCode::SERVICE_UNAVAILABLE,
             &failure(Some(Duration::from_secs(5))),
         );
-        assert!(page.contains("location.reload()"));
-        assert!(page.contains("Math.min(5 * 2 ** reloads, 300)"));
-        assert!(page.contains("reloads >= 5"));
+        assert!(page.contains("data-retry=\"5\""));
+        assert!(page.contains(RELOAD_SCRIPT));
         assert!(!page.contains("http-equiv=\"refresh\""));
     }
 
@@ -228,6 +220,26 @@ mod tests {
         assert_eq!(download.headers()[header::RETRY_AFTER], "10");
         let other = get("/").await.expect("plain request");
         assert_eq!(other.status(), StatusCode::BAD_GATEWAY);
+    }
+
+    #[test]
+    fn the_csp_allows_the_inline_style_and_script() {
+        let page = render(
+            StatusCode::SERVICE_UNAVAILABLE,
+            &failure(Some(Duration::from_secs(5))),
+        );
+        let csp = CSP;
+        let csp = csp.to_str().unwrap();
+        assert!(!csp.contains("unsafe-inline"));
+        for (open, close) in [("<style>", "</style>"), ("<script>", "</script>")] {
+            let (_, rest) = page.split_once(open).unwrap();
+            let (inline, _) = rest.split_once(close).unwrap();
+            let hash = BASE64.encode(&Sha256::digest(inline));
+            assert!(
+                csp.contains(&format!("'sha256-{hash}'")),
+                "{open} needs 'sha256-{hash}' in the CSP"
+            );
+        }
     }
 
     #[test]
