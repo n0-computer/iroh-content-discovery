@@ -10,13 +10,16 @@ use axum::{
     response::Response,
 };
 
-use crate::{PAGE_CSS, PATH_NOT_FOUND, html_escape};
+use crate::{PATH_NOT_FOUND, html_escape};
 
 /// When to try again after a failure that should pass within seconds.
 pub(crate) const RETRY_SOON: Duration = Duration::from_secs(10);
 
 /// When to try again while no Mainline node answers.
 pub(crate) const RETRY_NOT_CONNECTED: Duration = Duration::from_secs(5);
+
+/// Styles of the error pages.
+const PAGE_CSS: &str = include_str!("page.css");
 
 /// Reloads of one page before it stops trying again.
 const MAX_RELOADS: u32 = 5;
