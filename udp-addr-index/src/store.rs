@@ -83,10 +83,8 @@ impl Store {
             // their entries. A host can still only displace its own entries.
             if let Some(held) = self.per_ip.get(addr.ip())
                 && held.len() >= limits.max_entries_per_ip
+                && let Some(&(_, port)) = held.first()
             {
-                let Some(&(_, port)) = held.first() else {
-                    return Err(PutError::Full);
-                };
                 self.remove_entry(SocketAddrV4::new(*addr.ip(), port));
             }
             // Evicting the entry nearest to expiry keeps the store useful under
@@ -218,6 +216,22 @@ mod tests {
         assert_eq!(store.len(), 2);
         assert_eq!(store.expirations.len(), 2);
         assert_eq!(store.per_ip.values().map(BTreeSet::len).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn a_quota_of_zero_counts_as_one() {
+        let limits = Limits {
+            max_entries_per_ip: 0,
+            ..Limits::for_tests()
+        };
+        let mut store = Store::new();
+        let one = "203.0.113.9:1".parse().unwrap();
+        let two = "203.0.113.9:2".parse().unwrap();
+        store.put(one, vec![1], 0, &limits).unwrap();
+        store.put(two, vec![2], 1, &limits).unwrap();
+        assert_eq!(store.get(one, 1), None);
+        assert_eq!(store.get(two, 1), Some(vec![2]));
+        assert_eq!(store.len(), 1);
     }
 
     #[test]
