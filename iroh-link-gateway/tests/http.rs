@@ -20,7 +20,7 @@ fn client_builder() -> reqwest::ClientBuilder {
     Client::builder()
 }
 
-/// Checks that `response` carries the error page policy, which allows no other inline code.
+/// Checks that `response` has the CSP of an error page.
 fn assert_error_page_csp(response: &reqwest::Response) {
     let csp = response.headers()["content-security-policy"]
         .to_str()

@@ -24,8 +24,8 @@ const PAGE_CSS: &str = include_str!("page.css");
 /// Lets the page's own script and style run, and nothing else.
 ///
 /// Error pages come from the gateway, not from content, so they do not need
-/// the sandbox of path routes, which would stop the refresh. The hashes must
-/// match [`PAGE_CSS`] and [`RELOAD_SCRIPT`], which a test checks.
+/// the sandbox of path routes, which would stop the refresh. A test checks
+/// that the hashes match [`PAGE_CSS`] and [`RELOAD_SCRIPT`].
 const CSP: HeaderValue = HeaderValue::from_static(concat!(
     "default-src 'none'; ",
     "style-src 'sha256-H4N46e//IezAZPrc8c1GWgxHrwyGyPuy/I7NjqvRA/Q='; ",
@@ -34,9 +34,8 @@ const CSP: HeaderValue = HeaderValue::from_static(concat!(
 
 /// Reloads the page with backoff, starting at the delay in `data-retry`.
 ///
-/// The script counts reloads per address in `sessionStorage` and stops after
-/// five, so a tab left open does not reload forever. It forgets reloads older
-/// than 15 minutes. Without storage it does not reload at all.
+/// It stops after five reloads per address, counted in `sessionStorage`, and
+/// forgets reloads older than 15 minutes. Without storage it does not reload.
 const RELOAD_SCRIPT: &str = r#"
 (() => {
   const maxReloads = 5;

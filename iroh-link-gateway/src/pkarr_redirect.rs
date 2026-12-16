@@ -235,11 +235,18 @@ async fn resolve(dht: &Dht, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
     match retry(|| lookup(dht, key)).await? {
         Outcome::Found(item) => Ok(item),
         Outcome::NotFound => Err(not_found(&z32::encode(key))),
-        Outcome::NotConnected => Err(not_connected()),
+        Outcome::NotConnected => {
+            warn_every!(
+                WARN_INTERVAL,
+                "no Mainline node answered a Pkarr lookup. Outbound UDP may be blocked, \
+                 the network may be IPv6 only, or it may have changed."
+            );
+            Err(NOT_CONNECTED)
+        }
     }
 }
 
-/// Returns the error for a key that no node has a packet for.
+/// Returns the error when no node has a packet for the key.
 fn not_found(encoded: &str) -> HttpError {
     debug!(
         key = encoded,
@@ -254,16 +261,6 @@ fn not_found(encoded: &str) -> HttpError {
         ),
         RETRY_NOT_FOUND,
     )
-}
-
-/// Returns the error for a lookup that no node answered.
-fn not_connected() -> HttpError {
-    warn_every!(
-        WARN_INTERVAL,
-        "no Mainline node answered a Pkarr lookup. Outbound UDP may be blocked, \
-         the network may be IPv6 only, or it may have changed."
-    );
-    NOT_CONNECTED
 }
 
 /// What Mainline knows about a key, after one lookup or after all retries.
@@ -378,8 +375,6 @@ async fn newest_verified(
 }
 
 /// Returns whether `item` is a well-formed answer for `key`, and logs it if not.
-///
-/// One malformed answer from a node does not end the lookup.
 fn is_well_formed(item: &MutableItem, key: &[u8; 32]) -> bool {
     // get_mutable verifies BEP44 signatures and binds each item to the requested
     // key. Its value is the DNS wire packet; no Pkarr envelope is needed.
