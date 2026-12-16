@@ -98,6 +98,44 @@ async fn put_token_is_bound_to_exact_udp_socket_but_get_is_public() {
 }
 
 #[tokio::test]
+async fn a_host_at_its_quota_is_acknowledged_from_a_new_socket() {
+    let server = Server::new(Limits {
+        max_entries_per_ip: 1,
+        ..Limits::for_tests()
+    });
+    let handle = server.attach(test_dht()).await.unwrap();
+    let first = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let second = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let mut stored = Vec::new();
+    for (tx, socket) in [(1, &first), (3, &second)] {
+        let prepare = Request::V1(RequestV1::Prepare {
+            tx,
+            padding: [0; 24],
+        });
+        send(socket, loopback(handle.local_addr()), prepare).await;
+        let Response::V1(ResponseV1::Prepared { addr, token, .. }) = recv(socket).await else {
+            panic!("unexpected prepare response")
+        };
+        let put = Request::V1(RequestV1::Put {
+            tx: tx + 1,
+            token,
+            value: vec![tx as u8],
+        });
+        send(socket, loopback(handle.local_addr()), put).await;
+        let response = tokio::time::timeout(Duration::from_secs(2), recv(socket))
+            .await
+            .expect("put was not acknowledged");
+        assert_eq!(
+            response,
+            Response::V1(ResponseV1::Stored { tx: tx + 1, addr })
+        );
+        stored.push(addr);
+    }
+    assert!(server.get_local(stored[0]).is_none());
+    assert_eq!(server.get_local(stored[1]).unwrap(), [3]);
+}
+
+#[tokio::test]
 async fn get_requires_full_sized_datagram() {
     let server = Server::new(Limits::for_tests());
     let handle = server.attach(test_dht()).await.unwrap();
