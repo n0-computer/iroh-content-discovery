@@ -42,7 +42,7 @@ use n0_error::{StdResultExt, anyerr, bail_any, e, ensure, ensure_any};
 use n0_future::{BufferedStreamExt, StreamExt, stream};
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
 use tower_http::cors::{Any, CorsLayer};
-use tracing::{Instrument, debug, debug_span, info, warn};
+use tracing::{Instrument, debug, debug_span, warn};
 
 mod debug_page;
 mod error_page;
@@ -366,12 +366,12 @@ impl Gateway {
                 provider
             }
             Ok(None) => {
-                info!(%hash, elapsed_ms = started.elapsed().as_millis(), "no verified provider found");
+                debug!(%hash, elapsed_ms = started.elapsed().as_millis(), "no verified provider found");
                 self.0.providers.record_missing(hash, Miss::NotFound);
                 return Err(not_found(hash));
             }
             Err(elapsed) => {
-                info!(%hash, "provider lookup timed out");
+                debug!(%hash, "provider lookup timed out");
                 self.0.providers.record_missing(hash, Miss::TimedOut);
                 return Err(HttpError::timeout(elapsed));
             }

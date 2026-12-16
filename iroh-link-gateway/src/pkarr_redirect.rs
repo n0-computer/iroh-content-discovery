@@ -29,7 +29,7 @@ use crate::{
 use iroh_mainline_endpoint_discovery::{BLAKE3_DOMAIN, is_hostname};
 use n0_mainline::{Dht, MutableItem};
 use throttled_tracing::warn_every;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 // Bound both memory use and how long changed names can remain stale.
 const MAX_CACHE_TTL: Duration = Duration::from_secs(30);
@@ -170,7 +170,7 @@ pub(crate) async fn redirect(
         );
     }
     let authority = target(&packet, encoded).ok_or_else(|| {
-        info!(key = encoded, "Pkarr packet has no usable target");
+        debug!(key = encoded, "Pkarr packet has no usable target");
         HttpError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "the Pkarr packet for this key has no usable target: no supported apex HTTPS record",
@@ -241,7 +241,7 @@ async fn resolve(dht: &Dht, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
 
 /// Returns the error for a key that no node has a packet for.
 fn not_found(encoded: &str) -> HttpError {
-    info!(
+    debug!(
         key = encoded,
         lookups = QUERY_ATTEMPTS,
         "no Pkarr packet found"
