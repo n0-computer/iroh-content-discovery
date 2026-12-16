@@ -76,12 +76,10 @@ impl Store {
         }
         let fresh = !self.entries.contains_key(&addr);
         if fresh {
-            // A host at its quota loses its own entry nearest to expiry, as a
-            // full store does: refusing would lock out every new socket of
-            // that host (a restarted publisher, another device behind the
-            // same NAT) for a whole TTL, while sockets that are gone keep
-            // their entries. A host can still only displace its own entries.
-            // The quota is small, so a scan of the host's ports is cheap.
+            // A host at its quota loses its own entry nearest to expiry.
+            // Refusing would lock out a restarted publisher for a whole TTL.
+            // A minimum age would let a neighbor that keeps its own entries
+            // younger than that age lock out the other hosts for good.
             if let Some(held) = self.per_ip.get(addr.ip())
                 && held.len() >= limits.max_entries_per_ip
                 && let Some((_, port)) = held

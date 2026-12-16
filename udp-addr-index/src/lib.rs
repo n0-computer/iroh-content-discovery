@@ -45,7 +45,9 @@ pub struct Limits {
     ///
     /// The map key includes the port, so without this one host could claim a
     /// mapping per source port. At the limit, a new mapping of that address
-    /// displaces its mapping nearest to expiry. Zero counts as one.
+    /// displaces its mapping nearest to expiry. Zero counts as one. Hosts
+    /// behind one address can thus displace each other's mappings, as they
+    /// could already starve each other through the shared request rate limit.
     pub max_entries_per_ip: usize,
     /// How long an accepted value remains live.
     pub value_ttl_secs: u64,

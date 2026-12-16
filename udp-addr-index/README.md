@@ -28,6 +28,12 @@ source port, so the announced peer address and the index key describe the same
 UDP mapping. A publisher behind a shared CGNAT address therefore cannot claim
 another publisher's port.
 
+Each public IPv4 address holds at most 16 entries by default, set with
+`--max-entries-per-ip`. At that limit a new socket displaces the address's entry
+nearest to expiry, so a restarted publisher gets back in at once. Hosts behind
+one address can therefore displace each other's entries. They could already
+starve each other through the shared per-address rate limit.
+
 ## Running a server
 
 ```sh
