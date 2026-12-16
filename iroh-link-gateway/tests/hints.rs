@@ -156,6 +156,11 @@ async fn run() {
     let res = get(format!("{base}/blake3/{announced}/?provider={dead}")).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.bytes().await.unwrap().as_ref(), b"p {}");
+    // Without an announcement, a hint that does not answer leaves no provider.
+    let nobody = z32::encode(iroh_blobs::Hash::new(b"nobody has this").as_bytes());
+    let res = get(format!("{base}/blake3/{nobody}?provider={dead}")).await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "10");
 
     shutdown_tx.send(()).unwrap();
     task.await.unwrap();

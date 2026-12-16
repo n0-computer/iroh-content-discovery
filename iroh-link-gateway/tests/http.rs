@@ -552,6 +552,16 @@ async fn run() {
     let html = res.text().await.unwrap();
     assert!(html.contains("This content isn't available right now"));
     assert!(html.contains("location.reload()"));
+    let res = client.head(url(not_announced)).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "10");
+    let res = client
+        .get(format!("{}?download", url(not_announced)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "10");
     let res = client
         .request(reqwest::Method::OPTIONS, &video_url)
         .header("origin", "http://example.com")
