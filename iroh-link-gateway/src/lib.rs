@@ -712,7 +712,7 @@ impl IntoResponse for HttpError {
         let mut response = (
             self.status,
             [(header::CACHE_CONTROL, "no-store")],
-            Body::from(self.message.clone().into_owned()),
+            self.message.clone().into_owned(),
         )
             .into_response();
         if let Some(retry) = self.retry {

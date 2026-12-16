@@ -534,6 +534,7 @@ async fn run() {
     let res = client.get(url(not_announced)).send().await.unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
     assert_eq!(res.headers()["retry-after"], "10");
+    assert_eq!(res.headers()["content-type"], "text/plain; charset=utf-8");
     assert!(
         res.text()
             .await
