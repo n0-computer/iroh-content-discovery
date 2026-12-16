@@ -305,7 +305,7 @@ impl Gateway {
         {
             Some(Miss::NotFound) => {
                 debug!("no provider found recently; not looking again yet");
-                return Err(not_found(hash));
+                return Err(no_provider(hash));
             }
             Some(Miss::TimedOut) => {
                 debug!("provider lookup timed out recently; not looking again yet");
@@ -377,10 +377,10 @@ impl Gateway {
             Ok(Ok(Outcome::NotFound)) => {
                 debug!(%hash, elapsed_ms = started.elapsed().as_millis(), "no verified provider found");
                 self.0.providers.record_missing(hash, Miss::NotFound);
-                return Err(not_found(hash));
+                return Err(no_provider(hash));
             }
-            // A remembered miss would answer 404 to the next request, even
-            // once the gateway is connected.
+            // A remembered miss would answer "no provider" to the next
+            // request, even once the gateway is connected.
             Ok(Ok(Outcome::NotConnected)) => {
                 warn_every!(
                     pkarr_redirect::WARN_INTERVAL,
@@ -691,16 +691,20 @@ where
     pkarr_redirect::outcome(lookups, responders).await
 }
 
-/// No provider of `hash` passed its probe.
-fn not_found(hash: Hash) -> HttpError {
-    HttpError::new(
-        StatusCode::NOT_FOUND,
-        format!(
-            "no verified provider found for BLAKE3 hash {}. \
-             The publisher may be offline, or it may have restarted and not announced the hash yet.",
-            z32::encode(hash.as_bytes())
-        ),
-    )
+/// No provider of `hash` passed its probe, which most likely passes by itself.
+fn no_provider(hash: Hash) -> HttpError {
+    HttpError {
+        kind: ErrorKind::Unavailable,
+        ..HttpError::transient(
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!(
+                "no provider for BLAKE3 hash {} right now. \
+                 The publisher may be offline or restarting.",
+                z32::encode(hash.as_bytes())
+            ),
+            error_page::RETRY_SOON,
+        )
+    }
 }
 
 /// A failed request, with the reason given to the client.
@@ -710,9 +714,10 @@ struct HttpError {
     message: Cow<'static, str>,
     /// How long a client waits before it tries again, if the failure passes by itself.
     ///
-    /// Only a server error passes by itself: no Mainline node answered, a
-    /// timeout or a failed transfer. A `404` may come from a mistyped key or
-    /// hash, so it gets no `Retry-After`, and its page does not reload.
+    /// Only a server error passes by itself: no Mainline node answered, no
+    /// provider of a hash, a timeout or a failed transfer. A `404` may come
+    /// from a mistyped key or path, so it gets no `Retry-After`, and its page
+    /// does not reload.
     retry: Option<Duration>,
     /// What failed, for the headline of an error page.
     kind: ErrorKind,
@@ -793,6 +798,8 @@ enum ErrorKind {
     General,
     /// A collection has nothing at the requested path.
     MissingPath,
+    /// No provider of the content is reachable right now.
+    Unavailable,
 }
 
 /// Marks a request that named its hash or key as a subdomain of `localhost`.

@@ -194,16 +194,16 @@ an empty lookup twice, after 1 and 2 seconds. Then it answers `503` "not
 connected to the network yet" if no node answered any of the lookups, and
 `404` otherwise.
 
-Invalid keys return `400`, missing packets `404`, no answer from Mainline
-`503`, packets without a supported HTTPS target `422`, invalid packets or a
-stopped Mainline node `502`, and lookup timeouts `504`. Only failures that pass
-by themselves carry `Retry-After`: no answer from Mainline, timeouts and failed
-transfers. A `404` does not, because the key or hash may be mistyped. A browser
-(a request that accepts `text/html`) gets a page that says what failed. For a
-failure with `Retry-After`, the page reloads itself after that delay, which
-doubles with each reload. It stops after five reloads. Other clients get the
-plain text reason. A `?download` request gets a failure that carries
-`Retry-After` as `503`, the only status download managers retry.
+Invalid keys return `400`, missing packets `404`, no answer from Mainline `503`,
+packets without a supported HTTPS target `422`, invalid packets or a stopped
+Mainline node `502`, and lookup timeouts `504`. Only failures that pass by
+themselves carry `Retry-After`: no answer from Mainline, a hash without a
+provider, timeouts and failed transfers. A `404` does not, because the key may
+be mistyped. A browser (a request that accepts `text/html`) gets a page that
+says what failed. For a failure with `Retry-After`, the page reloads itself
+after that delay, which doubles with each reload. It stops after five reloads.
+Other clients get the plain text reason. A `?download` request gets a failure
+that carries `Retry-After` as `503`, the only status download managers retry.
 
 Content targets are served inline, so the key stays in the address bar, the
 bytes stay verified against the hash, and collections are served in place with
@@ -225,10 +225,11 @@ The gateway uses this filter with three concurrent probes and a ten-second
 deadline per probe, skipping failed candidates. A lookup that finds no verified
 provider is repeated after a pause of 2 seconds, then 4 seconds, while the next
 lookup starts within ten seconds of the first. This helps when a publisher that
-just restarted has not announced itself yet. If the first lookup finds
-nothing, the gateway also asks Mainline which nodes answer for the infohash.
-It answers `503` "not connected to the network yet" if none did, and otherwise
-a `404` that names the hash. The gateway reconnects to the first validated
+just restarted has not announced itself yet. If the first lookup finds nothing,
+the gateway also asks Mainline which nodes answer for the infohash. It answers
+`503` "not connected to the network yet" if none did. Otherwise it answers `503`
+with `Retry-After: 10` and a message that names the hash, since the publisher is
+most likely offline or restarting. The gateway reconnects to the first validated
 endpoint to stream the blob. The provider must have published its signed
 endpoint record and announced the content infohash, as in the workspace's
 `Publisher` and blobs example.
@@ -336,12 +337,12 @@ hashes do not need separate Mainline announcements. `/blake3/<z32>/` on a blob
 that is not a collection returns `422`, and a path that is neither a file nor
 a directory returns `404`.
 
-Malformed hashes return `400`; no verified provider returns `404`, or `503`
-when no Mainline node answered; failed upstream operations return `502`; setup
-timeouts return `504`. Once HTTP headers have been sent, transfer failures
-terminate the body rather than changing its status. Discovery, connection
-establishment, and MIME/size probing share a 60-second budget; body reads have
-a 30-second inactivity timeout.
+Malformed hashes return `400`; no verified provider returns `503`, with
+`Retry-After: 5` when no Mainline node answered and `10` otherwise; failed
+upstream operations return `502`; setup timeouts return `504`. Once HTTP headers
+have been sent, transfer failures terminate the body rather than changing its
+status. Discovery, connection establishment, and MIME/size probing share a
+60-second budget; body reads have a 30-second inactivity timeout.
 
 A bounded 128-entry cache reuses peer connections and MIME/size metadata for
 successive video seeks. A second bounded cache retains collection manifests

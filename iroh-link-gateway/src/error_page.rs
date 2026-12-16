@@ -151,6 +151,7 @@ fn render(status: StatusCode, failure: &HttpError) -> String {
 fn headline(status: StatusCode, kind: ErrorKind) -> &'static str {
     match kind {
         ErrorKind::MissingPath => "This page can't be found",
+        ErrorKind::Unavailable => "This content isn't available right now",
         ErrorKind::General if status == StatusCode::BAD_REQUEST => "This link isn't valid",
         ErrorKind::General => "This site can't be reached",
     }
@@ -262,5 +263,9 @@ mod tests {
         let other = HttpError::new(StatusCode::NOT_FOUND, "path not found in collection");
         let other = render(StatusCode::NOT_FOUND, &other);
         assert!(other.contains("<h1>This site can't be reached</h1>"));
+        let unavailable = crate::no_provider(iroh_blobs::Hash::new(b"content"));
+        let unavailable = render(StatusCode::SERVICE_UNAVAILABLE, &unavailable);
+        assert!(unavailable.contains("<h1>This content isn't available right now</h1>"));
+        assert!(unavailable.contains("data-retry=\"10\""));
     }
 }

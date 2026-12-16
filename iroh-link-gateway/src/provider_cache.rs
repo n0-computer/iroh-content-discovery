@@ -11,9 +11,12 @@ use tokio::time::Instant;
 const PROVIDER_TTL: Duration = Duration::from_secs(5 * 60);
 /// How long a lookup that found nobody is remembered.
 ///
-/// Short, since a provider may start announcing at any time; long enough that
-/// a page asking for the same missing hash many times costs one lookup.
+/// A page asking for the same hash many times costs one lookup. The miss ends
+/// before the [`RETRY_SOON`] the failure carries, so a reload looks again.
+///
+/// [`RETRY_SOON`]: crate::error_page::RETRY_SOON
 const MISS_TTL: Duration = Duration::from_secs(5);
+const _: () = assert!(MISS_TTL.as_secs() < crate::error_page::RETRY_SOON.as_secs());
 /// Providers remembered per hash; the least recently verified ones go first.
 const MAX_PROVIDERS: usize = 4;
 /// Hashes remembered at once.

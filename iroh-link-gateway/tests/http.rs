@@ -526,8 +526,8 @@ async fn run() {
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
     let not_announced = Hash::new(b"not announced");
     let res = client.get(url(not_announced)).send().await.unwrap();
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
-    assert!(res.headers().get("retry-after").is_none());
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "10");
     assert_eq!(res.headers()["content-type"], "text/plain; charset=utf-8");
     assert!(
         res.text()
@@ -535,18 +535,23 @@ async fn run() {
             .unwrap()
             .contains(&z32::encode(not_announced.as_bytes()))
     );
-    // A failure is a page of the gateway, not content, so it gets its own
-    // policy in place of the sandbox. A hash may be mistyped, so the page of
-    // a missing one does not reload.
+    // The remembered miss gets the same answer without a lookup, and its page
+    // reloads. A failure is a page of the gateway, not content, so it gets
+    // its own policy in place of the sandbox.
+    let started = std::time::Instant::now();
     let res = client
         .get(url(not_announced))
         .header("accept", "text/html")
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "10");
     assert_error_page_csp(&res);
-    assert!(!res.text().await.unwrap().contains("location.reload()"));
+    let html = res.text().await.unwrap();
+    assert!(html.contains("This content isn't available right now"));
+    assert!(html.contains("location.reload()"));
     let res = client
         .request(reqwest::Method::OPTIONS, &video_url)
         .header("origin", "http://example.com")
