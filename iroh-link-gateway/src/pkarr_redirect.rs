@@ -327,7 +327,7 @@ async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Outcome, HttpError> {
     let mut nodes = None;
     let found = loop {
         tokio::select! {
-            found = &mut found => break found?,
+            found = &mut found => break found,
             result = &mut responders, if nodes.is_none() => nodes = Some(result),
         }
     };
@@ -349,15 +349,13 @@ async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Outcome, HttpError> {
 ///
 /// Every answer is signature-checked by `get_mutable`, but an old packet
 /// verifies just as well as a current one, so the sequence number decides.
-/// Returns `None` if the lookup ends without an answer.
+/// Returns `None` if the lookup ends without a well-formed answer.
 async fn newest_verified(
     items: &mut (impl n0_future::Stream<Item = MutableItem> + Unpin),
     key: &[u8; 32],
-) -> Result<Option<MutableItem>, HttpError> {
-    let Some(first) = items.next().await else {
-        return Ok(None);
-    };
-    let mut newest = verified(first, key)?;
+) -> Option<MutableItem> {
+    let mut items = items.filter(|item| is_well_formed(item, key));
+    let mut newest = items.next().await?;
     let deadline = tokio::time::sleep(NEWEST_GRACE);
     tokio::pin!(deadline);
     loop {
@@ -365,7 +363,6 @@ async fn newest_verified(
             () = &mut deadline => break,
             item = items.next() => {
                 let Some(item) = item else { break };
-                let item = verified(item, key)?;
                 if item.seq() > newest.seq() {
                     newest = item;
                 }
@@ -377,23 +374,20 @@ async fn newest_verified(
         bytes = newest.value().len(),
         "using newest verified Pkarr item"
     );
-    Ok(Some(newest))
+    Some(newest)
 }
 
-/// Rejects an item that is not a well-formed answer for `key`.
-fn verified(
-    item: n0_mainline::MutableItem,
-    key: &[u8; 32],
-) -> Result<n0_mainline::MutableItem, HttpError> {
+/// Returns whether `item` is a well-formed answer for `key`, and logs it if not.
+///
+/// One malformed answer from a node does not end the lookup.
+fn is_well_formed(item: &MutableItem, key: &[u8; 32]) -> bool {
     // get_mutable verifies BEP44 signatures and binds each item to the requested
     // key. Its value is the DNS wire packet; no Pkarr envelope is needed.
-    if item.seq() < 0 || item.key() != key {
-        return Err(HttpError::new(
-            StatusCode::BAD_GATEWAY,
-            "invalid Pkarr key or timestamp",
-        ));
+    let is_well_formed = item.seq() >= 0 && item.key() == key;
+    if !is_well_formed {
+        debug!(sequence = item.seq(), "skipping a malformed Pkarr answer");
     }
-    Ok(item)
+    is_well_formed
 }
 
 pub(crate) fn target(packet: &Packet<'_>, key: &str) -> Option<String> {
@@ -477,7 +471,7 @@ mod tests {
             newest_verified(&mut stream, &key),
         )
         .await;
-        assert!(result.is_ok_and(|item| item.is_ok_and(|item| item.is_some())));
+        assert!(result.is_ok_and(|item| item.is_some()));
     }
 
     #[tokio::test]
@@ -493,19 +487,24 @@ mod tests {
             std::future::pending::<()>().await;
         };
         let mut stream = Box::pin(stream);
-        let Ok(Some(newest)) = newest_verified(&mut stream, &key).await else {
-            panic!("newest lookup failed")
-        };
+        let newest = newest_verified(&mut stream, &key).await.unwrap();
         assert_eq!(newest.seq(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_answer_is_skipped() {
+        let (malformed, _) = signed_packet_with_sequence(300, -1);
+        let (valid, _) = signed_packet_with_sequence(300, 1);
+        let key = *valid.key();
+        let mut stream = Box::pin(n0_future::stream::iter([malformed, valid]));
+        let newest = newest_verified(&mut stream, &key).await.unwrap();
+        assert_eq!(newest.seq(), 1);
     }
 
     #[tokio::test]
     async fn a_lookup_without_answers_is_no_packet() {
         let mut stream = Box::pin(n0_future::stream::empty());
-        assert!(matches!(
-            newest_verified(&mut stream, &[1; 32]).await,
-            Ok(None)
-        ));
+        assert!(newest_verified(&mut stream, &[1; 32]).await.is_none());
     }
 
     /// Runs [`retry`] over `outcomes`, one per lookup, in paused time.
