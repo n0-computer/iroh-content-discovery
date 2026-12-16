@@ -16,6 +16,8 @@ use simple_dns::{
 };
 use udp_addr_index::{Limits, Server};
 
+mod common;
+
 /// reqwest 0.13 builds rustls without a crypto provider here, so install one
 /// before building a client.
 fn client_builder() -> reqwest::ClientBuilder {
@@ -367,6 +369,17 @@ async fn a_node_without_peers_says_so() {
     let (gateway, endpoint) = gateway_on(lonely).await;
     let (base, task) = serve(gateway);
     assert_not_connected(get_key(&base, &[42; 32]).await).await;
+    let response = client_builder()
+        .build()
+        .unwrap()
+        .get(format!("{base}/{}", z32::encode(&[42; 32])))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    common::assert_error_page_csp(&response);
+    assert!(response.text().await.unwrap().contains("location.reload"));
     task.abort();
     endpoint.close().await;
 }

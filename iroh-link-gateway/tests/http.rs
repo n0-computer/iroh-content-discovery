@@ -13,21 +13,15 @@ use n0_mainline::Dht;
 use reqwest::{Client, StatusCode};
 use udp_addr_index::{Limits, Server};
 
+mod common;
+
+use common::assert_error_page_csp;
+
 /// reqwest 0.13 builds rustls without a crypto provider here, so install one
 /// before building a client.
 fn client_builder() -> reqwest::ClientBuilder {
     let _ = rustls::crypto::ring::default_provider().install_default();
     Client::builder()
-}
-
-/// Checks that `response` has the CSP of an error page.
-fn assert_error_page_csp(response: &reqwest::Response) {
-    let csp = response.headers()["content-security-policy"]
-        .to_str()
-        .unwrap();
-    assert!(csp.starts_with("default-src 'none'; style-src 'sha256-"));
-    assert!(csp.contains("; script-src 'sha256-"));
-    assert!(!csp.contains("unsafe-inline"));
 }
 
 /// Path separator in listing headings.
