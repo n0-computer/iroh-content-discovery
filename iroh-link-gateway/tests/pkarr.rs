@@ -360,8 +360,7 @@ async fn assert_not_connected(response: reqwest::Response) {
     );
 }
 
-/// A node without peers is not connected, which is not the same as a key
-/// nobody published.
+/// A node without peers answers 503, not 404.
 #[tokio::test]
 async fn a_node_without_peers_says_so() {
     let lonely = Dht::builder().no_bootstrap().port(0).build().unwrap();
@@ -372,8 +371,7 @@ async fn a_node_without_peers_says_so() {
     endpoint.close().await;
 }
 
-/// A routing table full of nodes that went away, as after a sleep or a
-/// network change, is not connected either.
+/// A node whose routing table holds only departed nodes answers 503.
 #[tokio::test]
 async fn a_node_whose_peers_left_says_so() {
     let network = n0_mainline::Testnet::new(3).await.unwrap();
