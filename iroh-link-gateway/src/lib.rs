@@ -1015,6 +1015,13 @@ fn parse_path_hash(encoded: &str) -> Result<Hash, HttpError> {
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid z-base-32 BLAKE3 hash"))
 }
 
+/// The query, method and headers of an HTTP request for content.
+pub(crate) struct RequestParts {
+    pub(crate) query: Option<String>,
+    pub(crate) method: Method,
+    pub(crate) headers: HeaderMap,
+}
+
 async fn blob(
     State(gateway): State<Gateway>,
     Path(encoded): Path<String>,
@@ -1027,7 +1034,12 @@ async fn blob(
     // A subdomain's root is `/`, which the rewrite routes here without a slash.
     let slash = subdomain.is_some();
     let root = Root::new(encoded, subdomain);
-    serve_root(&gateway, root, hash, slash, query, method, headers).await
+    let request = RequestParts {
+        query,
+        method,
+        headers,
+    };
+    serve_root(&gateway, root, hash, slash, request).await
 }
 
 /// Serves the root of `hash`: a blob, or the top directory if it is a collection.
@@ -1039,10 +1051,9 @@ pub(crate) async fn serve_root(
     root: Root,
     hash: Hash,
     slash: bool,
-    query: Option<String>,
-    method: Method,
-    headers: HeaderMap,
+    request: RequestParts,
 ) -> Result<Response, HttpError> {
+    let query = &request.query;
     gateway.0.hints.add_from_query(hash, query.as_deref())?;
     if has_flag(query.as_deref(), "debug") {
         return Ok(debug_page::providers(gateway, hash).await);
@@ -1055,8 +1066,7 @@ pub(crate) async fn serve_root(
         let collection = tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash))
             .await
             .map_err(HttpError::timeout)??;
-        return collection_entry(gateway, &root, collection, url_path, query, method, headers)
-            .await;
+        return collection_entry(gateway, &root, collection, url_path, &request).await;
     }
     let source = tokio::time::timeout(LOOKUP_TIMEOUT, gateway.source(hash))
         .await
@@ -1072,21 +1082,11 @@ pub(crate) async fn serve_root(
         )
         .await
     {
-        return collection_entry(gateway, &root, collection, url_path, query, method, headers)
-            .await;
+        return collection_entry(gateway, &root, collection, url_path, &request).await;
     }
     let encoded = z32::encode(hash.as_bytes());
     let download = download.then(|| encoded.clone());
-    serve_blob(
-        source,
-        hash,
-        &encoded,
-        download,
-        root.caching,
-        method,
-        headers,
-    )
-    .await
+    serve_blob(source, hash, &encoded, download, root.caching, &request).await
 }
 
 async fn collection_root(
@@ -1118,7 +1118,12 @@ async fn collection_path(
 ) -> Result<Response, HttpError> {
     let hash = parse_path_hash(&encoded)?;
     let root = Root::new(encoded, subdomain);
-    serve_path(gateway, root, hash, path, query, method, headers).await
+    let request = RequestParts {
+        query,
+        method,
+        headers,
+    };
+    serve_path(gateway, root, hash, path, request).await
 }
 
 /// Serves `path` inside the collection rooted at `hash`.
@@ -1127,10 +1132,9 @@ pub(crate) async fn serve_path(
     root: Root,
     hash: Hash,
     path: String,
-    query: Option<String>,
-    method: Method,
-    headers: HeaderMap,
+    request: RequestParts,
 ) -> Result<Response, HttpError> {
+    let query = &request.query;
     gateway.0.hints.add_from_query(hash, query.as_deref())?;
     // Providers are per root hash, so `?debug` shows the same page on any path.
     if has_flag(query.as_deref(), "debug") {
@@ -1140,7 +1144,7 @@ pub(crate) async fn serve_path(
         .await
         .map_err(HttpError::timeout)??;
     let path = format!("/{}", path.strip_prefix('/').unwrap_or(&path));
-    collection_entry(&gateway, &root, collection, &path, query, method, headers).await
+    collection_entry(&gateway, &root, collection, &path, &request).await
 }
 
 /// Serves the file at `url_path` in a collection, or the directory there.
@@ -1153,10 +1157,9 @@ async fn collection_entry(
     root: &Root,
     source: CollectionSource,
     url_path: &str,
-    query: Option<String>,
-    method: Method,
-    headers: HeaderMap,
+    request: &RequestParts,
 ) -> Result<Response, HttpError> {
+    let query = &request.query;
     let CollectionSource {
         collection,
         connection,
@@ -1197,8 +1200,7 @@ async fn collection_entry(
             &z32::encode(hash.as_bytes()),
             download,
             root.caching,
-            method,
-            headers,
+            request,
         )
         .await;
     }
@@ -1214,7 +1216,7 @@ async fn collection_entry(
     {
         if !slash {
             let mut location = root.link(&dir);
-            if let Some(query) = &query {
+            if let Some(query) = query {
                 location.push('?');
                 location.push_str(query);
             }
@@ -1239,8 +1241,7 @@ async fn collection_entry(
             &z32::encode(hash.as_bytes()),
             download,
             root.caching,
-            method,
-            headers,
+            request,
         )
         .await;
     }
@@ -1443,9 +1444,11 @@ async fn serve_blob(
     encoded: &str,
     download: Option<String>,
     caching: Caching,
-    method: Method,
-    headers: HeaderMap,
+    request: &RequestParts,
 ) -> Result<Response, HttpError> {
+    let RequestParts {
+        method, headers, ..
+    } = request;
     let etag = format!("\"{encoded}\"");
     let builder = Response::builder()
         .header(header::CONTENT_TYPE, &source.mime)

@@ -21,7 +21,7 @@ use simple_dns::{
 use percent_encoding::percent_decode_str;
 
 use crate::{
-    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, Root, Subdomain,
+    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, RequestParts, Root, Subdomain,
     error_page::RETRY_SOON,
     mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
     parse_hash, parse_z32_bytes, serve_path, serve_root,
@@ -182,7 +182,11 @@ pub(crate) async fn redirect(
         };
         // The key names content that changes, so responses must revalidate.
         let root = Root::at(encoded.to_owned(), base, Caching::Revalidate);
-        let query = uri.query().map(str::to_owned);
+        let request = RequestParts {
+            query: uri.query().map(str::to_owned),
+            method,
+            headers,
+        };
         let path = percent_decode_str(path.trim_start_matches('/'))
             .decode_utf8()
             .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "path is not valid UTF-8"))?
@@ -190,9 +194,9 @@ pub(crate) async fn redirect(
         return if path.is_empty() {
             // `/pkarr/{key}` has no slash; a subdomain's root is always `/`.
             let slash = subdomain.is_some() || rest.contains('/');
-            serve_root(&gateway, root, hash, slash, query, method, headers).await
+            serve_root(&gateway, root, hash, slash, request).await
         } else {
-            serve_path(gateway, root, hash, path, query, method, headers).await
+            serve_path(gateway, root, hash, path, request).await
         };
     }
     let mut location = format!("https://{authority}{path}");
