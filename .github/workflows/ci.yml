@@ -31,6 +31,10 @@ jobs:
       # them is only compiled when every feature is on.
       - run: cargo clippy --locked --workspace --all-features --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
+      # The store and sites available offline are behind the gateway's `cache` feature.
+      - run: cargo test --locked --workspace --all-features --all-targets
       # --all-targets skips doctests, so the examples in our docs never run.
-      - run: cargo test --locked --doc
+      - run: cargo test --locked --workspace --all-features --doc
       - run: cargo check --locked --workspace --no-default-features
+      # An app embeds the gateway with its cache and without the command line.
+      - run: cargo check --locked -p iroh-link-gateway --no-default-features --features cache
