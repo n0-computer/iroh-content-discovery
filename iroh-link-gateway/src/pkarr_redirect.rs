@@ -12,7 +12,7 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use n0_future::StreamExt;
+use n0_future::{Stream, StreamExt};
 use simple_dns::{
     CLASS, Packet,
     rdata::{RData, SVCB, SVCParam},
@@ -25,7 +25,7 @@ use crate::{
     error_page::RETRY_SOON,
     mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
     parse_hash, parse_z32_bytes,
-    pkarr_relay::{RELAY_GRACE, RelayAnswers},
+    pkarr_relay::RelayAnswers,
     serve_path, serve_root,
 };
 
@@ -266,11 +266,13 @@ async fn resolve(gateway: &Gateway, key: &[u8; 32]) -> Result<MutableItem, HttpE
 /// Asks Mainline with [`retry`] and the relays at the same time, and keeps the newest packet.
 ///
 /// A relay packet waits for the first Mainline lookup to end, then skips the
-/// retries. Once Mainline found a packet, the relays get [`RELAY_GRACE`] more.
-/// If a relay answered without a packet, the key is not found, even if no
-/// Mainline node answered.
+/// retries. Once Mainline or a relay found a packet, the other relays get
+/// [`RELAY_GRACE`] more. If a relay answered without a packet, the key is not
+/// found, even if no Mainline node answered.
+///
+/// [`RELAY_GRACE`]: crate::pkarr_relay::RELAY_GRACE
 async fn with_relays<F>(
-    relays: impl Future<Output = RelayAnswers>,
+    relays: impl Stream<Item = n0_error::Result<Option<MutableItem>>>,
     mut lookup: impl FnMut() -> F,
 ) -> Result<Outcome<MutableItem>, HttpError>
 where
@@ -278,43 +280,36 @@ where
 {
     let first = lookup();
     tokio::pin!(first, relays);
-    let mut answers = None;
+    let mut answers = RelayAnswers::default();
     let first = loop {
         tokio::select! {
             first = &mut first => break first,
-            answered = &mut relays, if answers.is_none() => answers = Some(answered),
+            Some(answer) = relays.next() => answers.add(answer),
         }
     };
-    let has_packet = answers
-        .as_ref()
-        .is_some_and(|answers: &RelayAnswers| answers.newest.is_some());
     let mainline = match first {
-        Ok(empty @ (Outcome::NotFound | Outcome::NotConnected)) if !has_packet => {
+        Ok(empty @ (Outcome::NotFound | Outcome::NotConnected)) if answers.newest.is_none() => {
             let retries = retry_after(empty, lookup);
             tokio::pin!(retries);
             loop {
                 tokio::select! {
                     outcome = &mut retries => break outcome,
-                    answered = &mut relays, if answers.is_none() => {
-                        if let Some(newest) = answered.newest {
-                            return Ok(Outcome::Found(newest));
+                    Some(answer) = relays.next() => {
+                        answers.add(answer);
+                        // A relay packet ends the retries. `merge` keeps it.
+                        if answers.newest.is_some() {
+                            break Ok(Outcome::NotFound);
                         }
-                        answers = Some(answered);
                     }
                 }
             }
         }
         first => first,
     };
-    let answers = match answers {
-        Some(answers) => answers,
-        None if matches!(mainline, Ok(Outcome::Found(_))) => {
-            tokio::time::timeout(RELAY_GRACE, relays)
-                .await
-                .unwrap_or_default()
-        }
-        None => relays.await,
-    };
+    if matches!(mainline, Ok(Outcome::Found(_))) {
+        answers.start_grace();
+    }
+    answers.collect(relays).await;
     merge(mainline, answers)
 }
 
@@ -484,6 +479,9 @@ fn authority(svcb: &SVCB<'_>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pkarr_relay::RELAY_GRACE;
+    use n0_error::anyerr;
+    use n0_future::stream;
     use simple_dns::{ResourceRecord, rdata::HTTPS};
 
     fn signed_packet(ttl: u32) -> (n0_mainline::MutableItem, Vec<u8>) {
@@ -561,7 +559,7 @@ mod tests {
         let (item, _) = signed_packet(300);
         let started = tokio::time::Instant::now();
         let mut item = Some(item);
-        let result = with_relays(std::future::pending(), || {
+        let result = with_relays(stream::pending(), || {
             let outcome = item.take().map_or(Outcome::NotFound, Outcome::Found);
             async move { Ok(outcome) }
         })
@@ -574,12 +572,10 @@ mod tests {
     async fn a_newer_relay_packet_within_the_grace_wins() {
         let (old, _) = signed_packet_with_sequence(300, 1);
         let (new, _) = signed_packet_with_sequence(300, 2);
-        let relays = async move {
+        let relays = async_stream::stream! {
             tokio::time::sleep(RELAY_GRACE / 2).await;
-            RelayAnswers {
-                newest: Some(new),
-                did_answer: true,
-            }
+            yield Ok(Some(new));
+            std::future::pending::<()>().await;
         };
         let mut old = Some(old);
         let result = with_relays(relays, || {
@@ -594,10 +590,7 @@ mod tests {
     async fn a_relay_packet_skips_the_retries() {
         let (item, _) = signed_packet(300);
         let started = tokio::time::Instant::now();
-        let relays = std::future::ready(RelayAnswers {
-            newest: Some(item),
-            did_answer: true,
-        });
+        let relays = stream::iter([Ok(Some(item))]);
         let mut lookups = 0;
         let result = with_relays(relays, || {
             lookups += 1;
@@ -618,20 +611,18 @@ mod tests {
             ))
         };
         let (item, _) = signed_packet(300);
-        let relays = std::future::ready(RelayAnswers {
-            newest: Some(item),
-            did_answer: true,
-        });
+        let relays = stream::iter([Ok(Some(item))]);
         let result = with_relays(relays, shut_down).await;
         assert!(matches!(result, Ok(Outcome::Found(_))));
-        let result = with_relays(std::future::ready(RelayAnswers::default()), shut_down).await;
+        let result = with_relays(stream::empty(), shut_down).await;
         assert!(matches!(result, Err(error) if error.status == StatusCode::BAD_GATEWAY));
     }
 
     #[tokio::test(start_paused = true)]
     async fn relays_that_fail_leave_a_lookup_not_connected() {
         let mut lookups = 0;
-        let result = with_relays(std::future::ready(RelayAnswers::default()), || {
+        let relays = stream::iter([Err(anyerr!("relay failed"))]);
+        let result = with_relays(relays, || {
             lookups += 1;
             async { Ok(Outcome::NotConnected) }
         })
@@ -646,7 +637,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let mut outcomes = [Outcome::NotFound, Outcome::Found(item)].into_iter();
         let mut starts = Vec::new();
-        let result = with_relays(std::future::pending(), || {
+        let result = with_relays(stream::pending(), || {
             starts.push(started.elapsed());
             let outcome = outcomes.next().expect("no more lookups than outcomes");
             async move { Ok(outcome) }
@@ -661,12 +652,9 @@ mod tests {
     async fn a_relay_packet_during_the_retries_ends_them() {
         let (item, _) = signed_packet(300);
         let started = tokio::time::Instant::now();
-        let relays = async move {
+        let relays = async_stream::stream! {
             tokio::time::sleep(QUERY_BACKOFF * 2).await;
-            RelayAnswers {
-                newest: Some(item),
-                did_answer: true,
-            }
+            yield Ok(Some(item));
         };
         let mut lookups = 0;
         let result = with_relays(relays, || {
@@ -681,10 +669,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_relay_without_the_packet_makes_the_key_not_found() {
-        let relays = std::future::ready(RelayAnswers {
-            newest: None,
-            did_answer: true,
-        });
+        let relays = stream::iter([Ok(None)]);
         let mut lookups = 0;
         let result = with_relays(relays, || {
             lookups += 1;

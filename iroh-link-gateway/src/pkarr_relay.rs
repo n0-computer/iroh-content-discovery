@@ -8,18 +8,19 @@ use n0_future::{FuturesUnordered, Stream, StreamExt};
 use n0_mainline::MutableItem;
 use reqwest::Url;
 use throttled_tracing::warn_every;
+use tokio::time::Instant;
 use tracing::{debug, warn};
 
 /// How long one relay gets to answer.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
-/// How long relays may still answer once Mainline or a relay found a packet.
+/// How long to wait for more relays once Mainline or a relay found a packet.
 pub(crate) const RELAY_GRACE: Duration = Duration::from_millis(300);
 /// Largest relay answer: signature, sequence, and a BEP 44 value of 1000 bytes.
 const MAX_ANSWER: usize = 64 + 8 + 1000;
 /// Shortest time between two warnings about failing relays.
 const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// HTTP servers that a [`Gateway`] asks for Pkarr packets together with Mainline.
+/// HTTP servers a [`Gateway`] asks for Pkarr packets, together with Mainline.
 ///
 /// A relay learns every key it is asked for. Its packets must verify like
 /// those from Mainline, so a relay cannot forge a record. It can only answer
@@ -64,24 +65,25 @@ impl PkarrRelays {
         Ok(Self { client, urls })
     }
 
-    /// Returns what the relays answer for `key`.
+    /// Asks all relays for `key` at the same time, and yields each answer as it arrives.
     ///
-    /// Asks all relays at the same time.
-    pub(crate) async fn resolve(&self, key: &[u8; 32]) -> RelayAnswers {
-        let name = z32::encode(key);
-        let answers: FuturesUnordered<_> = self
-            .urls
+    /// An answer is `Err` if the relay did not answer.
+    pub(crate) fn resolve(
+        &self,
+        key: &[u8; 32],
+    ) -> impl Stream<Item = Result<Option<MutableItem>>> {
+        self.urls
             .iter()
-            .map(|url| self.ask(url, &name, key))
-            .collect();
-        RelayAnswers::collect(answers).await
+            .map(|url| self.ask(url, key))
+            .collect::<FuturesUnordered<_>>()
     }
 
     /// Asks the relay at `url`, and logs the outcome.
     ///
     /// Returns `Err` if the relay did not answer.
-    async fn ask(&self, url: &Url, name: &str, key: &[u8; 32]) -> Result<Option<MutableItem>> {
-        let answer = self.fetch(url, name, key).await;
+    async fn ask(&self, url: &Url, key: &[u8; 32]) -> Result<Option<MutableItem>> {
+        let name = z32::encode(key);
+        let answer = self.fetch(url, &name, key).await;
         match &answer {
             Ok(Some(item)) => {
                 debug!(relay = %url, key = name, sequence = item.seq(), "Pkarr relay answered");
@@ -121,44 +123,58 @@ impl PkarrRelays {
 }
 
 /// What the relays answered for a key.
-#[derive(Debug, Default, PartialEq)]
+#[derive(Debug, Default)]
 pub(crate) struct RelayAnswers {
     /// The newest verified packet of any relay.
     pub(crate) newest: Option<MutableItem>,
     /// Whether any relay answered, with a packet or without one.
     pub(crate) did_answer: bool,
+    /// The end of the grace, once Mainline or a relay found a packet.
+    deadline: Option<Instant>,
 }
 
 impl RelayAnswers {
-    /// Collects `answers` until all are in, or until [`RELAY_GRACE`] after the first packet.
-    async fn collect(answers: impl Stream<Item = Result<Option<MutableItem>>>) -> Self {
+    /// Adds the answer of a single relay.
+    pub(crate) fn add(&mut self, answer: Result<Option<MutableItem>>) {
+        let Ok(answer) = answer else {
+            return;
+        };
+        self.did_answer = true;
+        let Some(item) = answer else {
+            return;
+        };
+        self.start_grace();
+        if self
+            .newest
+            .as_ref()
+            .is_none_or(|newest| item.seq() > newest.seq())
+        {
+            self.newest = Some(item);
+        }
+    }
+
+    /// Gives the relays [`RELAY_GRACE`] more time, unless a packet already set the deadline.
+    pub(crate) fn start_grace(&mut self) {
+        self.deadline
+            .get_or_insert_with(|| Instant::now() + RELAY_GRACE);
+    }
+
+    /// Adds `answers` until all are in, or until the grace ends.
+    pub(crate) async fn collect(
+        &mut self,
+        answers: impl Stream<Item = Result<Option<MutableItem>>>,
+    ) {
         tokio::pin!(answers);
-        let mut collected = Self::default();
-        let mut deadline = None;
         loop {
             let next = answers.next();
-            let answer = match deadline {
+            let answer = match self.deadline {
                 None => next.await,
                 Some(deadline) => tokio::time::timeout_at(deadline, next).await.ok().flatten(),
             };
             let Some(answer) = answer else {
-                return collected;
+                return;
             };
-            let Ok(answer) = answer else {
-                continue;
-            };
-            collected.did_answer = true;
-            let Some(item) = answer else {
-                continue;
-            };
-            deadline.get_or_insert_with(|| tokio::time::Instant::now() + RELAY_GRACE);
-            if collected
-                .newest
-                .as_ref()
-                .is_none_or(|newest| item.seq() > newest.seq())
-            {
-                collected.newest = Some(item);
-            }
+            self.add(answer);
         }
     }
 }
@@ -219,7 +235,8 @@ mod tests {
     async fn a_valid_answer_is_used() {
         let (item, answer) = item_and_answer(7);
         let relays = PkarrRelays::new([serve_once("200 OK", answer).await]).unwrap();
-        let answers = relays.resolve(item.key()).await;
+        let mut answers = RelayAnswers::default();
+        answers.collect(relays.resolve(item.key())).await;
         assert_eq!(answers.newest, Some(item));
         assert!(answers.did_answer);
     }
@@ -229,14 +246,18 @@ mod tests {
         let (item, mut answer) = item_and_answer(7);
         *answer.last_mut().unwrap() ^= 1;
         let relays = PkarrRelays::new([serve_once("200 OK", answer).await]).unwrap();
-        assert_eq!(relays.resolve(item.key()).await, RelayAnswers::default());
+        let mut answers = RelayAnswers::default();
+        answers.collect(relays.resolve(item.key())).await;
+        assert_eq!(answers.newest, None);
+        assert!(!answers.did_answer);
     }
 
     #[tokio::test]
     async fn not_found_is_no_packet() {
         let (item, _) = item_and_answer(7);
         let relays = PkarrRelays::new([serve_once("404 Not Found", Vec::new()).await]).unwrap();
-        let answers = relays.resolve(item.key()).await;
+        let mut answers = RelayAnswers::default();
+        answers.collect(relays.resolve(item.key())).await;
         assert_eq!(answers.newest, None);
         assert!(answers.did_answer);
     }
@@ -251,9 +272,10 @@ mod tests {
             Ok(Some(new.clone())),
             Ok(None),
         ]);
-        let answers = RelayAnswers::collect(answers).await;
-        assert_eq!(answers.newest, Some(new));
-        assert!(answers.did_answer);
+        let mut collected = RelayAnswers::default();
+        collected.collect(answers).await;
+        assert_eq!(collected.newest, Some(new));
+        assert!(collected.did_answer);
     }
 
     #[tokio::test(start_paused = true)]
@@ -261,7 +283,9 @@ mod tests {
         let (item, _) = item_and_answer(7);
         let started = tokio::time::Instant::now();
         let answers = stream::iter([Ok(Some(item.clone()))]).chain(stream::pending());
-        assert_eq!(RelayAnswers::collect(answers).await.newest, Some(item));
+        let mut collected = RelayAnswers::default();
+        collected.collect(answers).await;
+        assert_eq!(collected.newest, Some(item));
         assert_eq!(started.elapsed(), RELAY_GRACE);
     }
 
