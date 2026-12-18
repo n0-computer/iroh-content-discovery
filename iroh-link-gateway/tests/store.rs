@@ -2,7 +2,10 @@
 
 mod common;
 
-use std::time::{Duration, Instant};
+use std::{
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use common::{
     Network, Provider, client, data, get, get_with, serve,
@@ -15,6 +18,7 @@ use iroh_link_gateway::{
 };
 use n0_future::StreamExt;
 use reqwest::{StatusCode, header};
+use tokio::sync::Notify;
 
 /// Larger than the store's streaming window, so it streams in several steps.
 const BIG: usize = 6 * 1024 * 1024 + 123;
@@ -444,9 +448,22 @@ async fn a_resolver_set_after_the_start_finds_providers() {
         network.announce(&provider, &[hash]).await;
         let (_dir, cache) = temp_cache().await;
         let gateway = Gateway::with_cache(provider.client().await, None, cache.clone());
-        let base = serve(gateway.clone()).await;
-        let url = format!("{base}/blake3/{}", z32::encode(hash.as_bytes()));
-        let request = tokio::spawn(async move { get(&url).await });
+        let arrived = Arc::new(Notify::new());
+        let router = gateway.router().layer(axum::middleware::from_fn({
+            let arrived = arrived.clone();
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                arrived.notify_one();
+                next.run(request)
+            }
+        }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, router).await });
+        let url = format!("http://{address}/blake3/{}", z32::encode(hash.as_bytes()));
+        let mut request = tokio::spawn(async move { get(&url).await });
+        arrived.notified().await;
+        let waited = tokio::time::timeout(Duration::from_millis(500), &mut request).await;
+        assert!(waited.is_err());
         gateway.set_resolver(network.resolver().await);
         assert_eq!(request.await.unwrap().as_ref(), bytes.as_slice());
         close(&cache).await;
