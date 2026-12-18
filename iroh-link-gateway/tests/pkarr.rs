@@ -5,14 +5,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
 use iroh_blobs::{BlobsProtocol, format::collection::Collection, store::mem::MemStore};
 use iroh_link_gateway::Gateway;
-use iroh_mainline_endpoint_discovery::{AddrIndex, BLAKE3_DOMAIN, Resolver, infohash_from_blake3};
-use n0_mainline::{Dht, MutableItem, SigningKey};
+use iroh_mainline_endpoint_discovery::{
+    AddrIndex, BLAKE3_DOMAIN, Resolver, UdpClient, infohash_from_blake3,
+};
+use n0_mainline::{Dht, Id, MutableItem, SigningKey};
 use reqwest::{Client, StatusCode};
 use simple_dns::{
     CLASS, Packet, ResourceRecord,
     rdata::{HTTPS, RData, SVCB},
 };
 use udp_addr_index::{Limits, Server};
+
+mod common;
 
 /// reqwest 0.13 builds rustls without a crypto provider here, so install one
 /// before building a client.
@@ -235,18 +239,43 @@ async fn run() {
         StatusCode::BAD_REQUEST
     );
     let missing = SigningKey::from_bytes(&[43; 32]);
-    assert_eq!(
-        client
-            .get(format!(
-                "{base}/{}",
-                z32::encode(missing.verifying_key().as_bytes())
-            ))
-            .send()
+    let missing_url = format!("{base}/{}", z32::encode(missing.verifying_key().as_bytes()));
+    let response = client.get(&missing_url).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.headers().get("retry-after").is_none());
+    assert!(
+        response
+            .text()
             .await
             .unwrap()
-            .status(),
-        StatusCode::NOT_FOUND
+            .starts_with("no Pkarr packet found for this key")
     );
+    let response = client
+        .get(&missing_url)
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(
+        response.headers()["content-type"]
+            .to_str()
+            .unwrap()
+            .starts_with("text/html")
+    );
+    assert_eq!(response.headers()["vary"], "accept");
+    let html = response.text().await.unwrap();
+    assert!(!html.contains("location.reload"));
+    publish(&publisher, &key, ".").await;
+    let response = client
+        .get(&url)
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(response.headers().get("retry-after").is_none());
+    assert!(!response.text().await.unwrap().contains("location.reload"));
 
     // A valid BEP44 signature does not imply valid DNS data.
     publish_bytes(&publisher, &key, b"not a DNS packet").await;
@@ -280,4 +309,113 @@ async fn run() {
     task.await.unwrap();
     endpoint.close().await;
     provider_router.shutdown().await.unwrap();
+}
+
+fn serve(gateway: Gateway) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let base = format!("http://{}/pkarr", listener.local_addr().unwrap());
+    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+    let task = tokio::spawn(async move {
+        gateway
+            .serve(listener, std::future::pending())
+            .await
+            .unwrap()
+    });
+    (base, task)
+}
+
+async fn gateway_on(dht: Dht) -> (Gateway, Endpoint) {
+    let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
+    let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+    (
+        Gateway::new(endpoint.clone(), Resolver::new(dht, index)),
+        endpoint,
+    )
+}
+
+async fn get_key(base: &str, key: &[u8; 32]) -> reqwest::Response {
+    client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .unwrap()
+        .get(format!("{base}/{}", z32::encode(key)))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn get_hash(base: &str, hash: &[u8; 32]) -> reqwest::Response {
+    let origin = base.strip_suffix("/pkarr").unwrap();
+    client_builder()
+        .build()
+        .unwrap()
+        .get(format!("{origin}/blake3/{}", z32::encode(hash)))
+        .send()
+        .await
+        .unwrap()
+}
+
+async fn assert_not_connected(response: reqwest::Response) {
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(response.headers()["retry-after"], "5");
+    assert_eq!(
+        response.text().await.unwrap(),
+        "not connected to the network yet"
+    );
+}
+
+#[tokio::test]
+async fn a_node_without_peers_says_so() {
+    let lonely = Dht::builder().no_bootstrap().port(0).build().unwrap();
+    let (gateway, endpoint) = gateway_on(lonely).await;
+    let (base, task) = serve(gateway);
+    assert_not_connected(get_key(&base, &[42; 32]).await).await;
+    let response = client_builder()
+        .build()
+        .unwrap()
+        .get(format!("{base}/{}", z32::encode(&[42; 32])))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    common::assert_error_page_csp(&response);
+    assert!(response.text().await.unwrap().contains("location.reload"));
+    // The miss is not remembered, so the second request looks again.
+    assert_not_connected(get_hash(&base, &[42; 32]).await).await;
+    assert_not_connected(get_hash(&base, &[42; 32]).await).await;
+    task.abort();
+    endpoint.close().await;
+}
+
+#[tokio::test]
+async fn a_node_whose_peers_left_says_so() {
+    let network = n0_mainline::Testnet::new(3).await.unwrap();
+    let dht = Dht::builder()
+        .bootstrap(&network.bootstrap)
+        .port(0)
+        .build()
+        .unwrap();
+    assert!(dht.bootstrapped().await.unwrap());
+    // The dropped nodes stop on their next turn, and may answer one more
+    // request before that. Wait until none answers.
+    drop(network);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answered = dht.get_closest_nodes(Id::random()).await.unwrap();
+            if answered.is_empty() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the dropped nodes kept answering");
+    assert!(dht.info().await.unwrap().routing_table_size() > 0);
+    let (gateway, endpoint) = gateway_on(dht).await;
+    let (base, task) = serve(gateway);
+    assert_not_connected(get_key(&base, &[42; 32]).await).await;
+    assert_not_connected(get_hash(&base, &[42; 32]).await).await;
+    task.abort();
+    endpoint.close().await;
 }

@@ -11,9 +11,13 @@ use tokio::time::Instant;
 const PROVIDER_TTL: Duration = Duration::from_secs(5 * 60);
 /// How long a lookup that found nobody is remembered.
 ///
-/// Short, since a provider may start announcing at any time; long enough that
-/// a page asking for the same missing hash many times costs one lookup.
+/// A page asking for the same hash many times costs one round of lookups. The
+/// miss ends before the [`RETRY_SOON`] the failure carries, so a reload looks
+/// again.
+///
+/// [`RETRY_SOON`]: crate::error_page::RETRY_SOON
 const MISS_TTL: Duration = Duration::from_secs(5);
+const _: () = assert!(MISS_TTL.as_secs() < crate::error_page::RETRY_SOON.as_secs());
 /// Providers remembered per hash; the least recently verified ones go first.
 const MAX_PROVIDERS: usize = 4;
 /// Hashes remembered at once.
@@ -119,10 +123,15 @@ impl ProviderCache {
         }
     }
 
-    /// Records that a lookup for `hash` found no provider.
+    /// Records that a lookup for `hash` found no provider, unless one is known.
     pub(crate) fn record_missing(&self, hash: Hash, miss: Miss) {
         let mut entries = self.entries.lock().expect("poisoned");
-        entries.get_or_insert_mut(hash, Entry::default).missing = Some((miss, Instant::now()));
+        let entry = entries.get_or_insert_mut(hash, Entry::default);
+        // A failed probe removes its provider, so a provider still listed after
+        // an empty lookup passed its probe after the lookup read the list.
+        if entry.providers.is_empty() {
+            entry.missing = Some((miss, Instant::now()));
+        }
     }
 }
 
@@ -222,6 +231,15 @@ mod tests {
         assert_eq!(cache.missing(hash), None);
         cache.record_missing(hash, Miss::NotFound);
         cache.confirm(hash, provider(), LATENCY);
+        assert_eq!(cache.missing(hash), None);
+    }
+
+    #[test]
+    fn a_miss_does_not_hide_a_confirmed_provider() {
+        let cache = ProviderCache::default();
+        let hash = Hash::new(b"content");
+        cache.confirm(hash, provider(), LATENCY);
+        cache.record_missing(hash, Miss::NotFound);
         assert_eq!(cache.missing(hash), None);
     }
 }

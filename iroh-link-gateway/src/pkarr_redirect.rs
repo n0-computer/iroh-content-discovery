@@ -21,12 +21,16 @@ use simple_dns::{
 use percent_encoding::percent_decode_str;
 
 use crate::{
-    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, Root, Subdomain, parse_hash, parse_z32_bytes,
-    serve_path, serve_root,
+    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, Root, Subdomain,
+    error_page::RETRY_SOON,
+    mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
+    parse_hash, parse_z32_bytes, serve_path, serve_root,
 };
 
 /// Targets under this domain name content this gateway can serve itself.
 use iroh_mainline_endpoint_discovery::{BLAKE3_DOMAIN, is_hostname};
+use n0_mainline::{Dht, MutableItem};
+use throttled_tracing::warn_every;
 use tracing::{debug, warn};
 
 // Bound both memory use and how long changed names can remain stale.
@@ -38,6 +42,12 @@ const MAX_CACHE_TTL: Duration = Duration::from_secs(30);
 /// first answer lets one stale node roll a name back. Waiting for the whole
 /// lookup would cost seconds, so we take the newest answer within this window.
 const NEWEST_GRACE: Duration = Duration::from_millis(300);
+
+/// Mainline lookups per request while they end without an answer.
+const QUERY_ATTEMPTS: u32 = 3;
+
+/// Pause before the second lookup. It doubles before each later lookup.
+const QUERY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Verified packets kept between requests for the same key.
 const PACKET_SLOTS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
@@ -123,17 +133,22 @@ pub(crate) async fn redirect(
         tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
             .await
             .map_err(|_| {
-                debug!(
+                warn_every!(
+                    WARN_INTERVAL,
                     key = encoded,
                     elapsed_ms = started.elapsed().as_millis(),
                     "Pkarr lookup timed out"
                 );
-                HttpError(StatusCode::GATEWAY_TIMEOUT, "Pkarr lookup timed out")
+                HttpError::transient(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Pkarr lookup timed out",
+                    RETRY_SOON,
+                )
             })??
     };
     let packet = Packet::parse(item.value()).map_err(|error| {
         warn!(%error, "invalid Pkarr DNS packet");
-        HttpError(StatusCode::BAD_GATEWAY, "invalid Pkarr DNS packet")
+        HttpError::new(StatusCode::BAD_GATEWAY, "invalid Pkarr DNS packet")
     })?;
     debug!(
         key = encoded,
@@ -150,10 +165,13 @@ pub(crate) async fn redirect(
             Instant::now(),
         );
     }
-    let authority = target(&packet, encoded).ok_or(HttpError(
-        StatusCode::UNPROCESSABLE_ENTITY,
-        "no supported apex HTTPS target",
-    ))?;
+    let authority = target(&packet, encoded).ok_or_else(|| {
+        debug!(key = encoded, "Pkarr packet has no usable target");
+        HttpError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "the Pkarr packet for this key has no usable target: no supported apex HTTPS record",
+        )
+    })?;
     // A content-addressed target is served here instead of being handed back
     // to the browser, so the key stays in the address bar and the bytes stay
     // verified.
@@ -167,7 +185,7 @@ pub(crate) async fn redirect(
         let query = uri.query().map(str::to_owned);
         let path = percent_decode_str(path.trim_start_matches('/'))
             .decode_utf8()
-            .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "path is not valid UTF-8"))?
+            .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "path is not valid UTF-8"))?
             .into_owned();
         return if path.is_empty() {
             // `/pkarr/{key}` has no slash; a subdomain's root is always `/`.
@@ -201,37 +219,100 @@ pub(crate) fn content_hash(authority: &str) -> Option<iroh_blobs::Hash> {
 
 fn parse_key(encoded: &str) -> Result<[u8; 32], HttpError> {
     parse_z32_bytes(encoded).map_err(|_| {
-        HttpError(
+        HttpError::new(
             StatusCode::BAD_REQUEST,
             "invalid z-base-32 Pkarr public key",
         )
     })
 }
 
-async fn resolve(
-    dht: &n0_mainline::Dht,
-    key: &[u8; 32],
-) -> Result<n0_mainline::MutableItem, HttpError> {
-    let mut items = dht.get_mutable(key, None, None).await.map_err(|error| {
-        warn!(%error, "Pkarr lookup failed");
-        HttpError(StatusCode::BAD_GATEWAY, "Pkarr lookup failed")
-    })?;
-    newest_verified(&mut items, key).await
+/// Finds the newest packet for `key` on Mainline.
+async fn resolve(dht: &Dht, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
+    match retry(|| lookup(dht, key)).await? {
+        Outcome::Found(item) => Ok(item),
+        Outcome::NotFound => {
+            debug!(
+                key = %z32::encode(key),
+                lookups = QUERY_ATTEMPTS,
+                "no Pkarr packet found"
+            );
+            Err(HttpError::new(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "no Pkarr packet found for this key after {QUERY_ATTEMPTS} lookups. \
+                     The publisher may be offline, or its record may have expired."
+                ),
+            ))
+        }
+        Outcome::NotConnected => {
+            warn_every!(
+                WARN_INTERVAL,
+                "no Mainline node answered a Pkarr lookup. Outbound UDP may be blocked, \
+                 the network may be IPv6 only, or it may have changed."
+            );
+            Err(NOT_CONNECTED)
+        }
+    }
+}
+
+/// Repeats `lookup` with backoff while it finds nothing.
+///
+/// Returns [`Outcome::NotFound`] if a node answered any of the lookups.
+async fn retry<T, F>(mut lookup: impl FnMut() -> F) -> Result<Outcome<T>, HttpError>
+where
+    F: Future<Output = Result<Outcome<T>, HttpError>>,
+{
+    let mut backoff = QUERY_BACKOFF;
+    let mut did_answer = false;
+    let mut attempt = 1;
+    let mut outcome = lookup().await?;
+    loop {
+        match outcome {
+            found @ Outcome::Found(_) => return Ok(found),
+            Outcome::NotFound => did_answer = true,
+            Outcome::NotConnected => {}
+        }
+        debug!(attempt, did_answer, "Mainline lookup found no Pkarr packet");
+        if attempt == QUERY_ATTEMPTS {
+            break;
+        }
+        tokio::time::sleep(backoff).await;
+        backoff *= 2;
+        attempt += 1;
+        outcome = lookup().await?;
+    }
+    if did_answer {
+        Ok(Outcome::NotFound)
+    } else {
+        Ok(Outcome::NotConnected)
+    }
+}
+
+/// Asks Mainline once, and reports whether any node answered.
+async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Outcome<MutableItem>, HttpError> {
+    let mut items = dht.get_mutable(key, None, None).await?;
+    // This query joins the running `get_mutable` lookup, and returns the nodes
+    // answering it. The routing table may hold only departed nodes.
+    let responders = dht.get_closest_nodes(MutableItem::target_from_key(key, None));
+    let search = async {
+        newest_verified(&mut items, key)
+            .await
+            .map_or(Outcome::NotConnected, Outcome::Found)
+    };
+    mainline::classify(search, responders).await
 }
 
 /// Takes the newest answer, waiting [`NEWEST_GRACE`] after the first one.
 ///
 /// Every answer is signature-checked by `get_mutable`, but an old packet
 /// verifies just as well as a current one, so the sequence number decides.
+/// Returns `None` if the lookup ends without a well-formed answer.
 async fn newest_verified(
-    items: &mut (impl n0_future::Stream<Item = n0_mainline::MutableItem> + Unpin),
+    items: &mut (impl n0_future::Stream<Item = MutableItem> + Unpin),
     key: &[u8; 32],
-) -> Result<n0_mainline::MutableItem, HttpError> {
-    let first = items
-        .next()
-        .await
-        .ok_or(HttpError(StatusCode::NOT_FOUND, "no Pkarr packet found"))?;
-    let mut newest = verified(first, key)?;
+) -> Option<MutableItem> {
+    let mut items = items.filter(|item| is_well_formed(item, key));
+    let mut newest = items.next().await?;
     let deadline = tokio::time::sleep(NEWEST_GRACE);
     tokio::pin!(deadline);
     loop {
@@ -239,7 +320,6 @@ async fn newest_verified(
             () = &mut deadline => break,
             item = items.next() => {
                 let Some(item) = item else { break };
-                let item = verified(item, key)?;
                 if item.seq() > newest.seq() {
                     newest = item;
                 }
@@ -251,23 +331,18 @@ async fn newest_verified(
         bytes = newest.value().len(),
         "using newest verified Pkarr item"
     );
-    Ok(newest)
+    Some(newest)
 }
 
-/// Rejects an item that is not a well-formed answer for `key`.
-fn verified(
-    item: n0_mainline::MutableItem,
-    key: &[u8; 32],
-) -> Result<n0_mainline::MutableItem, HttpError> {
+/// Returns whether `item` is a well-formed answer for `key`, and logs it if not.
+fn is_well_formed(item: &MutableItem, key: &[u8; 32]) -> bool {
     // get_mutable verifies BEP44 signatures and binds each item to the requested
     // key. Its value is the DNS wire packet; no Pkarr envelope is needed.
-    if item.seq() < 0 || item.key() != key {
-        return Err(HttpError(
-            StatusCode::BAD_GATEWAY,
-            "invalid Pkarr key or timestamp",
-        ));
+    let is_well_formed = item.seq() >= 0 && item.key() == key;
+    if !is_well_formed {
+        debug!(sequence = item.seq(), "skipping a malformed Pkarr answer");
     }
-    Ok(item)
+    is_well_formed
 }
 
 pub(crate) fn target(packet: &Packet<'_>, key: &str) -> Option<String> {
@@ -351,7 +426,7 @@ mod tests {
             newest_verified(&mut stream, &key),
         )
         .await;
-        assert!(result.is_ok_and(|item| item.is_ok()));
+        assert!(result.is_ok_and(|item| item.is_some()));
     }
 
     #[tokio::test]
@@ -367,10 +442,85 @@ mod tests {
             std::future::pending::<()>().await;
         };
         let mut stream = Box::pin(stream);
-        let Ok(newest) = newest_verified(&mut stream, &key).await else {
-            panic!("newest lookup failed")
-        };
+        let newest = newest_verified(&mut stream, &key).await.unwrap();
         assert_eq!(newest.seq(), 200);
+    }
+
+    #[tokio::test]
+    async fn a_malformed_answer_is_skipped() {
+        let (malformed, _) = signed_packet_with_sequence(300, -1);
+        let (valid, _) = signed_packet_with_sequence(300, 1);
+        let key = *valid.key();
+        let mut stream = Box::pin(n0_future::stream::iter([malformed, valid]));
+        let newest = newest_verified(&mut stream, &key).await.unwrap();
+        assert_eq!(newest.seq(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_lookup_without_answers_is_no_packet() {
+        let mut stream = Box::pin(n0_future::stream::empty());
+        assert!(newest_verified(&mut stream, &[1; 32]).await.is_none());
+    }
+
+    /// Runs [`retry`] over `outcomes`, one per lookup, and returns when each lookup started.
+    async fn retry_over(
+        outcomes: Vec<Outcome<MutableItem>>,
+    ) -> (Result<Outcome<MutableItem>, HttpError>, Vec<u64>) {
+        let started = tokio::time::Instant::now();
+        let mut outcomes = outcomes.into_iter();
+        let mut starts = Vec::new();
+        let result = retry(|| {
+            starts.push(started.elapsed().as_secs());
+            let outcome = outcomes.next().expect("no more lookups than outcomes");
+            async move { Ok(outcome) }
+        })
+        .await;
+        (result, starts)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_packet_published_after_the_first_lookup_is_found() {
+        let (item, _) = signed_packet(300);
+        let (result, starts) = retry_over(vec![Outcome::NotFound, Outcome::Found(item)]).await;
+        assert!(matches!(result, Ok(Outcome::Found(_))));
+        assert_eq!(starts, [0, 1]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lookups_that_nodes_answer_end_as_no_packet() {
+        let (result, starts) = retry_over(vec![
+            Outcome::NotConnected,
+            Outcome::NotFound,
+            Outcome::NotConnected,
+        ])
+        .await;
+        assert!(matches!(result, Ok(Outcome::NotFound)));
+        assert_eq!(starts, [0, 1, 3]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lookups_that_no_node_answers_are_not_connected() {
+        let (result, starts) = retry_over(vec![
+            Outcome::NotConnected,
+            Outcome::NotConnected,
+            Outcome::NotConnected,
+        ])
+        .await;
+        assert!(matches!(result, Ok(Outcome::NotConnected)));
+        assert_eq!(starts, [0, 1, 3]);
+    }
+
+    #[test]
+    fn a_shut_down_node_is_a_bad_gateway() {
+        // The node's actor stops with its runtime.
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let dht = runtime
+            .block_on(async { Dht::builder().no_bootstrap().port(0).build() })
+            .unwrap();
+        drop(runtime);
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let error = runtime.block_on(lookup(&dht, &[1; 32])).unwrap_err();
+        assert_eq!(error.status, StatusCode::BAD_GATEWAY);
     }
 
     #[test]

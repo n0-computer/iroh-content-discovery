@@ -13,6 +13,10 @@ use n0_mainline::Dht;
 use reqwest::{Client, StatusCode};
 use udp_addr_index::{Limits, Server};
 
+mod common;
+
+use common::assert_error_page_csp;
+
 /// reqwest 0.13 builds rustls without a crypto provider here, so install one
 /// before building a client.
 fn client_builder() -> reqwest::ClientBuilder {
@@ -520,12 +524,42 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
+    let not_announced = Hash::new(b"not announced");
+    let res = client.get(url(not_announced)).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "10");
+    assert_eq!(res.headers()["content-type"], "text/plain; charset=utf-8");
+    assert!(
+        res.text()
+            .await
+            .unwrap()
+            .contains(&z32::encode(not_announced.as_bytes()))
+    );
+    // The remembered miss answers without a lookup.
+    let started = std::time::Instant::now();
     let res = client
-        .get(url(Hash::new(b"not announced")))
+        .get(url(not_announced))
+        .header("accept", "text/html")
         .send()
         .await
         .unwrap();
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert!(started.elapsed() < Duration::from_secs(3));
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "10");
+    assert_error_page_csp(&res);
+    let html = res.text().await.unwrap();
+    assert!(html.contains("This content isn't available right now"));
+    assert!(html.contains("location.reload()"));
+    let res = client.head(url(not_announced)).send().await.unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "10");
+    let res = client
+        .get(format!("{}?download", url(not_announced)))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "10");
     let res = client
         .request(reqwest::Method::OPTIONS, &video_url)
         .header("origin", "http://example.com")
@@ -654,6 +688,15 @@ async fn run() {
     assert!(html.contains("href=\"/site/\""));
     assert!(html.contains("href=\"/video.mp4\""));
     assert!(!html.contains("/blake3/"));
+    let res = client
+        .get(format!("{site}/missing.txt"))
+        .header("accept", "text/html")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_error_page_csp(&res);
+    assert!(!res.text().await.unwrap().contains("location.reload()"));
     let res = client
         .get(format!("{site}/notes/?sizes"))
         .send()

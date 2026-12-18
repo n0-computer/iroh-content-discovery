@@ -5,11 +5,15 @@
 //! from that provider, without downloading a whole blob into memory or a store.
 
 use std::{
+    borrow::Cow,
     collections::{BTreeSet, HashMap},
     net::SocketAddr,
     num::NonZeroUsize,
     ops::Range,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -36,15 +40,20 @@ use iroh_blobs::{
 };
 use iroh_mainline_endpoint_discovery::{Resolver, infohash_from_blake3};
 use lru::LruCache;
+use mainline::Outcome;
 use mime_classifier::MimeClassifier;
 use n0_error::{StdResultExt, anyerr, bail_any, e, ensure, ensure_any};
 use n0_future::{BufferedStreamExt, StreamExt, stream};
+use n0_mainline::{ActorShutdown, Node};
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
+use throttled_tracing::warn_every;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{Instrument, debug, debug_span, warn};
 
 mod debug_page;
+mod error_page;
 mod hints;
+mod mainline;
 mod pkarr_redirect;
 mod provider_cache;
 mod providers;
@@ -66,6 +75,10 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(45);
 /// still usually wins, since Mainline peers need DHT round trips and probes of
 /// their own.
 const HINT_HEAD_START: Duration = Duration::from_secs(1);
+/// Time after the first provider lookup started in which a new one may start.
+const PROVIDER_RETRY: Duration = Duration::from_secs(10);
+/// Pause before the second provider lookup. It doubles before each later one.
+const PROVIDER_BACKOFF: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
 const SNIFF_BYTES: u64 = 8192;
 /// Maximum HashSeq size: one metadata hash and at most 32,767 file hashes.
@@ -105,6 +118,14 @@ const PATH_SEGMENT: &AsciiSet = &CONTROLS
     .add(b'"')
     .add(b'\'')
     .add(b'&');
+
+/// The answer when a collection has nothing at the requested path.
+const PATH_NOT_FOUND: HttpError = HttpError {
+    status: StatusCode::NOT_FOUND,
+    message: Cow::Borrowed("path not found in collection"),
+    retry: None,
+    kind: ErrorKind::MissingPath,
+};
 
 /// Providers kept for repeated seeks, and collections kept for repeated paths.
 const SOURCE_SLOTS: NonZeroUsize = NonZeroUsize::new(128).expect("nonzero");
@@ -202,6 +223,9 @@ impl Gateway {
             .fallback_service(routes)
             // Inside the rewrite, so it sees which requests came by subdomain.
             .layer(from_fn(sandbox_path_routes))
+            // Error pages sit outside the sandbox, since it would stop their
+            // reload script.
+            .layer(from_fn(error_page::render_failures))
             .layer(map_request(rewrite_subdomain))
             .layer(
                 CorsLayer::new()
@@ -262,13 +286,9 @@ impl Gateway {
         use provider_cache::Miss;
         use providers::{Provenance, verified_providers};
 
-        const NOT_FOUND: HttpError = HttpError(
-            StatusCode::NOT_FOUND,
-            "no verified provider found for this hash",
-        );
         // A page asking for the same unavailable hash many times costs one
-        // lookup. Other failures, like a blob that is not a collection, are
-        // not remembered, so they cannot poison valid requests.
+        // round of lookups. Other failures, like a blob that is not a
+        // collection, are not remembered, so they cannot poison valid requests.
         let hinted = self.0.hints.get(hash);
         // A lookup that failed before a link named a provider must not block it.
         match hinted
@@ -278,28 +298,20 @@ impl Gateway {
         {
             Some(Miss::NotFound) => {
                 debug!("no provider found recently; not looking again yet");
-                return Err(NOT_FOUND);
+                return Err(HttpError::no_provider(hash));
             }
             Some(Miss::TimedOut) => {
                 debug!("provider lookup timed out recently; not looking again yet");
-                return Err(HttpError(
+                return Err(HttpError::transient(
                     StatusCode::GATEWAY_TIMEOUT,
-                    "provider lookup or transfer timed out",
+                    "provider lookup timed out",
+                    error_page::RETRY_SOON,
                 ));
             }
             None => {}
         }
         let infohash = infohash_from_blake3(&blake3::Hash::from_bytes(*hash.as_bytes()));
         let started = Instant::now();
-        // Providers that recently served this hash go first, so their probes
-        // start before the lookup has found anyone; the fastest probe wins.
-        let known = self.0.providers.providers(hash);
-        debug!(
-            infohash = %iroh_mainline_endpoint_discovery::infohash_hex(&infohash),
-            hinted = hinted.len(),
-            known = known.len(),
-            "looking up content provider"
-        );
         // Providers named by links go first and get a head start: if one
         // answers in time, the lookup ends before Mainline is asked.
         let head_start = if hinted.is_empty() {
@@ -307,38 +319,83 @@ impl Gateway {
         } else {
             HINT_HEAD_START
         };
-        let resolver = self.0.resolver.clone();
-        let discovered = stream::once_future(tokio::time::sleep(head_start)).flat_map(move |()| {
-            resolver
-                .resolve_stream(infohash.into())
-                .map(|provider| (provider, Provenance::Discovered))
-        });
-        let candidates = stream::iter(
-            hinted
-                .into_iter()
-                .map(|provider| (provider, Provenance::Linked)),
-        )
-        .chain(stream::iter(known.into_iter().map(|(provider, probed)| {
-            (provider, Provenance::Verified(probed))
-        })))
-        .chain(discovered);
-        let mut verified = verified_providers(
-            self.0.endpoint.clone(),
-            hash,
-            candidates,
-            Some(self.0.providers.clone()),
-        );
-        let provider = match tokio::time::timeout(DISCOVERY_TIMEOUT, verified.next()).await {
-            Ok(Some(provider)) => {
+        // The query returns only the nodes answering it.
+        let dht = self.0.resolver.dht().clone();
+        let responders = move || async move { dht.get_closest_nodes(infohash.into()).await };
+        let lookup = |attempt: u32| {
+            // Recent providers of this hash go first, so their probes start before
+            // Mainline answers. A failed probe removes a provider from this list.
+            let known = self.0.providers.providers(hash);
+            debug!(
+                infohash = %iroh_mainline_endpoint_discovery::infohash_hex(&infohash),
+                attempt,
+                hinted = hinted.len(),
+                known = known.len(),
+                "looking up content provider"
+            );
+            let resolver = self.0.resolver.clone();
+            // A provider named by Mainline shows that nodes answered, even if its
+            // probe fails.
+            let has_peer = Arc::new(AtomicBool::new(false));
+            let discovered = stream::once_future(tokio::time::sleep(head_start))
+                .flat_map(move |()| {
+                    resolver
+                        .resolve_stream(infohash.into())
+                        .map(|provider| (provider, Provenance::Discovered))
+                })
+                .inspect({
+                    let has_peer = has_peer.clone();
+                    move |_| has_peer.store(true, Ordering::Relaxed)
+                });
+            let candidates = stream::iter(
+                hinted
+                    .clone()
+                    .into_iter()
+                    .map(|provider| (provider, Provenance::Linked)),
+            )
+            .chain(stream::iter(known.into_iter().map(|(provider, probed)| {
+                (provider, Provenance::Verified(probed))
+            })))
+            .chain(discovered);
+            let mut verified = verified_providers(
+                self.0.endpoint.clone(),
+                hash,
+                candidates,
+                Some(self.0.providers.clone()),
+            );
+            async move {
+                match verified.next().await {
+                    Some(provider) => Outcome::Found(provider),
+                    None if has_peer.load(Ordering::Relaxed) => Outcome::NotFound,
+                    None => Outcome::NotConnected,
+                }
+            }
+        };
+        let search = find_provider(lookup, responders);
+        let provider = match tokio::time::timeout(DISCOVERY_TIMEOUT, search).await {
+            Ok(Ok(Outcome::Found(provider))) => {
                 // Only a provider that passed its probe renews its hint.
                 self.0.hints.confirm(hash, provider);
                 provider
             }
-            Ok(None) => {
+            Ok(Ok(Outcome::NotFound)) => {
+                debug!(%hash, elapsed_ms = started.elapsed().as_millis(), "no verified provider found");
                 self.0.providers.record_missing(hash, Miss::NotFound);
-                return Err(NOT_FOUND);
+                return Err(HttpError::no_provider(hash));
             }
+            // A remembered miss would answer "no provider" to the next
+            // request, even once the gateway is connected.
+            Ok(Ok(Outcome::NotConnected)) => {
+                warn_every!(
+                    mainline::WARN_INTERVAL,
+                    "no Mainline node answered a provider lookup. Outbound UDP may be blocked, \
+                     the network may be IPv6 only, or it may have changed."
+                );
+                return Err(mainline::NOT_CONNECTED);
+            }
+            Ok(Err(error)) => return Err(error),
             Err(elapsed) => {
+                debug!(%hash, "provider lookup timed out");
                 self.0.providers.record_missing(hash, Miss::TimedOut);
                 return Err(HttpError::timeout(elapsed));
             }
@@ -472,10 +529,9 @@ impl Gateway {
             return Ok(source);
         }
         debug!(%hash, "reading collection");
-        let collection = read_collection(&connection, hash).await.map_err(|error| {
-            debug!(%hash, ?error, "read collection failed");
-            HttpError(StatusCode::UNPROCESSABLE_ENTITY, "not a collection")
-        })?;
+        let collection = read_collection(&connection, hash)
+            .await
+            .map_err(|error| classify_collection_error(&connection, hash, error))?;
         debug!(%hash, entries = collection.iter().count(), "collection ready");
         let source = CollectionSource {
             connection,
@@ -574,33 +630,182 @@ pub enum ServeError {
     },
 }
 
-#[derive(Debug)]
-struct HttpError(StatusCode, &'static str);
+/// Repeats `lookup` with backoff while it finds nothing, see [`PROVIDER_RETRY`].
+///
+/// `lookup` gets the number of the attempt, starting at 1. Returns
+/// [`Outcome::NotFound`] if any of the lookups did.
+async fn retry_providers<T, F>(mut lookup: impl FnMut(u32) -> F) -> Outcome<T>
+where
+    F: Future<Output = Outcome<T>>,
+{
+    let started = tokio::time::Instant::now();
+    let mut backoff = PROVIDER_BACKOFF;
+    let mut attempt = 1;
+    let mut did_answer = false;
+    loop {
+        match lookup(attempt).await {
+            found @ Outcome::Found(_) => return found,
+            Outcome::NotFound => did_answer = true,
+            Outcome::NotConnected => {}
+        }
+        if started.elapsed() + backoff > PROVIDER_RETRY {
+            break;
+        }
+        debug!(
+            attempt,
+            ?backoff,
+            "no verified provider found. Looking again after the pause."
+        );
+        tokio::time::sleep(backoff).await;
+        backoff *= 2;
+        attempt += 1;
+    }
+    if did_answer {
+        Outcome::NotFound
+    } else {
+        Outcome::NotConnected
+    }
+}
+
+/// Runs [`retry_providers`], and calls `responders` if the first lookup ends as not connected.
+async fn find_provider<T, F, R>(
+    mut lookup: impl FnMut(u32) -> F,
+    responders: impl FnOnce() -> R,
+) -> Result<Outcome<T>, HttpError>
+where
+    F: Future<Output = Outcome<T>>,
+    R: Future<Output = Result<Box<[Node]>, ActorShutdown>>,
+{
+    let (first_missed, missed) = tokio::sync::oneshot::channel();
+    let mut first_missed = Some(first_missed);
+    // A restarted publisher may not have announced itself yet, and a single
+    // Mainline lookup can miss a provider.
+    let lookups = retry_providers(|attempt| {
+        let first_missed = first_missed.take();
+        let outcome = lookup(attempt);
+        async move {
+            let outcome = outcome.await;
+            if let (Outcome::NotConnected, Some(first_missed)) = (&outcome, first_missed) {
+                first_missed.send(()).ok();
+            }
+            outcome
+        }
+    });
+    let responders = async move {
+        match missed.await {
+            Ok(()) => responders().await,
+            // The first lookup found a provider, or nodes answered it, so the
+            // round never ends as not connected and nobody waits for this.
+            Err(_) => std::future::pending().await,
+        }
+    };
+    mainline::classify(lookups, responders).await
+}
+
+/// A failed request, with the reason given to the client.
+#[derive(Debug, Clone)]
+struct HttpError {
+    status: StatusCode,
+    message: Cow<'static, str>,
+    /// How long a client waits before it tries again, if the failure passes by itself.
+    retry: Option<Duration>,
+    /// What failed, for the headline of an error page.
+    kind: ErrorKind,
+}
 
 impl HttpError {
+    fn new(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
+        Self {
+            status,
+            message: message.into(),
+            retry: None,
+            kind: ErrorKind::General,
+        }
+    }
+
+    /// Creates a transient failure, for clients to retry after `retry`.
+    fn transient(
+        status: StatusCode,
+        message: impl Into<Cow<'static, str>>,
+        retry: Duration,
+    ) -> Self {
+        debug_assert!(
+            status.is_server_error(),
+            "a client error does not pass by itself"
+        );
+        Self {
+            status,
+            message: message.into(),
+            retry: Some(retry),
+            kind: ErrorKind::General,
+        }
+    }
+
+    /// Returns the failure for a hash without a reachable provider.
+    fn no_provider(hash: Hash) -> Self {
+        Self {
+            kind: ErrorKind::Unavailable,
+            ..Self::transient(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "no provider for BLAKE3 hash {} right now. \
+                     The publisher may be offline or restarting.",
+                    z32::encode(hash.as_bytes())
+                ),
+                error_page::RETRY_SOON,
+            )
+        }
+    }
+
     fn upstream(error: impl std::fmt::Display + std::fmt::Debug) -> Self {
         debug!(?error, "gateway upstream error details");
         warn!(%error, "gateway upstream failed");
-        Self(
+        Self::transient(
             StatusCode::BAD_GATEWAY,
             "provider lookup or transfer failed",
+            error_page::RETRY_SOON,
         )
     }
 
     fn timeout(_: tokio::time::error::Elapsed) -> Self {
         debug!("gateway operation deadline exceeded");
-        Self(
+        Self::transient(
             StatusCode::GATEWAY_TIMEOUT,
             "provider lookup or transfer timed out",
+            error_page::RETRY_SOON,
         )
     }
 }
 
 impl IntoResponse for HttpError {
     fn into_response(self) -> Response {
-        debug!(status = %self.0, reason = self.1, "returning gateway error");
-        (self.0, [(header::CACHE_CONTROL, "no-store")], self.1).into_response()
+        debug!(status = %self.status, reason = %self.message, "returning gateway error");
+        let mut response = (
+            self.status,
+            [(header::CACHE_CONTROL, "no-store")],
+            self.message.clone().into_owned(),
+        )
+            .into_response();
+        if let Some(retry) = self.retry {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, retry.as_secs().into());
+        }
+        // Browsers get the failure as a page, see `error_page::render_failures`.
+        response.extensions_mut().insert(self);
+        response
     }
+}
+
+/// What failed, for the headline of an error page.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ErrorKind {
+    /// Any other failure. The status picks the headline.
+    General,
+    /// A collection has nothing at the requested path.
+    MissingPath,
+    /// No provider of the content is reachable right now.
+    Unavailable,
 }
 
 /// Marks a request that named its hash or key as a subdomain of `localhost`.
@@ -807,7 +1012,7 @@ impl Root {
 /// Parses a hash from a path segment, reporting a bad request if invalid.
 fn parse_path_hash(encoded: &str) -> Result<Hash, HttpError> {
     parse_hash(encoded)
-        .map_err(|_| HttpError(StatusCode::BAD_REQUEST, "invalid z-base-32 BLAKE3 hash"))
+        .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid z-base-32 BLAKE3 hash"))
 }
 
 async fn blob(
@@ -1002,10 +1207,7 @@ async fn collection_entry(
     } else {
         format!("{path}/")
     };
-    let entries = Entries::new(&dir, &collection).ok_or(HttpError(
-        StatusCode::NOT_FOUND,
-        "path not found in collection",
-    ))?;
+    let entries = Entries::new(&dir, &collection).ok_or(PATH_NOT_FOUND)?;
     let listing_flag = has_flag(query.as_deref(), "listing");
     if !listing_flag
         && let Some(&(_, hash)) = entries.files.iter().find(|(name, _)| *name == INDEX_FILE)
@@ -1300,7 +1502,7 @@ async fn serve_blob(
                 .expect("valid response")
                 .remove(header::CONTENT_TYPE);
             let boundary = format!("iroh-{:032x}", rand::random::<u128>());
-            let length = multipart_length(&source, &ranges, &boundary).ok_or(HttpError(
+            let length = multipart_length(&source, &ranges, &boundary).ok_or(HttpError::new(
                 StatusCode::BAD_REQUEST,
                 "multipart response too large",
             ))?;
@@ -1337,7 +1539,7 @@ async fn serve_blob(
         .map_err(HttpError::timeout)?
         .map_err(HttpError::upstream)?;
         if size != source.size {
-            return Err(HttpError(
+            return Err(HttpError::new(
                 StatusCode::BAD_GATEWAY,
                 "provider changed blob size",
             ));
@@ -1414,6 +1616,26 @@ async fn start(
     let result = root.next().next().await?;
     debug!(size = result.1, "blob response started");
     Ok(result)
+}
+
+/// Returns the failure for a read of the collection `hash` that failed with `error`.
+///
+/// A closed connection says nothing about the blob, so that failure passes
+/// by itself. Any other failure means the blob is no collection.
+fn classify_collection_error(
+    connection: &Connection,
+    hash: Hash,
+    error: n0_error::AnyError,
+) -> HttpError {
+    debug!(%hash, ?error, "read collection failed");
+    if connection.close_reason().is_some() {
+        return HttpError::transient(
+            StatusCode::BAD_GATEWAY,
+            "the connection to the provider closed",
+            error_page::RETRY_SOON,
+        );
+    }
+    HttpError::new(StatusCode::UNPROCESSABLE_ENTITY, "not a collection")
 }
 
 async fn read_collection(connection: &Connection, hash: Hash) -> n0_error::Result<Collection> {
@@ -1597,29 +1819,173 @@ fn stream_content(
 
 #[cfg(test)]
 mod tests {
+    use iroh::endpoint::presets;
+    use iroh_blobs::{BlobsProtocol, store::mem::MemStore};
+
     use super::*;
+
+    /// Runs [`retry_providers`] with lookups that take `took` each, and finds on `found_at`.
+    async fn retry_providers_over(
+        took: Duration,
+        found_at: Option<u32>,
+    ) -> (Outcome<u32>, Vec<u64>) {
+        let started = tokio::time::Instant::now();
+        let mut starts = Vec::new();
+        let found = retry_providers(|attempt| {
+            starts.push(started.elapsed().as_secs());
+            async move {
+                tokio::time::sleep(took).await;
+                if Some(attempt) == found_at {
+                    Outcome::Found(attempt)
+                } else {
+                    Outcome::NotConnected
+                }
+            }
+        })
+        .await;
+        (found, starts)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_announced_after_the_first_lookup_is_found() {
+        let (found, starts) = retry_providers_over(Duration::ZERO, Some(2)).await;
+        assert!(matches!(found, Outcome::Found(2)));
+        assert_eq!(starts, [0, 2]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_provider_lookups_repeat_within_the_retry_window() {
+        let (found, starts) = retry_providers_over(Duration::ZERO, None).await;
+        assert!(matches!(found, Outcome::NotConnected));
+        assert_eq!(starts, [0, 2, 6]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_provider_lookup_is_not_repeated() {
+        let (found, starts) = retry_providers_over(Duration::from_secs(9), None).await;
+        assert!(matches!(found, Outcome::NotConnected));
+        assert_eq!(starts, [0]);
+    }
+
+    /// Runs [`find_provider`] with lookups that find on `found_at` and see peers on `named_at`.
+    async fn find_provider_over(
+        found_at: Option<u32>,
+        named_at: Option<u32>,
+        nodes: usize,
+    ) -> (Result<Outcome<u32>, HttpError>, bool) {
+        let asked = std::cell::Cell::new(false);
+        let outcome = find_provider(
+            |attempt| async move {
+                if Some(attempt) == found_at {
+                    Outcome::Found(attempt)
+                } else if Some(attempt) == named_at {
+                    Outcome::NotFound
+                } else {
+                    Outcome::NotConnected
+                }
+            },
+            || {
+                asked.set(true);
+                async move { Ok((0..nodes).map(|_| Node::random()).collect()) }
+            },
+        )
+        .await;
+        (outcome, asked.get())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_found_at_once_costs_no_responder_lookup() {
+        let (outcome, asked) = find_provider_over(Some(1), None, 0).await;
+        assert!(matches!(outcome, Ok(Outcome::Found(1))));
+        assert!(!asked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_found_on_a_retry_wins_over_no_responders() {
+        let (outcome, asked) = find_provider_over(Some(2), None, 0).await;
+        assert!(matches!(outcome, Ok(Outcome::Found(2))));
+        assert!(asked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_named_by_mainline_costs_no_responder_lookup() {
+        let (outcome, asked) = find_provider_over(None, Some(1), 0).await;
+        assert!(matches!(outcome, Ok(Outcome::NotFound)));
+        assert!(!asked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_named_on_a_retry_wins_over_no_responders() {
+        let (outcome, asked) = find_provider_over(None, Some(2), 0).await;
+        assert!(matches!(outcome, Ok(Outcome::NotFound)));
+        assert!(asked);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_lookups_that_nodes_answer_end_as_not_found() {
+        let (outcome, _) = find_provider_over(None, None, 3).await;
+        assert!(matches!(outcome, Ok(Outcome::NotFound)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn provider_lookups_that_no_node_answers_are_not_connected() {
+        let (outcome, _) = find_provider_over(None, None, 0).await;
+        assert!(matches!(outcome, Ok(Outcome::NotConnected)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_provider_lookup_on_a_shut_down_node_is_a_bad_gateway() {
+        let started = tokio::time::Instant::now();
+        let outcome = find_provider(
+            |_| async { Outcome::<()>::NotConnected },
+            || async { Err(ActorShutdown) },
+        )
+        .await;
+        assert!(matches!(outcome, Err(error) if error.status == StatusCode::BAD_GATEWAY));
+        assert!(started.elapsed() < PROVIDER_BACKOFF);
+    }
+
+    #[tokio::test]
+    async fn a_remembered_timeout_is_a_gateway_timeout() {
+        use iroh_mainline_endpoint_discovery::{AddrIndex, UdpClient};
+        use n0_mainline::Dht;
+        use provider_cache::Miss;
+
+        let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
+        let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
+        let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
+        let hash = Hash::new(b"content");
+        gateway.0.providers.record_missing(hash, Miss::TimedOut);
+        let error = gateway.connection(hash).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(error.retry, Some(error_page::RETRY_SOON));
+        endpoint.close().await;
+    }
+
+    async fn setup_provider() -> (MemStore, iroh::protocol::Router, Endpoint, Connection) {
+        let store = MemStore::new();
+        let provider = Endpoint::builder(presets::Minimal)
+            .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let router = iroh::protocol::Router::builder(provider.clone())
+            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, None))
+            .spawn();
+        let client = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let connection = client
+            .connect(provider.addr(), iroh_blobs::ALPN)
+            .await
+            .unwrap();
+        (store, router, client, connection)
+    }
 
     #[tokio::test]
     async fn collection_limits_cover_root_and_names() {
-        use iroh::{endpoint::presets, protocol::Router};
-        use iroh_blobs::{BlobsProtocol, store::mem::MemStore};
-
         tokio::time::timeout(Duration::from_secs(30), async {
-            let store = MemStore::new();
-            let provider = Endpoint::builder(presets::Minimal)
-                .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-                .unwrap()
-                .bind()
-                .await
-                .unwrap();
-            let router = Router::builder(provider.clone())
-                .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, None))
-                .spawn();
-            let client = Endpoint::builder(presets::Minimal).bind().await.unwrap();
-            let connection = client
-                .connect(provider.addr(), iroh_blobs::ALPN)
-                .await
-                .unwrap();
+            let (store, router, client, connection) = setup_provider().await;
             let child = Hash::new(b"file content need not be downloaded");
 
             // Empty collections and a name list exactly at its budget work.
@@ -1686,12 +2052,28 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("byte limit"), "{error:#}");
+            let failure = classify_collection_error(&connection, oversized_root.hash, error);
+            assert_eq!(failure.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(failure.retry, None);
 
             client.close().await;
             router.shutdown().await.unwrap();
         })
         .await
         .expect("collection limit test timed out");
+    }
+
+    #[tokio::test]
+    async fn a_collection_read_on_a_closed_connection_is_retried() {
+        let (store, router, client, connection) = setup_provider().await;
+        let tag = Collection::default().store(&store).await.unwrap();
+        connection.close(0u32.into(), b"gone");
+        let error = read_collection(&connection, tag.hash()).await.unwrap_err();
+        let failure = classify_collection_error(&connection, tag.hash(), error);
+        assert_eq!(failure.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(failure.retry, Some(error_page::RETRY_SOON));
+        client.close().await;
+        router.shutdown().await.unwrap();
     }
 
     #[test]

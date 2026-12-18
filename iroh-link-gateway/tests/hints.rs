@@ -110,9 +110,9 @@ async fn run() {
         async move { client.get(url).send().await.unwrap() }
     };
 
-    // Nobody announced it, so without a hint it is not found.
+    // Nobody announced it, so without a hint it has no provider.
     let res = get(format!("{base}/blake3/{hash}/")).await;
-    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
     // A malformed provider is rejected rather than ignored.
     let res = get(format!("{base}/blake3/{hash}/?provider=nope")).await;
     assert_eq!(res.status(), StatusCode::BAD_REQUEST);
@@ -156,6 +156,10 @@ async fn run() {
     let res = get(format!("{base}/blake3/{announced}/?provider={dead}")).await;
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.bytes().await.unwrap().as_ref(), b"p {}");
+    let nobody = z32::encode(iroh_blobs::Hash::new(b"nobody has this").as_bytes());
+    let res = get(format!("{base}/blake3/{nobody}?provider={dead}")).await;
+    assert_eq!(res.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(res.headers()["retry-after"], "10");
 
     shutdown_tx.send(()).unwrap();
     task.await.unwrap();
