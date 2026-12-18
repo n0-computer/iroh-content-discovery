@@ -26,7 +26,7 @@ const CSP: HeaderValue = HeaderValue::from_static(concat!(
     "default-src 'none'; ",
     // A test compares these hashes with `PAGE_CSS` and `RELOAD_SCRIPT`.
     "style-src 'sha256-H4N46e//IezAZPrc8c1GWgxHrwyGyPuy/I7NjqvRA/Q='; ",
-    "script-src 'sha256-V9fIvFas0BVvA6K4lMagen2fZMoGnHluJyvF/HbR6Pk='",
+    "script-src 'sha256-iTE5i+dHT9ACJRmeJtjNihnFdL0BUkpdgJwtKwi8JWk='",
 ));
 
 /// Reloads the page with backoff, starting at the delay in `data-retry`.
@@ -43,7 +43,9 @@ const RELOAD_SCRIPT: &str = r#"
   let reloads = 0;
   try {
     const saved = JSON.parse(sessionStorage.getItem(key));
-    const reloaded = performance.getEntriesByType("navigation")[0]?.type === "reload";
+    // Without navigation timing, keep the count, so the reload cap still holds.
+    const navigation = performance.getEntriesByType("navigation")[0];
+    const reloaded = !navigation || navigation.type === "reload";
     if (reloaded && saved && Date.now() - saved.at < forgetMs) reloads = saved.reloads;
     if (reloads >= maxReloads) {
       sessionStorage.removeItem(key);
