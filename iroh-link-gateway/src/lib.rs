@@ -1637,10 +1637,14 @@ fn classify_collection_error(
     hash: Hash,
     error: n0_error::AnyError,
 ) -> HttpError {
-    if connection.close_reason().is_some() {
-        return HttpError::upstream(error);
-    }
     debug!(%hash, ?error, "read collection failed");
+    if connection.close_reason().is_some() {
+        return HttpError::transient(
+            StatusCode::BAD_GATEWAY,
+            "the connection to the provider closed",
+            error_page::RETRY_SOON,
+        );
+    }
     HttpError::new(StatusCode::UNPROCESSABLE_ENTITY, "not a collection")
 }
 
