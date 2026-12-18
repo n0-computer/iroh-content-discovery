@@ -494,6 +494,7 @@ impl Gateway {
         let local = self.local()?;
         info!(%site, "forgetting site");
         let _guard = self.turn_off(local, site).await?;
+        let group = site.to_string();
         if let Site::Name(key) = site {
             local
                 .store()
@@ -505,13 +506,9 @@ impl Gateway {
                 .pkarr
                 .lock()
                 .expect("poisoned")
-                .remove(key.as_bytes());
+                .remove(key.as_bytes(), &group);
         }
-        let bytes = local
-            .cache()
-            .forget(&site.to_string())
-            .await
-            .map_err(store_failed)?;
+        let bytes = local.cache().forget(&group).await.map_err(store_failed)?;
         info!(%site, bytes, "forgot site");
         self.0.sites.changed();
         Ok(bytes)

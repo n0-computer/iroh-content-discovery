@@ -23,10 +23,9 @@ impl Local {
         match *self {}
     }
 
-    pub(crate) async fn collection(
+    pub(crate) async fn load_collection(
         &self,
         _: Hash,
-        _: Option<&str>,
     ) -> Result<(Collection, Hash), NoCollection> {
         match *self {}
     }
