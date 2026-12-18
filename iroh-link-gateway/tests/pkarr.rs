@@ -238,8 +238,6 @@ async fn run() {
             .status(),
         StatusCode::BAD_REQUEST
     );
-    // A key nobody published is asked for again before it is not found. The
-    // key may be mistyped, so the page does not try again by itself.
     let missing = SigningKey::from_bytes(&[43; 32]);
     let missing_url = format!("{base}/{}", z32::encode(missing.verifying_key().as_bytes()));
     let response = client.get(&missing_url).send().await.unwrap();
@@ -268,7 +266,6 @@ async fn run() {
     assert_eq!(response.headers()["vary"], "accept");
     let html = response.text().await.unwrap();
     assert!(!html.contains("location.reload"));
-    // A packet without a usable target is final, so it does not refresh.
     publish(&publisher, &key, ".").await;
     let response = client
         .get(&url)
@@ -314,7 +311,6 @@ async fn run() {
     provider_router.shutdown().await.unwrap();
 }
 
-/// Serves `gateway` on a loopback port, and returns the Pkarr base URL.
 fn serve(gateway: Gateway) -> (String, tokio::task::JoinHandle<()>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -329,9 +325,7 @@ fn serve(gateway: Gateway) -> (String, tokio::task::JoinHandle<()>) {
     (base, task)
 }
 
-/// Returns a gateway on `dht`, whose index need not reach a server.
 async fn gateway_on(dht: Dht) -> (Gateway, Endpoint) {
-    // Pkarr lookups do not use the index.
     let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
     let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
     (
@@ -340,7 +334,6 @@ async fn gateway_on(dht: Dht) -> (Gateway, Endpoint) {
     )
 }
 
-/// Asks the gateway at `base` for `key`, without following redirects.
 async fn get_key(base: &str, key: &[u8; 32]) -> reqwest::Response {
     client_builder()
         .redirect(reqwest::redirect::Policy::none())
@@ -352,7 +345,6 @@ async fn get_key(base: &str, key: &[u8; 32]) -> reqwest::Response {
         .unwrap()
 }
 
-/// Asks the gateway at `base` for the blob `hash`.
 async fn get_hash(base: &str, hash: &[u8; 32]) -> reqwest::Response {
     let origin = base.strip_suffix("/pkarr").unwrap();
     client_builder()
@@ -364,7 +356,6 @@ async fn get_hash(base: &str, hash: &[u8; 32]) -> reqwest::Response {
         .unwrap()
 }
 
-/// Checks that `response` says the gateway is not connected.
 async fn assert_not_connected(response: reqwest::Response) {
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(response.headers()["retry-after"], "5");
@@ -374,7 +365,6 @@ async fn assert_not_connected(response: reqwest::Response) {
     );
 }
 
-/// A node without peers answers 503 to Pkarr and blob requests, not 404.
 #[tokio::test]
 async fn a_node_without_peers_says_so() {
     let lonely = Dht::builder().no_bootstrap().port(0).build().unwrap();
@@ -399,7 +389,6 @@ async fn a_node_without_peers_says_so() {
     endpoint.close().await;
 }
 
-/// A node whose routing table holds only departed nodes answers 503 to both.
 #[tokio::test]
 async fn a_node_whose_peers_left_says_so() {
     let network = n0_mainline::Testnet::new(3).await.unwrap();
@@ -409,8 +398,8 @@ async fn a_node_whose_peers_left_says_so() {
         .build()
         .unwrap();
     assert!(dht.bootstrapped().await.unwrap());
-    // Dropped nodes stop on their next turn, and may answer one more request
-    // before that. Wait until none answers.
+    // The dropped nodes stop on their next turn, and may answer one more
+    // request before that. Wait until none answers.
     drop(network);
     tokio::time::timeout(Duration::from_secs(30), async {
         loop {

@@ -291,10 +291,8 @@ where
 /// Asks Mainline once, and reports whether any node answered.
 async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Outcome<MutableItem>, HttpError> {
     let mut items = dht.get_mutable(key, None, None).await?;
-    // The same request joins the lookup that `get_mutable` started, and
-    // returns the nodes that answered it once it ends. A routing table can be
-    // full of nodes that went away, as after a sleep or a network change, so
-    // its size says nothing about whether nodes answer.
+    // This query joins the running `get_mutable` lookup, and returns the nodes
+    // answering it. The routing table may hold only departed nodes.
     let responders = dht.get_closest_nodes(MutableItem::target_from_key(key, None));
     let search = async {
         newest_verified(&mut items, key)
@@ -514,7 +512,7 @@ mod tests {
 
     #[test]
     fn a_shut_down_node_is_a_bad_gateway() {
-        // Dropping its runtime stops the node's actor.
+        // The node's actor stops with its runtime.
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let dht = runtime
             .block_on(async { Dht::builder().no_bootstrap().port(0).build() })

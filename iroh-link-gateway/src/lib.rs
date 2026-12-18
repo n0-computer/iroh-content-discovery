@@ -76,10 +76,6 @@ const DISCOVERY_TIMEOUT: Duration = Duration::from_secs(45);
 /// their own.
 const HINT_HEAD_START: Duration = Duration::from_secs(1);
 /// Time after the first provider lookup started in which a new one may start.
-///
-/// A lookup that ends empty is repeated only if the pause before the next
-/// one ends within this time. A Mainline lookup takes some seconds, so most
-/// requests get one repeat at most.
 const PROVIDER_RETRY: Duration = Duration::from_secs(10);
 /// Pause before the second provider lookup. It doubles before each later one.
 const PROVIDER_BACKOFF: Duration = Duration::from_secs(2);
@@ -227,7 +223,8 @@ impl Gateway {
             .fallback_service(routes)
             // Inside the rewrite, so it sees which requests came by subdomain.
             .layer(from_fn(sandbox_path_routes))
-            // Outside the sandbox, which would stop the reload script of an error page.
+            // Error pages sit outside the sandbox, since it would stop their
+            // reload script.
             .layer(from_fn(error_page::render_failures))
             .layer(map_request(rewrite_subdomain))
             .layer(
@@ -322,14 +319,12 @@ impl Gateway {
         } else {
             HINT_HEAD_START
         };
-        // The query returns only the nodes that answered it. `find_node` also
-        // returns routing table nodes, which may have gone away.
+        // The query returns only the nodes answering it.
         let dht = self.0.resolver.dht().clone();
         let responders = move || async move { dht.get_closest_nodes(infohash.into()).await };
         let lookup = |attempt: u32| {
-            // Providers that recently served this hash go first, so their
-            // probes start before the lookup has found anyone; the fastest
-            // probe wins. A failed probe removes a provider from this list.
+            // Recent providers of this hash go first, so their probes start before
+            // Mainline answers. A failed probe removes a provider from this list.
             let known = self.0.providers.providers(hash);
             debug!(
                 infohash = %iroh_mainline_endpoint_discovery::infohash_hex(&infohash),
@@ -339,8 +334,8 @@ impl Gateway {
                 "looking up content provider"
             );
             let resolver = self.0.resolver.clone();
-            // A provider that Mainline names shows that nodes answered, even if
-            // its probe fails.
+            // A provider named by Mainline shows that nodes answered, even if its
+            // probe fails.
             let named = Arc::new(AtomicBool::new(false));
             let discovered = stream::once_future(tokio::time::sleep(head_start))
                 .flat_map(move |()| {
@@ -683,8 +678,8 @@ where
 {
     let (first_missed, missed) = tokio::sync::oneshot::channel();
     let mut first_missed = Some(first_missed);
-    // A publisher that just restarted has not announced itself yet, and a
-    // single Mainline lookup can miss a provider that is there.
+    // A restarted publisher may not have announced itself yet, and a single
+    // Mainline lookup can miss a provider.
     let lookups = retry_providers(|attempt| {
         let first_missed = first_missed.take();
         let outcome = lookup(attempt);
@@ -713,11 +708,6 @@ struct HttpError {
     status: StatusCode,
     message: Cow<'static, str>,
     /// How long a client waits before it tries again, if the failure passes by itself.
-    ///
-    /// Only a server error passes by itself: no Mainline node answered, no
-    /// provider of a hash, a timeout or a failed transfer. A `404` may come
-    /// from a mistyped key or path, so it gets no `Retry-After`, and its page
-    /// does not reload.
     retry: Option<Duration>,
     /// What failed, for the headline of an error page.
     kind: ErrorKind,
@@ -733,7 +723,7 @@ impl HttpError {
         }
     }
 
-    /// Creates a failure that passes by itself. Clients retry it after `retry`.
+    /// Creates a transient failure, for clients to retry after `retry`.
     fn transient(
         status: StatusCode,
         message: impl Into<Cow<'static, str>>,

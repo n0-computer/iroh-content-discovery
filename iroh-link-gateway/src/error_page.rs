@@ -12,7 +12,7 @@ use axum::{
 
 use crate::{ErrorKind, HttpError, html_escape};
 
-/// When to try again after a failure that should pass within seconds.
+/// When to try again after a failure expected to pass within seconds.
 pub(crate) const RETRY_SOON: Duration = Duration::from_secs(10);
 
 /// When to try again while no Mainline node answers.
@@ -22,12 +22,9 @@ pub(crate) const RETRY_NOT_CONNECTED: Duration = Duration::from_secs(5);
 const PAGE_CSS: &str = include_str!("page.css");
 
 /// Lets the page's own script and style run, and nothing else.
-///
-/// Error pages come from the gateway, not from content, so they do not need
-/// the sandbox of path routes, which would stop the refresh. A test checks
-/// that the hashes match [`PAGE_CSS`] and [`RELOAD_SCRIPT`].
 const CSP: HeaderValue = HeaderValue::from_static(concat!(
     "default-src 'none'; ",
+    // A test compares these hashes with `PAGE_CSS` and `RELOAD_SCRIPT`.
     "style-src 'sha256-H4N46e//IezAZPrc8c1GWgxHrwyGyPuy/I7NjqvRA/Q='; ",
     "script-src 'sha256-V9fIvFas0BVvA6K4lMagen2fZMoGnHluJyvF/HbR6Pk='",
 ));
@@ -75,13 +72,6 @@ const RELOAD_SCRIPT: &str = r#"
 "#;
 
 /// Turns a failure into a page for requests that accept HTML.
-///
-/// Other clients, such as media elements and `curl`, keep the plain text
-/// reason.
-///
-/// A `?download` request gets a failure that can pass as 503, with its
-/// `Retry-After`. Download managers, such as Android's, retry only that
-/// status, and give up on a 404, 502 or 504.
 pub(crate) async fn render_failures(request: Request, next: Next) -> Response {
     let wants_html = request
         .headers()
@@ -93,6 +83,7 @@ pub(crate) async fn render_failures(request: Request, next: Next) -> Response {
     let Some(failure) = response.extensions_mut().remove::<HttpError>() else {
         return response;
     };
+    // Download managers, such as Android's, retry only a 503.
     if download && failure.retry.is_some() {
         *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
     }
@@ -116,9 +107,6 @@ pub(crate) async fn render_failures(request: Request, next: Next) -> Response {
 }
 
 /// Renders the page for `failure`, in the style of a browser's own error pages.
-///
-/// The headline says what happened in plain words. The gateway's reason
-/// follows, then the status as a small code line.
 fn render(status: StatusCode, failure: &HttpError) -> String {
     let headline = headline(status, failure.kind);
     let mut message = html_escape(&failure.message);

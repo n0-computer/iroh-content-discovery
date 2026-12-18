@@ -535,9 +535,7 @@ async fn run() {
             .unwrap()
             .contains(&z32::encode(not_announced.as_bytes()))
     );
-    // The remembered miss gets the same answer without a lookup, and its page
-    // reloads. A failure is a page of the gateway, not content, so it gets
-    // its own policy in place of the sandbox.
+    // The remembered miss answers without a lookup.
     let started = std::time::Instant::now();
     let res = client
         .get(url(not_announced))
@@ -690,7 +688,6 @@ async fn run() {
     assert!(html.contains("href=\"/site/\""));
     assert!(html.contains("href=\"/video.mp4\""));
     assert!(!html.contains("/blake3/"));
-    // Its failures are pages of the gateway, with the gateway's policy.
     let res = client
         .get(format!("{site}/missing.txt"))
         .header("accept", "text/html")

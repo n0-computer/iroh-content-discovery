@@ -11,8 +11,9 @@ use tokio::time::Instant;
 const PROVIDER_TTL: Duration = Duration::from_secs(5 * 60);
 /// How long a lookup that found nobody is remembered.
 ///
-/// A page asking for the same hash many times costs one lookup. The miss ends
-/// before the [`RETRY_SOON`] the failure carries, so a reload looks again.
+/// A page asking for the same hash many times costs one round of lookups. The
+/// miss ends before the [`RETRY_SOON`] the failure carries, so a reload looks
+/// again.
 ///
 /// [`RETRY_SOON`]: crate::error_page::RETRY_SOON
 const MISS_TTL: Duration = Duration::from_secs(5);
