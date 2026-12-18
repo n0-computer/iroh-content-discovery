@@ -170,7 +170,7 @@ public key (canonical lowercase z-base-32) through the same Mainline node.
 On a cache miss, the gateway reads the verified BEP44 items from Mainline for
 300 ms after the first one arrives, and uses the one with the highest sequence
 number. It does not wait for the full lookup to finish. `n0-mainline` verifies
-the signature, and `simple-dns` decodes the value's apex `HTTPS` records; no
+the signature, and `simple-dns` decodes the value's `HTTPS` records. No
 `pkarr` client or additional DHT implementation is used. It selects the supported
 target with the lowest priority. A target of the form `<hash>.blake3.net`
 names content this gateway can serve, so it is served inline, under the key's
@@ -228,7 +228,7 @@ localhost; the extension also routes
 
 A page loaded before its name moved still gets the files that only its own
 version has, such as lazily loaded chunks with hashed names. The gateway
-remembers in memory the last three contents each key served before the
+remembers in memory the last three contents each name served before the
 current one. A file that the current content does not have comes from the
 most recently served of them that has it. The fallback applies only to a
 request that meets all of these conditions:
@@ -242,9 +242,10 @@ request that meets all of these conditions:
   so a link to a path that only an old version has gives `404`.
 - A request without fetch metadata, as from `curl` or the Android app's
   WebView, falls back.
-- In a browser, it comes in on the key's subdomain,
-  `<public-key>.pkarr.localhost`. Pages on the `/pkarr/<public-key>/` route
-  are sandboxed, so their requests are `cross-site`.
+- In a browser, it comes in on the subdomain of the key or one of its apps,
+  `<public-key>.pkarr.localhost` or `<app>-<public-key>.pkarr.localhost`.
+  Pages on the `/pkarr/<public-key>/` route are sandboxed, so their requests
+  are `cross-site`.
 
 The gateway reads previous contents from memory or its store, so a miss does
 not wait for the network. If the latest previous content is not there, the
@@ -252,6 +253,42 @@ gateway fetches it in the background, at most once every 2 minutes.
 `Gateway::shutdown` stops these fetches. A response from a previous content
 has the header `iroh-link-version: <hash>`. The key's `?debug` page lists the
 previous contents when the user opens it directly.
+
+### Apps of a key
+
+One key can publish several apps besides its apex. Each app has its own
+origin, and its link puts the app before the key in one DNS label:
+
+| | Apex | App `chat` |
+| --- | --- | --- |
+| Link | `https://<key>.pkarr.net/` | `https://chat-<key>.pkarr.net/` |
+| Local origin | `http://<key>.pkarr.localhost:45475/` | `http://chat-<key>.pkarr.localhost:45475/` |
+| Path | `/pkarr/<key>/` | `/pkarr/chat-<key>/` |
+| Record in the packet | `<key>` | `chat.<key>` |
+
+One label keeps the link under the `*.pkarr.net` certificate, which does not
+cover a deeper name such as `chat.<key>.pkarr.net`. A label has at most 63
+bytes and the key takes 52, so an app name has 1 to 10 lowercase letters and
+digits, in groups joined by single hyphens. z-base-32 has no `-`, so the key
+is always the last 52 characters.
+
+All apps of a key share its one signed packet, so one lookup serves them all.
+A packet has at most 1000 bytes, enough for the apex and about nine apps
+that point at content. A record that does not fit makes `set_https` or
+`set_app` fail, and the packet stays as it was.
+
+Each app is a site of its own: it has its own cache group, its own previous
+contents, and is kept offline on its own. Publish an app with
+`PkarrPublisher::set_app`, or with the example. It publishes the apex and
+each `--app <app>=<target>` in one packet:
+
+```sh
+cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --app chat=<hash>.blake3.net
+```
+
+One publisher process holds all names of a key. A second process that
+publishes the same key replaces the packet, with the names of the first one
+gone, at its next round.
 
 ## Discovery
 
@@ -343,13 +380,14 @@ With a store:
   missing, so content that is fully in the store works offline.
 - The store is keyed by hash, so the same file under two names is stored
   once, and a transfer that broke off continues where it stopped.
-- The newest verified Pkarr record of each name is stored under
+- The newest verified Pkarr record of each key is stored under
   `pkarr/<key>`, and used when a lookup fails, takes more than 3 seconds,
-  or finds an older one.
+  or finds an older one. `forget` keeps it while another name of the key
+  has cached content or is available offline.
 - Every blob served for a site is cached in the site's group, its host
-  label (`<z32>.blake3` or `<z32>.pkarr`). Some are not cached. They come
-  from the store if it has them, and else stream from a provider without
-  being written:
+  label (`<z32>.blake3`, `<z32>.pkarr` or `<app>-<z32>.pkarr`). Some are
+  not cached. They come from the store if it has them, and else stream from
+  a provider without being written:
   - `?download` responses.
   - Navigations that the browser saves: `Sec-Fetch-Mode: navigate` with
     `Sec-Fetch-Dest: empty` (a link with a `download` attribute), or with
@@ -379,7 +417,7 @@ counts or evicts tagged content.
 | --- | --- |
 | `offline/<label>` | what the site is served from offline, set once it is complete |
 | `offline-next/<label>` | what a save fetches, the first time or for an update |
-| `offline-record/<key>` | for a name, the record that points at `offline/<label>` |
+| `offline-record/<name>` | for a name, `<key>` or `<app>-<key>`, the record that points at `offline/<label>` |
 
 `set_offline(&site, true)` finds the root, and for a name its record, tags
 it `offline-next/`, and returns. A background task fetches the rest, then
@@ -391,9 +429,10 @@ full, and stops when it gets there: below half of the cache's
 
 Online, a name serves its newest record. Offline, or when the lookup takes
 more than 3 seconds, it serves the newest of `pkarr/<key>` and
-`offline-record/<key>` whose content is complete. With automatic updates on,
-a lookup that finds a newer record of a name available offline saves its
-content. The old version stays tagged until the new one is complete.
+`offline-record/<name>` whose content is complete. With automatic updates on,
+a lookup that finds a newer record saves the new content of every name of
+the key that is available offline. The old version stays tagged until the
+new one is complete.
 
 Not done yet: each missing step of a read is a separate request to the
 provider. One request for the whole missing range would save a round trip
