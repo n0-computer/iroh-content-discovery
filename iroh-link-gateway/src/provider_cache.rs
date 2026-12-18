@@ -122,10 +122,15 @@ impl ProviderCache {
         }
     }
 
-    /// Records that a lookup for `hash` found no provider.
+    /// Records that a lookup for `hash` found no provider, unless one is known.
     pub(crate) fn record_missing(&self, hash: Hash, miss: Miss) {
         let mut entries = self.entries.lock().expect("poisoned");
-        entries.get_or_insert_mut(hash, Entry::default).missing = Some((miss, Instant::now()));
+        let entry = entries.get_or_insert_mut(hash, Entry::default);
+        // A failed probe removes its provider, so a provider still listed after
+        // an empty lookup passed its probe after the lookup read the list.
+        if entry.providers.is_empty() {
+            entry.missing = Some((miss, Instant::now()));
+        }
     }
 }
 
@@ -225,6 +230,15 @@ mod tests {
         assert_eq!(cache.missing(hash), None);
         cache.record_missing(hash, Miss::NotFound);
         cache.confirm(hash, provider(), LATENCY);
+        assert_eq!(cache.missing(hash), None);
+    }
+
+    #[test]
+    fn a_miss_does_not_hide_a_confirmed_provider() {
+        let cache = ProviderCache::default();
+        let hash = Hash::new(b"content");
+        cache.confirm(hash, provider(), LATENCY);
+        cache.record_missing(hash, Miss::NotFound);
         assert_eq!(cache.missing(hash), None);
     }
 }
