@@ -11,7 +11,7 @@ use crate::{ErrorKind, HttpError, error_page};
 /// Shortest time between two warnings about the same Mainline failure.
 pub(crate) const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// The answer while no Mainline node answers the gateway's lookups.
+/// The answer while the gateway has no resolver yet, or no Mainline node answers its lookups.
 pub(crate) const NOT_CONNECTED: HttpError = HttpError {
     status: StatusCode::SERVICE_UNAVAILABLE,
     message: Cow::Borrowed("not connected to the network yet"),

@@ -15,6 +15,9 @@ default = ["cli"]
 # The command line gateway. Library consumers can switch it off with
 # `default-features = false`.
 cli = ["dep:clap", "dep:data-encoding", "dep:tracing-subscriber", "dep:dirs", "dep:serde_json", "dep:plist", "dep:windows-sys"]
+# A store behind the gateway, bounded by iroh-blobs-cache, and sites
+# available offline. `Gateway::with_cache` and `--store` need it.
+cache = ["dep:iroh-blobs-cache"]
 
 [[bin]]
 name = "iroh-link-gateway"
@@ -29,6 +32,14 @@ required-features = ["cli"]
 [[test]]
 name = "background"
 required-features = ["cli"]
+
+[[test]]
+name = "store"
+required-features = ["cache"]
+
+[[test]]
+name = "pkarr_offline"
+required-features = ["cache"]
 
 [[example]]
 name = "demo"
@@ -52,6 +63,7 @@ clap = { workspace = true, optional = true }
 data-encoding = { workspace = true, optional = true }
 iroh.workspace = true
 iroh-blobs.workspace = true
+iroh-blobs-cache = { workspace = true, optional = true }
 iroh-mainline-endpoint-discovery = { version = "0.2.1", path = "../iroh-mainline-endpoint-discovery" }
 lru = "0.19"
 mime_classifier = "0.0.1"
