@@ -1938,12 +1938,14 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_provider_lookup_on_a_shut_down_node_is_a_bad_gateway() {
+        let started = tokio::time::Instant::now();
         let outcome = find_provider(
             |_| async { Outcome::<()>::NotConnected },
             || async { Err(ActorShutdown) },
         )
         .await;
         assert!(matches!(outcome, Err(error) if error.status == StatusCode::BAD_GATEWAY));
+        assert!(started.elapsed() < PROVIDER_BACKOFF);
     }
 
     #[tokio::test]
