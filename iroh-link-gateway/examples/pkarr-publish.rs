@@ -67,7 +67,7 @@ async fn main() -> Result<()> {
         .build()
         .std_context("failed to bind the Mainline socket")?;
     let publisher = PkarrPublisher::new(dht);
-    publisher.set_https(&key, "", &args.target)?;
+    publisher.set_https(&key, None, &args.target)?;
     let public_key = pkarr_name(&key.verifying_key().to_bytes());
     println!(
         "Publishing HTTPS target {} on the public Mainline DHT...",
