@@ -25,7 +25,7 @@ use crate::{
     error_page::RETRY_SOON,
     mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
     parse_hash, parse_z32_bytes,
-    pkarr_relay::Relayed,
+    pkarr_relay::{RELAY_GRACE, RelayAnswers},
     serve_path, serve_root,
 };
 
@@ -44,9 +44,6 @@ const MAX_CACHE_TTL: Duration = Duration::from_secs(30);
 /// first answer lets one stale node roll a name back. Waiting for the whole
 /// lookup would cost seconds, so we take the newest answer within this window.
 const NEWEST_GRACE: Duration = Duration::from_millis(300);
-
-/// How long relays may still answer once Mainline found a packet.
-const RELAY_GRACE: Duration = Duration::from_millis(300);
 
 /// Mainline lookups per request while they end without an answer.
 const QUERY_ATTEMPTS: u32 = 3;
@@ -266,49 +263,77 @@ async fn resolve(gateway: &Gateway, key: &[u8; 32]) -> Result<MutableItem, HttpE
     }
 }
 
-/// Runs the first Mainline lookup together with `relayed`, then [`retry`] if both are empty.
+/// Asks Mainline with [`retry`] and the relays at the same time, and keeps the newest packet.
 ///
-/// The newest packet of the relays and of the first lookup wins. Once that
-/// lookup found a packet, the relays get [`RELAY_GRACE`] more. If a relay
-/// answered without a packet, the key is not found, even if no Mainline node
-/// answered.
+/// A relay packet waits for the first Mainline lookup to end, then skips the
+/// retries. Once Mainline found a packet, the relays get [`RELAY_GRACE`] more.
+/// If a relay answered without a packet, the key is not found, even if no
+/// Mainline node answered.
 async fn with_relays<F>(
-    relayed: impl Future<Output = Relayed>,
+    relays: impl Future<Output = RelayAnswers>,
     mut lookup: impl FnMut() -> F,
 ) -> Result<Outcome<MutableItem>, HttpError>
 where
     F: Future<Output = Result<Outcome<MutableItem>, HttpError>>,
 {
     let first = lookup();
-    tokio::pin!(first, relayed);
-    let mut answer = None;
+    tokio::pin!(first, relays);
+    let mut answers = None;
     let first = loop {
         tokio::select! {
             first = &mut first => break first,
-            relayed = &mut relayed, if answer.is_none() => answer = Some(relayed),
+            answered = &mut relays, if answers.is_none() => answers = Some(answered),
         }
     };
-    let relayed = match (answer, &first) {
-        (Some(relayed), _) => relayed,
-        (None, Ok(Outcome::Found(_))) => tokio::time::timeout(RELAY_GRACE, relayed)
-            .await
-            .unwrap_or_default(),
-        (None, _) => relayed.await,
+    let has_packet = answers
+        .as_ref()
+        .is_some_and(|answers: &RelayAnswers| answers.newest.is_some());
+    let mainline = match first {
+        Ok(empty @ (Outcome::NotFound | Outcome::NotConnected)) if !has_packet => {
+            let retries = retry_after(empty, lookup);
+            tokio::pin!(retries);
+            loop {
+                tokio::select! {
+                    outcome = &mut retries => break outcome,
+                    answered = &mut relays, if answers.is_none() => {
+                        if let Some(newest) = answered.newest {
+                            return Ok(Outcome::Found(newest));
+                        }
+                        answers = Some(answered);
+                    }
+                }
+            }
+        }
+        first => first,
     };
-    let first = match first {
-        Ok(first) => first,
-        Err(error) => return relayed.newest.map(Outcome::Found).ok_or(error),
+    let answers = match answers {
+        Some(answers) => answers,
+        None if matches!(mainline, Ok(Outcome::Found(_))) => {
+            tokio::time::timeout(RELAY_GRACE, relays)
+                .await
+                .unwrap_or_default()
+        }
+        None => relays.await,
     };
-    match (first, relayed.newest) {
-        (Outcome::Found(item), Some(newest)) if newest.seq() > item.seq() => {
+    merge(mainline, answers)
+}
+
+/// Keeps the newer packet of `mainline` and `answers`.
+///
+/// A relay that answered without a packet turns [`Outcome::NotConnected`]
+/// into [`Outcome::NotFound`].
+fn merge(
+    mainline: Result<Outcome<MutableItem>, HttpError>,
+    answers: RelayAnswers,
+) -> Result<Outcome<MutableItem>, HttpError> {
+    match (mainline, answers.newest) {
+        (Ok(Outcome::Found(item)), Some(newest)) if newest.seq() > item.seq() => {
             Ok(Outcome::Found(newest))
         }
-        (found @ Outcome::Found(_), _) => Ok(found),
+        (Ok(found @ Outcome::Found(_)), _) => Ok(found),
         (_, Some(newest)) => Ok(Outcome::Found(newest)),
-        (empty, None) => match retry_after(empty, lookup).await? {
-            Outcome::NotConnected if relayed.answered => Ok(Outcome::NotFound),
-            outcome => Ok(outcome),
-        },
+        (Ok(Outcome::NotConnected), None) if answers.did_answer => Ok(Outcome::NotFound),
+        (mainline, None) => mainline,
     }
 }
 
@@ -549,15 +574,15 @@ mod tests {
     async fn a_newer_relay_packet_within_the_grace_wins() {
         let (old, _) = signed_packet_with_sequence(300, 1);
         let (new, _) = signed_packet_with_sequence(300, 2);
-        let relayed = async move {
+        let relays = async move {
             tokio::time::sleep(RELAY_GRACE / 2).await;
-            Relayed {
+            RelayAnswers {
                 newest: Some(new),
-                answered: true,
+                did_answer: true,
             }
         };
         let mut old = Some(old);
-        let result = with_relays(relayed, || {
+        let result = with_relays(relays, || {
             let outcome = old.take().map_or(Outcome::NotFound, Outcome::Found);
             async move { Ok(outcome) }
         })
@@ -569,12 +594,12 @@ mod tests {
     async fn a_relay_packet_skips_the_retries() {
         let (item, _) = signed_packet(300);
         let started = tokio::time::Instant::now();
-        let relayed = std::future::ready(Relayed {
+        let relays = std::future::ready(RelayAnswers {
             newest: Some(item),
-            answered: true,
+            did_answer: true,
         });
         let mut lookups = 0;
-        let result = with_relays(relayed, || {
+        let result = with_relays(relays, || {
             lookups += 1;
             async { Ok(Outcome::NotConnected) }
         })
@@ -593,25 +618,80 @@ mod tests {
             ))
         };
         let (item, _) = signed_packet(300);
-        let relayed = std::future::ready(Relayed {
+        let relays = std::future::ready(RelayAnswers {
             newest: Some(item),
-            answered: true,
+            did_answer: true,
         });
-        let result = with_relays(relayed, shut_down).await;
+        let result = with_relays(relays, shut_down).await;
         assert!(matches!(result, Ok(Outcome::Found(_))));
-        let result = with_relays(std::future::ready(Relayed::default()), shut_down).await;
+        let result = with_relays(std::future::ready(RelayAnswers::default()), shut_down).await;
         assert!(matches!(result, Err(error) if error.status == StatusCode::BAD_GATEWAY));
     }
 
     #[tokio::test(start_paused = true)]
     async fn relays_that_fail_leave_a_lookup_not_connected() {
         let mut lookups = 0;
-        let result = with_relays(std::future::ready(Relayed::default()), || {
+        let result = with_relays(std::future::ready(RelayAnswers::default()), || {
             lookups += 1;
             async { Ok(Outcome::NotConnected) }
         })
         .await;
         assert!(matches!(result, Ok(Outcome::NotConnected)));
+        assert_eq!(lookups, QUERY_ATTEMPTS);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_retries_do_not_wait_for_a_slow_relay() {
+        let (item, _) = signed_packet(300);
+        let started = tokio::time::Instant::now();
+        let mut outcomes = [Outcome::NotFound, Outcome::Found(item)].into_iter();
+        let mut starts = Vec::new();
+        let result = with_relays(std::future::pending(), || {
+            starts.push(started.elapsed());
+            let outcome = outcomes.next().expect("no more lookups than outcomes");
+            async move { Ok(outcome) }
+        })
+        .await;
+        assert!(matches!(result, Ok(Outcome::Found(_))));
+        assert_eq!(starts, [Duration::ZERO, QUERY_BACKOFF]);
+        assert_eq!(started.elapsed(), QUERY_BACKOFF + RELAY_GRACE);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_packet_during_the_retries_ends_them() {
+        let (item, _) = signed_packet(300);
+        let started = tokio::time::Instant::now();
+        let relays = async move {
+            tokio::time::sleep(QUERY_BACKOFF * 2).await;
+            RelayAnswers {
+                newest: Some(item),
+                did_answer: true,
+            }
+        };
+        let mut lookups = 0;
+        let result = with_relays(relays, || {
+            lookups += 1;
+            async { Ok(Outcome::NotConnected) }
+        })
+        .await;
+        assert!(matches!(result, Ok(Outcome::Found(_))));
+        assert_eq!(lookups, 2);
+        assert_eq!(started.elapsed(), QUERY_BACKOFF * 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_relay_without_the_packet_makes_the_key_not_found() {
+        let relays = std::future::ready(RelayAnswers {
+            newest: None,
+            did_answer: true,
+        });
+        let mut lookups = 0;
+        let result = with_relays(relays, || {
+            lookups += 1;
+            async { Ok(Outcome::NotConnected) }
+        })
+        .await;
+        assert!(matches!(result, Ok(Outcome::NotFound)));
         assert_eq!(lookups, QUERY_ATTEMPTS);
     }
 

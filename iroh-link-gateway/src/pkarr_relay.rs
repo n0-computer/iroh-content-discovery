@@ -1,13 +1,10 @@
 //! Asks HTTP Pkarr relays for the packet of a key.
-//!
-//! A relay is only a transport: what it returns must carry a valid signature
-//! for the requested key, as on Mainline.
 
 use std::{sync::Arc, time::Duration};
 
 use iroh_mainline_endpoint_discovery::decode_signed_packet;
 use n0_error::{Result, StdResultExt, anyerr, ensure_any};
-use n0_future::{FuturesUnordered, StreamExt};
+use n0_future::{FuturesUnordered, Stream, StreamExt};
 use n0_mainline::MutableItem;
 use reqwest::Url;
 use throttled_tracing::warn_every;
@@ -15,17 +12,18 @@ use tracing::{debug, warn};
 
 /// How long one relay gets to answer.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long relays may still answer once Mainline or a relay found a packet.
+pub(crate) const RELAY_GRACE: Duration = Duration::from_millis(300);
 /// Largest relay answer: signature, sequence, and a BEP 44 value of 1000 bytes.
 const MAX_ANSWER: usize = 64 + 8 + 1000;
 /// Shortest time between two warnings about failing relays.
 const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
-/// HTTP Pkarr relays that a [`Gateway`] asks together with Mainline.
+/// HTTP servers that a [`Gateway`] asks for Pkarr packets together with Mainline.
 ///
-/// A relay learns every key that it is asked for. A packet from a relay must
-/// verify like one from Mainline, so a relay cannot forge a record. It can
-/// only answer with an older one, or with none. The gateway thus lets the
-/// first Mainline lookup replace a relay's packet with a newer one.
+/// A relay learns every key it is asked for. Its packets must verify like
+/// those from Mainline, so a relay cannot forge a record. It can only answer
+/// with an older one, or with none.
 ///
 /// [`Gateway`]: crate::Gateway
 #[derive(Debug, Clone)]
@@ -69,29 +67,14 @@ impl PkarrRelays {
     /// Returns what the relays answer for `key`.
     ///
     /// Asks all relays at the same time.
-    pub(crate) async fn resolve(&self, key: &[u8; 32]) -> Relayed {
+    pub(crate) async fn resolve(&self, key: &[u8; 32]) -> RelayAnswers {
         let name = z32::encode(key);
-        let mut answers: FuturesUnordered<_> = self
+        let answers: FuturesUnordered<_> = self
             .urls
             .iter()
             .map(|url| self.ask(url, &name, key))
             .collect();
-        let mut relayed = Relayed::default();
-        while let Some(answer) = answers.next().await {
-            let Ok(answer) = answer else {
-                continue;
-            };
-            relayed.answered = true;
-            if let Some(item) = answer
-                && relayed
-                    .newest
-                    .as_ref()
-                    .is_none_or(|newest| item.seq() > newest.seq())
-            {
-                relayed.newest = Some(item);
-            }
-        }
-        relayed
+        RelayAnswers::collect(answers).await
     }
 
     /// Asks the relay at `url`, and logs the outcome.
@@ -138,11 +121,45 @@ impl PkarrRelays {
 
 /// What the relays answered for a key.
 #[derive(Debug, Default, PartialEq)]
-pub(crate) struct Relayed {
+pub(crate) struct RelayAnswers {
     /// The newest verified packet of any relay.
     pub(crate) newest: Option<MutableItem>,
     /// Whether any relay answered, with a packet or without one.
-    pub(crate) answered: bool,
+    pub(crate) did_answer: bool,
+}
+
+impl RelayAnswers {
+    /// Collects `answers` until all are in, or until [`RELAY_GRACE`] after the first packet.
+    async fn collect(answers: impl Stream<Item = Result<Option<MutableItem>>>) -> Self {
+        tokio::pin!(answers);
+        let mut collected = Self::default();
+        let mut deadline = None;
+        loop {
+            let next = answers.next();
+            let answer = match deadline {
+                None => next.await,
+                Some(deadline) => tokio::time::timeout_at(deadline, next).await.ok().flatten(),
+            };
+            let Some(answer) = answer else {
+                return collected;
+            };
+            let Ok(answer) = answer else {
+                continue;
+            };
+            collected.did_answer = true;
+            let Some(item) = answer else {
+                continue;
+            };
+            deadline.get_or_insert_with(|| tokio::time::Instant::now() + RELAY_GRACE);
+            if collected
+                .newest
+                .as_ref()
+                .is_none_or(|newest| item.seq() > newest.seq())
+            {
+                collected.newest = Some(item);
+            }
+        }
+    }
 }
 
 /// Parses a relay base URL, which must use HTTP or HTTPS.
@@ -167,6 +184,7 @@ fn parse_url(url: &str) -> Result<Url> {
 mod tests {
     use super::*;
     use iroh_mainline_endpoint_discovery::encode_signed_packet;
+    use n0_future::stream;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Serves `body` once over plain HTTP and returns the base URL.
@@ -188,7 +206,7 @@ mod tests {
     }
 
     /// Returns a signed item with `sequence`, and the answer a relay gives for it.
-    fn signed(sequence: i64) -> (MutableItem, Vec<u8>) {
+    fn item_and_answer(sequence: i64) -> (MutableItem, Vec<u8>) {
         let key = n0_mainline::SigningKey::from_bytes(&[5; 32]);
         let item = MutableItem::new(&key, b"packet", sequence, None);
         // Relays answer without the leading key.
@@ -198,41 +216,52 @@ mod tests {
 
     #[tokio::test]
     async fn a_valid_answer_is_used() {
-        let (item, answer) = signed(7);
+        let (item, answer) = item_and_answer(7);
         let relays = PkarrRelays::new([serve_once("200 OK", answer).await]).unwrap();
-        let relayed = relays.resolve(item.key()).await;
-        assert_eq!(relayed.newest, Some(item));
-        assert!(relayed.answered);
+        let answers = relays.resolve(item.key()).await;
+        assert_eq!(answers.newest, Some(item));
+        assert!(answers.did_answer);
     }
 
     #[tokio::test]
     async fn a_forged_answer_is_rejected() {
-        let (item, mut answer) = signed(7);
+        let (item, mut answer) = item_and_answer(7);
         *answer.last_mut().unwrap() ^= 1;
         let relays = PkarrRelays::new([serve_once("200 OK", answer).await]).unwrap();
-        assert_eq!(relays.resolve(item.key()).await, Relayed::default());
+        assert_eq!(relays.resolve(item.key()).await, RelayAnswers::default());
     }
 
     #[tokio::test]
     async fn not_found_is_no_packet() {
-        let (item, _) = signed(7);
+        let (item, _) = item_and_answer(7);
         let relays = PkarrRelays::new([serve_once("404 Not Found", Vec::new()).await]).unwrap();
-        let relayed = relays.resolve(item.key()).await;
-        assert_eq!(relayed.newest, None);
-        // A relay that has no packet still answered.
-        assert!(relayed.answered);
+        let answers = relays.resolve(item.key()).await;
+        assert_eq!(answers.newest, None);
+        assert!(answers.did_answer);
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn the_newest_answer_wins() {
-        let (old, old_answer) = signed(7);
-        let (new, new_answer) = signed(8);
-        let relays = PkarrRelays::new([
-            serve_once("200 OK", new_answer).await,
-            serve_once("200 OK", old_answer).await,
-        ])
-        .unwrap();
-        assert_eq!(relays.resolve(old.key()).await.newest, Some(new));
+        let (old, _) = item_and_answer(7);
+        let (new, _) = item_and_answer(8);
+        let answers = stream::iter([
+            Ok(Some(old)),
+            Err(anyerr!("relay failed")),
+            Ok(Some(new.clone())),
+            Ok(None),
+        ]);
+        let answers = RelayAnswers::collect(answers).await;
+        assert_eq!(answers.newest, Some(new));
+        assert!(answers.did_answer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_slow_relay_does_not_hold_back_a_packet() {
+        let (item, _) = item_and_answer(7);
+        let started = tokio::time::Instant::now();
+        let answers = stream::iter([Ok(Some(item.clone()))]).chain(stream::pending());
+        assert_eq!(RelayAnswers::collect(answers).await.newest, Some(item));
+        assert_eq!(started.elapsed(), RELAY_GRACE);
     }
 
     #[test]
