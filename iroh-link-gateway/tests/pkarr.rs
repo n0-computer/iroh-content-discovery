@@ -224,11 +224,14 @@ async fn run() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.bytes().await.unwrap().as_ref(), text);
 
-    publish(&publisher, &key, ".").await;
-    assert_eq!(
-        client.get(&url).send().await.unwrap().status(),
-        StatusCode::UNPROCESSABLE_ENTITY
-    );
+    for target in [".", "192.168.1.1", "printer.local"] {
+        publish(&publisher, &key, target).await;
+        assert_eq!(
+            client.get(&url).send().await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "{target}"
+        );
+    }
     assert_eq!(
         client
             .get(format!("{base}/invalid"))

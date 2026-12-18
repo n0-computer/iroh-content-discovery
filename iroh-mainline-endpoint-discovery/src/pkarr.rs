@@ -33,6 +33,9 @@ pub const PKARR_DOMAIN: &str = "pkarr.net";
 /// Time to live of published records, in seconds.
 const TTL: u32 = 300;
 
+/// Domains of the local machine and the local network.
+const LOCAL_DOMAINS: [&str; 5] = ["localhost", "local", "internal", "home.arpa", "lan"];
+
 /// Returns the name a public key is published under, in z-base-32.
 pub fn pkarr_name(public_key: &[u8; 32]) -> String {
     z32::encode(public_key)
@@ -151,12 +154,12 @@ impl PkarrPublisher {
     ///
     /// # Errors
     ///
-    /// Fails if `target` is not a hostname or the packet exceeds the BEP44
-    /// size limit.
+    /// Fails if [`is_hostname`] refuses `target` or the packet exceeds the
+    /// BEP44 size limit.
     pub fn set_https(&self, key: &SigningKey, name: &str, target: &str) -> Result<()> {
         n0_error::ensure_any!(
             is_hostname(target),
-            "target must be a hostname, without a scheme, port, or path"
+            "target must be a hostname without a scheme, port, or path, and not an IP address or local name"
         );
         let zone = pkarr_name(&key.verifying_key().to_bytes());
         let record = match name {
@@ -327,10 +330,30 @@ impl State {
 ///
 /// Publisher and gateway must agree on this, or a name a publisher accepts is
 /// one the gateway will not serve.
+///
+/// IP addresses and local names, such as `router.localhost` and
+/// `printer.local`, are refused. A name ending in a decimal or `0x` hexadecimal
+/// label counts as an IP address, as in the URL standard. A public name that
+/// resolves to a local address still passes.
 pub fn is_hostname(value: &str) -> bool {
-    let value = value.strip_suffix('.').unwrap_or(value);
+    let value = value
+        .strip_suffix('.')
+        .unwrap_or(value)
+        .to_ascii_lowercase();
+    let is_local = LOCAL_DOMAINS.iter().any(|domain| {
+        value
+            .strip_suffix(domain)
+            .is_some_and(|rest| rest.is_empty() || rest.ends_with('.'))
+    });
+    let last = value.rsplit('.').next().unwrap_or_default();
+    let is_numeric = match last.strip_prefix("0x") {
+        Some(digits) => digits.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        None => last.bytes().all(|byte| byte.is_ascii_digit()),
+    };
     value.len() <= 253
         && value.contains('.')
+        && !is_local
+        && !is_numeric
         && value.split('.').all(|label| {
             !label.is_empty()
                 && label.len() <= 63
@@ -375,8 +398,38 @@ mod tests {
     async fn rejects_targets_that_are_not_hostnames() {
         let publisher = publisher();
         let key = SigningKey::from_bytes(&[17; 32]);
-        for target in ["https://example.com", "example.com/path", "localhost", "."] {
+        for target in [
+            "https://example.com",
+            "example.com/path",
+            "localhost",
+            ".",
+            "192.168.1.1",
+            "127.0.0.1.",
+            "0x7f.1",
+            "a.0x7f",
+            "router.localhost",
+            "x.blake3.LOCALHOST",
+            "printer.local",
+            "Printer.Local.",
+            "db.internal",
+            "home.arpa",
+            "nas.HOME.ARPA.",
+            "router.lan",
+            "a.b.lan",
+        ] {
             assert!(publisher.set_https(&key, "", target).is_err(), "{target}");
+        }
+        for target in [
+            "a1.example",
+            "0x.example",
+            "1e100.net",
+            "192.168.1.1.example",
+            "xn--bcher-kva.example",
+            "local.example",
+            "myhome.arpa",
+            "x.mylan",
+        ] {
+            assert!(is_hostname(target), "{target}");
         }
         assert!(publisher.set_https(&key, "", "example.com").is_ok());
         assert!(publisher.set_https(&key, "www", "sub.example.com.").is_ok());
