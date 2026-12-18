@@ -648,6 +648,34 @@ mod tests {
         endpoint.close().await;
     }
 
+    #[tokio::test]
+    async fn a_lookup_goes_on_after_its_request_ends() {
+        let network = n0_mainline::Testnet::new(3).await.unwrap();
+        let node = || {
+            Dht::builder()
+                .bootstrap(&network.bootstrap)
+                .port(0)
+                .build()
+                .unwrap()
+        };
+        let (item, _) = signed_packet(300);
+        let key = *item.key();
+        let publisher = node();
+        publisher.put_mutable(item, None).await.unwrap();
+        let dht = node();
+        let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
+        let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
+        let request = n0_future::future::poll_once(find_record(&gateway, key)).await;
+        assert!(request.is_none());
+        let mut result = gateway.0.lookups.lock().unwrap()[&key].result.clone();
+        let done = tokio::time::timeout(Duration::from_secs(30), result.wait_for(Option::is_some));
+        assert!(matches!(done.await.unwrap().unwrap().as_ref(), Some(Ok(_))));
+        let cached = gateway.0.pkarr.lock().unwrap().get(&key, Instant::now());
+        assert!(cached.is_some());
+        endpoint.close().await;
+    }
+
     #[test]
     fn a_shut_down_node_is_a_bad_gateway() {
         // The node's actor stops with its runtime.
