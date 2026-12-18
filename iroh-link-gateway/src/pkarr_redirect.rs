@@ -263,16 +263,16 @@ where
     F: Future<Output = Result<Outcome<T>, HttpError>>,
 {
     let mut backoff = QUERY_BACKOFF;
-    let mut answered = false;
+    let mut did_answer = false;
     let mut attempt = 1;
     let mut outcome = lookup().await?;
     loop {
         match outcome {
             found @ Outcome::Found(_) => return Ok(found),
-            Outcome::NotFound => answered = true,
+            Outcome::NotFound => did_answer = true,
             Outcome::NotConnected => {}
         }
-        debug!(attempt, answered, "Mainline lookup found no Pkarr packet");
+        debug!(attempt, did_answer, "Mainline lookup found no Pkarr packet");
         if attempt == QUERY_ATTEMPTS {
             break;
         }
@@ -281,7 +281,7 @@ where
         attempt += 1;
         outcome = lookup().await?;
     }
-    if answered {
+    if did_answer {
         Ok(Outcome::NotFound)
     } else {
         Ok(Outcome::NotConnected)

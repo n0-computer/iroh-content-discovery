@@ -336,7 +336,7 @@ impl Gateway {
             let resolver = self.0.resolver.clone();
             // A provider named by Mainline shows that nodes answered, even if its
             // probe fails.
-            let named = Arc::new(AtomicBool::new(false));
+            let has_peer = Arc::new(AtomicBool::new(false));
             let discovered = stream::once_future(tokio::time::sleep(head_start))
                 .flat_map(move |()| {
                     resolver
@@ -344,8 +344,8 @@ impl Gateway {
                         .map(|provider| (provider, Provenance::Discovered))
                 })
                 .inspect({
-                    let named = named.clone();
-                    move |_| named.store(true, Ordering::Relaxed)
+                    let has_peer = has_peer.clone();
+                    move |_| has_peer.store(true, Ordering::Relaxed)
                 });
             let candidates = stream::iter(
                 hinted
@@ -366,7 +366,7 @@ impl Gateway {
             async move {
                 match verified.next().await {
                     Some(provider) => Outcome::Found(provider),
-                    None if named.load(Ordering::Relaxed) => Outcome::NotFound,
+                    None if has_peer.load(Ordering::Relaxed) => Outcome::NotFound,
                     None => Outcome::NotConnected,
                 }
             }
@@ -641,11 +641,11 @@ where
     let started = tokio::time::Instant::now();
     let mut backoff = PROVIDER_BACKOFF;
     let mut attempt = 1;
-    let mut answered = false;
+    let mut did_answer = false;
     loop {
         match lookup(attempt).await {
             found @ Outcome::Found(_) => return found,
-            Outcome::NotFound => answered = true,
+            Outcome::NotFound => did_answer = true,
             Outcome::NotConnected => {}
         }
         if started.elapsed() + backoff > PROVIDER_RETRY {
@@ -660,7 +660,7 @@ where
         backoff *= 2;
         attempt += 1;
     }
-    if answered {
+    if did_answer {
         Outcome::NotFound
     } else {
         Outcome::NotConnected
@@ -1963,7 +1963,6 @@ mod tests {
         endpoint.close().await;
     }
 
-    /// Returns a store served by a router, and a client's connection to the router.
     async fn setup_provider() -> (MemStore, iroh::protocol::Router, Endpoint, Connection) {
         let store = MemStore::new();
         let provider = Endpoint::builder(presets::Minimal)
