@@ -406,7 +406,7 @@ async fn a_node_whose_peers_left_says_so() {
     let port = first.info().await.unwrap().local_addr().port();
     let bootstrap = [format!("127.0.0.1:{port}")];
     let network = [first, node(&bootstrap), node(&bootstrap)];
-    // The first node has no one to bootstrap from, so only wait, as Testnet does.
+    // The first node has no one to bootstrap from, so its result is not checked, as in Testnet.
     for peer in &network {
         peer.bootstrapped().await.unwrap();
     }
@@ -438,9 +438,11 @@ async fn a_node_whose_peers_left_says_so() {
     endpoint.close().await;
 }
 
-/// Serves `body` as the answer to every request, as a Pkarr relay does.
-async fn relay(body: Vec<u8>) -> String {
-    relay_with("200 OK", body).await
+/// Serves `item` as the answer to every request, as a Pkarr relay does.
+async fn relay(item: &MutableItem) -> String {
+    // A relay answers without the leading key.
+    let answer = encode_signed_packet(item).unwrap()[32..].to_vec();
+    relay_with("200 OK", answer).await
 }
 
 /// Serves `body` with `status` as the answer to every request.
@@ -463,13 +465,10 @@ async fn relay_with(status: &'static str, body: Vec<u8>) -> String {
     format!("http://{addr}")
 }
 
-/// A relay answers for a key that Mainline cannot find.
 #[tokio::test]
 async fn a_relay_answers_when_mainline_cannot() {
     let key = SigningKey::from_bytes(&[44; 32]);
-    // A relay answers without the leading key.
-    let answer = encode_signed_packet(&record(&key, "example.com", 1)).unwrap()[32..].to_vec();
-    let relays = PkarrRelays::new([relay(answer).await]).unwrap();
+    let relays = PkarrRelays::new([relay(&record(&key, "example.com", 1)).await]).unwrap();
     let lonely = Dht::builder().no_bootstrap().port(0).build().unwrap();
     let (gateway, endpoint) = gateway_on(lonely).await;
     gateway.set_pkarr_relays(Some(relays));
@@ -499,7 +498,6 @@ fn record(key: &SigningKey, target: &str, sequence: i64) -> MutableItem {
     )
 }
 
-/// A relay that holds an older packet does not roll a name back.
 #[tokio::test]
 async fn a_newer_mainline_packet_beats_an_older_relay_packet() {
     let network = n0_mainline::Testnet::new(3).await.unwrap();
@@ -516,9 +514,7 @@ async fn a_newer_mainline_packet_beats_an_older_relay_packet() {
         .put_mutable(record(&key, "new.example", 2), None)
         .await
         .unwrap();
-    // A relay answers without the leading key.
-    let old = encode_signed_packet(&record(&key, "old.example", 1)).unwrap()[32..].to_vec();
-    let relays = PkarrRelays::new([relay(old).await]).unwrap();
+    let relays = PkarrRelays::new([relay(&record(&key, "old.example", 1)).await]).unwrap();
     let dht = node();
     assert!(dht.bootstrapped().await.unwrap());
     let (gateway, endpoint) = gateway_on(dht).await;
@@ -531,9 +527,6 @@ async fn a_newer_mainline_packet_beats_an_older_relay_packet() {
     endpoint.close().await;
 }
 
-/// A key that a relay does not have is not found, even when Mainline is out of reach.
-///
-/// The key may be mistyped, so the answer carries no `Retry-After`.
 #[tokio::test]
 async fn a_relay_without_the_packet_means_not_found() {
     let relays = PkarrRelays::new([relay_with("404 Not Found", Vec::new()).await]).unwrap();
