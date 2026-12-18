@@ -406,7 +406,8 @@ async fn a_node_whose_peers_left_says_so() {
     let port = first.info().await.unwrap().local_addr().port();
     let bootstrap = [format!("127.0.0.1:{port}")];
     let network = [first, node(&bootstrap), node(&bootstrap)];
-    // The first node has no one to bootstrap from, so its result is not checked, as in Testnet.
+    // The first node has no one to bootstrap from, so its result is not
+    // checked, as in Testnet.
     for peer in &network {
         peer.bootstrapped().await.unwrap();
     }
