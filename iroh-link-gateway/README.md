@@ -164,27 +164,32 @@ seconds, and exits on Ctrl-C or a sequence conflict. Stopping does not delete
 the record immediately; the DHT eventually expires it without republication.
 
 `/pkarr/<public-key>` and `/pkarr/<public-key>/path?query` resolve a Pkarr
-public key (canonical lowercase z-base-32) through the same Mainline node.
-On a cache miss, the gateway uses the first verified BEP44 item returned by
-Mainline; it does not wait for the full lookup to finish. `n0-mainline` verifies
-the signature, and `simple-dns` decodes the value's apex `HTTPS` records; no
-`pkarr` client or additional DHT implementation is used. It selects the supported
-target with the lowest priority. A target of the form `<hash>.blake3.net`
-names content this gateway can serve, so it is served inline, under the key's
-own URL. Any other target redirects to `https://<target>/path?query`.
-Paths and queries retain their original percent encoding; the bare key uses `/`.
-Service-mode port parameters are supported. Targets must be conventional DNS
-hostnames; root targets, bare public keys, and records requiring mandatory SVCB
-parameters or no-default-alpn are not supported. A/AAAA records alone do not
-define a redirect target.
+public key (canonical lowercase z-base-32) through the same Mainline node. On a
+cache miss, the gateway takes the newest verified BEP44 item Mainline returns
+within 300 ms of the first. It does not wait for the full lookup to finish.
+`n0-mainline` verifies the signature, and `simple-dns` decodes the value's apex
+`HTTPS` records; no `pkarr` client or additional DHT implementation is used. It
+selects the supported target with the lowest priority. A target of the form
+`<hash>.blake3.net` names content this gateway can serve, so it is served
+inline, under the key's own URL. Any other target redirects to
+`https://<target>/path?query`. Paths and queries retain their original percent
+encoding; the bare key uses `/`. Service-mode port parameters are supported.
+Targets must be conventional DNS hostnames; root targets, bare public keys, and
+records requiring mandatory SVCB parameters or no-default-alpn are not
+supported. A/AAAA records alone do not define a redirect target.
 
 Responses use `307 Temporary Redirect` and `Cache-Control: no-store`, so a new
-signed record can change the destination. The gateway caches successful signed packets
-in memory by public key (up to 1024 entries), for the minimum answer TTL capped at
-30 seconds. Cache hits do not extend expiry; zero-TTL records and errors are not
-cached. Paths and queries are applied separately on each request. Cache misses
-perform a DHT lookup with a 60-second timeout. The first response can be an older
-signed version. This favors latency over a search for the newest version.
+signed record can change the destination. The gateway caches successful signed
+packets in memory by public key (up to 1024 entries), for the minimum answer TTL
+capped at 30 seconds. Cache hits do not extend expiry; zero-TTL records and
+errors are not cached. A navigation with `Cache-Control: no-cache`, as a
+browser's hard reload sends, looks the key up again. Subresource requests keep
+the cache, and requests without `Sec-Fetch-Mode` are treated as navigations. If
+the cache holds a packet with a higher sequence number than the lookup's answer,
+the gateway serves the cached packet. A failed no-cache lookup falls back to the
+cached packet. Paths and queries are applied separately on each request. Cache
+misses perform a DHT lookup with a 60-second timeout. The answer can still be an
+older signed version if no node returns the newest one within those 300 ms.
 
 An empty lookup can mean two things. Either no node has a packet for the
 key, or no node answered at all. The second case happens when outbound UDP is
