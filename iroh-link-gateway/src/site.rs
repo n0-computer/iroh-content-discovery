@@ -962,6 +962,10 @@ impl Gateway {
         if !complete {
             return ask.await.map_err(fetch_failed);
         }
+        if !self.is_lookup_ready(root) {
+            debug!(%root, "no provider is known; saving the complete root as a blob");
+            return Ok(HashAndFormat::raw(root));
+        }
         // A complete root is saved as it is if no provider answers soon,
         // for example offline.
         match tokio::time::timeout(COLLECTION_PROBE_TIMEOUT, ask).await {

@@ -354,6 +354,13 @@ impl Gateway {
         Ok(source)
     }
 
+    /// Returns whether a provider of `hash` can be found without waiting for a resolver.
+    fn is_lookup_ready(&self, hash: Hash) -> bool {
+        self.resolver_now().is_some()
+            || !self.0.hints.get(hash).is_empty()
+            || !self.0.providers.providers(hash).is_empty()
+    }
+
     #[tracing::instrument(level = "debug", skip(self), fields(hash = %hash))]
     async fn connection(&self, hash: Hash) -> Result<Connection, HttpError> {
         use provider_cache::Miss;
@@ -1397,6 +1404,8 @@ async fn probe_collection(
     }
     let connection = match connection {
         Some(connection) => connection,
+        // Without a resolver or a known provider, every load would wait out the dial's timeout.
+        None if !gateway.is_lookup_ready(hash) => return Err(NoCollection::Unknown),
         None => {
             debug!(%hash, "root in the store without its name list; asking a provider");
             match tokio::time::timeout(COLLECTION_PROBE_TIMEOUT, gateway.connection(hash)).await {
