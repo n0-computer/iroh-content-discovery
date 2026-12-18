@@ -419,6 +419,13 @@ mod tests {
         ] {
             assert!(publisher.set_https(&key, "", target).is_err(), "{target}");
         }
+        assert!(publisher.set_https(&key, "", "example.com").is_ok());
+        assert!(publisher.set_https(&key, "www", "sub.example.com.").is_ok());
+        assert!(publisher.set_blake3(&key, &[3; 32]).is_ok());
+    }
+
+    #[test]
+    fn keeps_public_names_that_look_local_or_numeric() {
         for target in [
             "a1.example",
             "0x.example",
@@ -431,9 +438,6 @@ mod tests {
         ] {
             assert!(is_hostname(target), "{target}");
         }
-        assert!(publisher.set_https(&key, "", "example.com").is_ok());
-        assert!(publisher.set_https(&key, "www", "sub.example.com.").is_ok());
-        assert!(publisher.set_blake3(&key, &[3; 32]).is_ok());
     }
 
     #[tokio::test]
