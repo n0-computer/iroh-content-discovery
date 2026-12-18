@@ -29,13 +29,13 @@ const PAGE_CSS: &str = include_str!("page.css");
 const CSP: HeaderValue = HeaderValue::from_static(concat!(
     "default-src 'none'; ",
     "style-src 'sha256-H4N46e//IezAZPrc8c1GWgxHrwyGyPuy/I7NjqvRA/Q='; ",
-    "script-src 'sha256-Knfi/C07NHRyi1NvOPMEVcR+kkPzeJ2ZALEY3cw8aXg='",
+    "script-src 'sha256-d9Nk3Gq6502Vva9FYetY+5ShNnqpQsJ98G2ucTiDoQM='",
 ));
 
 /// Reloads the page with backoff, starting at the delay in `data-retry`.
 ///
-/// It stops after five reloads per address, counted in `sessionStorage`, and
-/// forgets reloads older than 15 minutes. Without storage it does not reload.
+/// It stops after five reloads, counted per address in `sessionStorage`. Only a
+/// reload within 15 minutes of the last error page keeps the count.
 const RELOAD_SCRIPT: &str = r#"
 (() => {
   const maxReloads = 5;
@@ -46,7 +46,8 @@ const RELOAD_SCRIPT: &str = r#"
   let reloads = 0;
   try {
     const saved = JSON.parse(sessionStorage.getItem(key));
-    if (saved && Date.now() - saved.at < forgetMs) reloads = saved.reloads;
+    const reloaded = performance.getEntriesByType("navigation")[0]?.type === "reload";
+    if (reloaded && saved && Date.now() - saved.at < forgetMs) reloads = saved.reloads;
     if (reloads >= maxReloads) {
       sessionStorage.removeItem(key);
       status.textContent = `Stopped trying again after ${maxReloads} attempts.`;
