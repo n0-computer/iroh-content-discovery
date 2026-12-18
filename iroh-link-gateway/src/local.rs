@@ -869,7 +869,7 @@ mod tests {
         let signing = n0_mainline::SigningKey::from_bytes(&[5; 32]);
         let key = *signing.verifying_key().as_bytes();
         let item = |seq| n0_mainline::MutableItem::new(&signing, b"packet", seq, None);
-        // Two lookups finish together; the stale one comes last.
+        // Two lookups finish together, and the stale one comes last.
         let (seven, six) = (item(7), item(6));
         let (newer, older) = tokio::join!(local.keep_record(&key, &seven), async {
             tokio::task::yield_now().await;

@@ -150,7 +150,7 @@ async fn a_site_available_offline_is_served_offline() {
         let endpoint = provider.client().await;
         let gateway = Gateway::with_cache(endpoint.clone(), None, cache.clone());
         let base = serve(gateway.clone()).await;
-        // The links name the provider; only the page of the site is served.
+        // The links name the provider. Only the page of the site is served.
         let site_hash = z32::encode(root.as_bytes());
         let blob_hash = z32::encode(blob.as_bytes());
         get(&format!("{base}/blake3/{site_hash}/?{}", provider.hint())).await;
@@ -385,7 +385,7 @@ async fn a_download_is_not_cached_and_a_hint_needs_no_resolver() {
         let started = Instant::now();
         let url = format!("{base}/blake3/{encoded}?download&{}", provider.hint());
         assert_eq!(get(&url).await.as_ref(), bytes.as_slice());
-        // The resolver wait is 45 s; the hint answers long before.
+        // The resolver wait is 45 s. The hint answers long before.
         assert!(started.elapsed() < Duration::from_secs(10));
         let usage = cache.evict().await.unwrap();
         assert_eq!(usage.entries, 0, "{usage:?}");

@@ -301,7 +301,14 @@ Without a cache, the gateway stores no content: every request asks a
 provider. The `cache` feature adds `Gateway::with_cache`, and `--store <DIR>`
 and `--store-max-mib` (default 1024) on the command line. They put an
 iroh-blobs store behind the gateway, bounded by
-[`iroh-blobs-cache`](https://github.com/n0-computer/iroh-blobs-cache):
+[`iroh-blobs-cache`](https://github.com/n0-computer/iroh-blobs-cache).
+The flags exist only in a binary built with the feature:
+
+```sh
+cargo run -p iroh-link-gateway --features cache -- --store /path/to/store
+```
+
+With a store:
 
 - Requests are served from the store. Chunks it lacks are fetched from a
   provider, Bao-verified into the store, then served, in steps that grow
@@ -438,6 +445,7 @@ downloads.
 
 ```sh
 cargo test -p iroh-link-gateway
+cargo test -p iroh-link-gateway --features cache
 ```
 
 The integration test uses a local Mainline testnet, a real index server, an iroh-blobs
