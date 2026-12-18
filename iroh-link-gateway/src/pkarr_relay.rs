@@ -104,7 +104,8 @@ impl PkarrRelays {
             return Ok(None);
         }
         response.error_for_status_ref().std_context("status")?;
-        // A relay answers without the key, which the signature covers.
+        // A relay leaves out the key. The decoder expects it in front, and the
+        // signature covers it.
         let mut body = key.to_vec();
         while let Some(chunk) = response.chunk().await.std_context("body")? {
             ensure_any!(
@@ -162,7 +163,7 @@ impl RelayAnswers {
     }
 }
 
-/// Parses a relay base URL, which must use HTTP or HTTPS.
+/// Parses a relay base URL with an HTTP or HTTPS scheme.
 fn parse_url(url: &str) -> Result<Url> {
     let parsed = Url::parse(url).std_context(format!("invalid Pkarr relay URL {url:?}"))?;
     match parsed.scheme() {
@@ -205,7 +206,7 @@ mod tests {
         format!("http://{addr}")
     }
 
-    /// Returns a signed item with `sequence`, and the answer a relay gives for it.
+    /// Returns a signed item with `sequence`, and a relay's answer for that item.
     fn item_and_answer(sequence: i64) -> (MutableItem, Vec<u8>) {
         let key = n0_mainline::SigningKey::from_bytes(&[5; 32]);
         let item = MutableItem::new(&key, b"packet", sequence, None);

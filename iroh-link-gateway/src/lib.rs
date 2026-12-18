@@ -198,12 +198,8 @@ impl Gateway {
     /// Sets or replaces the HTTP relays asked for Pkarr packets, or turns them off with `None`.
     ///
     /// Relays help where Mainline is out of reach, as on a network that
-    /// blocks UDP. A relay may hold an older packet, so the first Mainline
-    /// lookup can still replace its answer with a newer one. Each relay
-    /// learns every key that this gateway looks up and does not have in its
-    /// cache.
-    ///
-    /// The relays apply to every clone of the gateway.
+    /// blocks UDP. Each relay learns every key this gateway looks up and does
+    /// not have in its cache. The relays apply to every clone of the gateway.
     pub fn set_pkarr_relays(&self, relays: Option<PkarrRelays>) {
         *self.0.pkarr_relays.lock().expect("poisoned") = relays;
     }

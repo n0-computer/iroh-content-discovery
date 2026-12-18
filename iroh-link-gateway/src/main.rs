@@ -44,7 +44,7 @@ struct Args {
     dht_port: u16,
     /// HTTP Pkarr relay to ask together with Mainline. The option can repeat.
     ///
-    /// For example `https://relay.pkarr.org`. A relay learns each key that the
+    /// For example `https://relay.pkarr.org`. A relay learns each key the
     /// gateway looks up. Packets from a relay must verify like those from
     /// Mainline.
     #[arg(long = "pkarr-relay", env = "IROH_PKARR_RELAYS", value_delimiter = ',')]

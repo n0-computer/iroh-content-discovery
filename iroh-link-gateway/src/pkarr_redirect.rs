@@ -320,8 +320,8 @@ where
 
 /// Keeps the newer packet of `mainline` and `answers`.
 ///
-/// A relay that answered without a packet turns [`Outcome::NotConnected`]
-/// into [`Outcome::NotFound`].
+/// Turns [`Outcome::NotConnected`] into [`Outcome::NotFound`] if a relay
+/// answered without a packet.
 fn merge(
     mainline: Result<Outcome<MutableItem>, HttpError>,
     answers: RelayAnswers,
@@ -348,7 +348,7 @@ where
     retry_after(first, lookup).await
 }
 
-/// Continues [`retry`] after a first lookup that ended with `first`.
+/// Continues [`retry`] after its first lookup ended with `first`.
 async fn retry_after<T, F>(
     first: Outcome<T>,
     mut lookup: impl FnMut() -> F,
