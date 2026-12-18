@@ -82,6 +82,7 @@ impl Cache {
         self.0.get(key).map(|(_, item)| item.clone())
     }
 
+    /// Caches `item` unless an unexpired packet with a higher sequence number is cached.
     fn insert(
         &mut self,
         key: [u8; 32],
@@ -89,6 +90,15 @@ impl Cache {
         packet: &Packet<'_>,
         now: Instant,
     ) {
+        // Lookups of a key can end in any order, and one that reached only
+        // stale nodes ends with an older packet.
+        if self
+            .0
+            .peek(&key)
+            .is_some_and(|(expires, cached)| *expires > now && cached.seq() > item.seq())
+        {
+            return;
+        }
         // Using the minimum answer TTL is conservative when a packet contains
         // multiple records. Zero TTL explicitly disables caching.
         let ttl = Duration::from_secs(
@@ -800,6 +810,25 @@ mod tests {
         let mut cache = Cache::default();
         cache.insert(key, item, &Packet::parse(&bytes).unwrap(), now);
         assert!(cache.get(&key, now).is_none());
+    }
+
+    #[test]
+    fn cache_keeps_an_unexpired_packet_with_a_higher_sequence() {
+        let now = Instant::now();
+        let (current, bytes) = signed_packet_with_sequence(300, 200);
+        let (stale, _) = signed_packet_with_sequence(300, 100);
+        let (next, _) = signed_packet_with_sequence(300, 300);
+        let packet = Packet::parse(&bytes).unwrap();
+        let key = *current.key();
+        let mut cache = Cache::default();
+        cache.insert(key, current, &packet, now);
+        cache.insert(key, stale.clone(), &packet, now);
+        assert_eq!(cache.get(&key, now).map(|item| item.seq()), Some(200));
+        cache.insert(key, next, &packet, now);
+        assert_eq!(cache.get(&key, now).map(|item| item.seq()), Some(300));
+        let expired = now + MAX_CACHE_TTL;
+        cache.insert(key, stale, &packet, expired);
+        assert_eq!(cache.get(&key, expired).map(|item| item.seq()), Some(100));
     }
 
     #[test]
