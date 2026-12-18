@@ -1829,6 +1829,9 @@ fn stream_content(
 
 #[cfg(test)]
 mod tests {
+    use iroh::endpoint::presets;
+    use iroh_blobs::{BlobsProtocol, store::mem::MemStore};
+
     use super::*;
 
     /// Runs [`retry_providers`] with lookups that take `took` each, and finds on `found_at`.
@@ -1954,7 +1957,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_remembered_timeout_is_a_gateway_timeout() {
-        use iroh::endpoint::presets;
         use iroh_mainline_endpoint_discovery::{AddrIndex, UdpClient};
         use n0_mainline::Dht;
         use provider_cache::Miss;
@@ -1971,27 +1973,30 @@ mod tests {
         endpoint.close().await;
     }
 
+    /// Returns a store served by a router, and a client's connection to the router.
+    async fn setup_provider() -> (MemStore, iroh::protocol::Router, Endpoint, Connection) {
+        let store = MemStore::new();
+        let provider = Endpoint::builder(presets::Minimal)
+            .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .unwrap()
+            .bind()
+            .await
+            .unwrap();
+        let router = iroh::protocol::Router::builder(provider.clone())
+            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, None))
+            .spawn();
+        let client = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let connection = client
+            .connect(provider.addr(), iroh_blobs::ALPN)
+            .await
+            .unwrap();
+        (store, router, client, connection)
+    }
+
     #[tokio::test]
     async fn collection_limits_cover_root_and_names() {
-        use iroh::{endpoint::presets, protocol::Router};
-        use iroh_blobs::{BlobsProtocol, store::mem::MemStore};
-
         tokio::time::timeout(Duration::from_secs(30), async {
-            let store = MemStore::new();
-            let provider = Endpoint::builder(presets::Minimal)
-                .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
-                .unwrap()
-                .bind()
-                .await
-                .unwrap();
-            let router = Router::builder(provider.clone())
-                .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, None))
-                .spawn();
-            let client = Endpoint::builder(presets::Minimal).bind().await.unwrap();
-            let connection = client
-                .connect(provider.addr(), iroh_blobs::ALPN)
-                .await
-                .unwrap();
+            let (store, router, client, connection) = setup_provider().await;
             let child = Hash::new(b"file content need not be downloaded");
 
             // Empty collections and a name list exactly at its budget work.
@@ -2062,18 +2067,24 @@ mod tests {
             assert_eq!(failure.status, StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(failure.retry, None);
 
-            // A read that fails because the connection closed is retried.
-            connection.close(0u32.into(), b"gone");
-            let error = read_collection(&connection, tag.hash).await.unwrap_err();
-            let failure = classify_collection_error(&connection, tag.hash, error);
-            assert_eq!(failure.status, StatusCode::BAD_GATEWAY);
-            assert_eq!(failure.retry, Some(error_page::RETRY_SOON));
-
             client.close().await;
             router.shutdown().await.unwrap();
         })
         .await
         .expect("collection limit test timed out");
+    }
+
+    #[tokio::test]
+    async fn a_collection_read_on_a_closed_connection_is_retried() {
+        let (store, router, client, connection) = setup_provider().await;
+        let tag = Collection::default().store(&store).await.unwrap();
+        connection.close(0u32.into(), b"gone");
+        let error = read_collection(&connection, tag.hash()).await.unwrap_err();
+        let failure = classify_collection_error(&connection, tag.hash(), error);
+        assert_eq!(failure.status, StatusCode::BAD_GATEWAY);
+        assert_eq!(failure.retry, Some(error_page::RETRY_SOON));
+        client.close().await;
+        router.shutdown().await.unwrap();
     }
 
     #[test]
