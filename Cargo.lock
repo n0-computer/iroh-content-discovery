@@ -1659,7 +1659,7 @@ dependencies = [
 [[package]]
 name = "iroh-blobs-cache"
 version = "0.1.0"
-source = "git+https://github.com/n0-computer/iroh-blobs-cache?branch=main#671cd82a5b50fd244e1e67b2a178e01a4f065d1d"
+source = "git+https://github.com/n0-computer/iroh-blobs-cache?branch=main#a8413ee23a61fcb24226b5635c19f8b6106aa1b7"
 dependencies = [
  "fs4",
  "iroh-blobs",
