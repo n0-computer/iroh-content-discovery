@@ -282,7 +282,9 @@ dropping the HTTP body drops the upstream request.
   caching headers. `If-None-Match` and strong ETag `If-Range` are supported.
   Content reached through a Pkarr key is sent with `public, no-cache` instead,
   since the key names content that changes; the ETag still makes revalidation
-  cheap.
+  cheap. A root of a hash sequence's size gets `public, no-cache` too when the
+  gateway cannot tell within 5 seconds whether it is a collection, so a later
+  load can still find the collection.
 - MIME detection uses the verified prefix with the same `mime_classifier`
   library as the example gateway. Unknown binary data uses
   `application/octet-stream`; no filename extension is necessary.
