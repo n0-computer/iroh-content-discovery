@@ -30,23 +30,23 @@ pub(crate) enum Outcome<T> {
     NotConnected,
 }
 
-/// Runs `search`, and tells from `responders` whether any node answered.
+/// Runs `search`, and tells from `responders` whether any node answered if `search` saw none.
 ///
-/// Waits for `responders` only if `search` finds nothing.
+/// Waits for `responders` only if `search` ends as [`Outcome::NotConnected`].
 pub(crate) async fn classify<T>(
-    search: impl Future<Output = Option<T>>,
+    search: impl Future<Output = Outcome<T>>,
     responders: impl Future<Output = Result<Box<[Node]>, ActorShutdown>>,
 ) -> Result<Outcome<T>, HttpError> {
     tokio::pin!(search, responders);
     let mut nodes = None;
-    let found = loop {
+    let outcome = loop {
         tokio::select! {
-            found = &mut search => break found,
+            outcome = &mut search => break outcome,
             result = &mut responders, if nodes.is_none() => nodes = Some(result),
         }
     };
-    if let Some(found) = found {
-        return Ok(Outcome::Found(found));
+    if !matches!(outcome, Outcome::NotConnected) {
+        return Ok(outcome);
     }
     let nodes = match nodes {
         Some(nodes) => nodes,

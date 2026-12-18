@@ -225,14 +225,15 @@ The gateway uses this filter with three concurrent probes and a ten-second
 deadline per probe, skipping failed candidates. A lookup that finds no verified
 provider is repeated after a pause of 2 seconds, then 4 seconds, while the next
 lookup starts within ten seconds of the first. This helps when a publisher that
-just restarted has not announced itself yet. If the first lookup finds nothing,
-the gateway also asks Mainline which nodes answer for the infohash. It answers
-`503` "not connected to the network yet" if none did. Otherwise it answers `503`
-with `Retry-After: 10` and a message that names the hash, since the publisher is
-most likely offline or restarting. The gateway reconnects to the first validated
-endpoint to stream the blob. The provider must have published its signed
-endpoint record and announced the content infohash, as in the workspace's
-`Publisher` and blobs example.
+just restarted has not announced itself yet. If Mainline names no provider in
+the first lookup, the gateway also asks Mainline which nodes answer for the
+infohash. It answers `503` "not connected to the network yet" if none did and
+no lookup named a provider. Otherwise it answers `503` with `Retry-After: 10`
+and a message that names the hash, since the publisher is most likely offline
+or restarting. The gateway reconnects to the first validated endpoint to stream
+the blob. The provider must have published its signed endpoint record and
+announced the content infohash, as in the workspace's `Publisher` and blobs
+example.
 
 Server configuration follows one priority order:
 

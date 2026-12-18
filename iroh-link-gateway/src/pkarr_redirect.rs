@@ -296,7 +296,12 @@ async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Outcome<MutableItem>, HttpE
     // full of nodes that went away, as after a sleep or a network change, so
     // its size says nothing about whether nodes answer.
     let responders = dht.get_closest_nodes(MutableItem::target_from_key(key, None));
-    mainline::classify(newest_verified(&mut items, key), responders).await
+    let search = async {
+        newest_verified(&mut items, key)
+            .await
+            .map_or(Outcome::NotConnected, Outcome::Found)
+    };
+    mainline::classify(search, responders).await
 }
 
 /// Takes the newest answer, waiting [`NEWEST_GRACE`] after the first one.
