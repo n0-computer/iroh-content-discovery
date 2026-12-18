@@ -165,8 +165,9 @@ the record immediately; the DHT eventually expires it without republication.
 
 `/pkarr/<public-key>` and `/pkarr/<public-key>/path?query` resolve a Pkarr
 public key (canonical lowercase z-base-32) through the same Mainline node.
-On a cache miss, the gateway uses the first verified BEP44 item returned by
-Mainline; it does not wait for the full lookup to finish. `n0-mainline` verifies
+On a cache miss, the gateway reads the verified BEP44 items from Mainline for
+300 ms after the first one arrives, and uses the one with the highest sequence
+number. It does not wait for the full lookup to finish. `n0-mainline` verifies
 the signature, and `simple-dns` decodes the value's apex `HTTPS` records; no
 `pkarr` client or additional DHT implementation is used. It selects the supported
 target with the lowest priority. A target of the form `<hash>.blake3.net`
@@ -183,8 +184,9 @@ signed record can change the destination. The gateway caches successful signed p
 in memory by public key (up to 1024 entries), for the minimum answer TTL capped at
 30 seconds. Cache hits do not extend expiry; zero-TTL records and errors are not
 cached. Paths and queries are applied separately on each request. Cache misses
-perform a DHT lookup with a 60-second timeout. The first response can be an older
-signed version. This favors latency over a search for the newest version.
+perform a DHT lookup with a 60-second timeout. A newer signed version that
+arrives after those 300 ms is missed. This favors latency over a search for the
+newest version.
 Requests for the same key share one lookup. It goes on in the background after
 the request ends, so a later request finds its result in the cache. At most 64
 lookups run in the background. A request beyond that looks up on its own.

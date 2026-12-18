@@ -219,7 +219,8 @@ impl Gateway {
     /// before Mainline. The gateway remembers them for the hash in memory, so
     /// requests without the query, like a page's subresources, use them too.
     ///
-    /// `/pkarr/{key}` resolves a signed HTTPS target and temporarily redirects.
+    /// `/pkarr/{key}` resolves a signed HTTPS target. It serves a
+    /// `{z32}.blake3.net` target inline, and redirects to any other.
     ///
     /// Requests to `http://{z32}.blake3.localhost/{path}` and
     /// `http://{z32}.pkarr.localhost/{path}` are handled like the matching
