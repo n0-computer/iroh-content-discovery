@@ -2,7 +2,9 @@
 
 use lru::LruCache;
 use std::{
+    collections::HashMap,
     num::NonZeroUsize,
+    sync::atomic::Ordering,
     time::{Duration, Instant},
 };
 
@@ -12,13 +14,14 @@ use axum::{
     http::{HeaderMap, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use n0_future::StreamExt;
+use n0_future::{StreamExt, task::AbortOnDropHandle};
 use simple_dns::{
     CLASS, Packet,
     rdata::{RData, SVCB, SVCParam},
 };
 
 use percent_encoding::percent_decode_str;
+use tokio::sync::watch;
 
 use crate::{
     Caching, Gateway, HttpError, LOOKUP_TIMEOUT, RequestParts, Root, Subdomain,
@@ -43,11 +46,14 @@ const MAX_CACHE_TTL: Duration = Duration::from_secs(30);
 /// lookup would cost seconds, so we take the newest answer within this window.
 const NEWEST_GRACE: Duration = Duration::from_millis(300);
 
-/// Mainline lookups per request while they end without an answer.
+/// Mainline lookups of a key while they end without an answer.
 const QUERY_ATTEMPTS: u32 = 3;
 
 /// Pause before the second lookup. It doubles before each later lookup.
 const QUERY_BACKOFF: Duration = Duration::from_secs(1);
+
+/// The most lookups in the background at once. A request beyond these looks up alone.
+const MAX_LOOKUPS: usize = 64;
 
 /// Verified packets kept between requests for the same key.
 const PACKET_SLOTS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
@@ -125,26 +131,11 @@ pub(crate) async fn redirect(
         .lock()
         .expect("poisoned")
         .get(&key, Instant::now());
-    let cache_hit = cached.is_some();
     let item = if let Some(item) = cached {
         debug!(key = encoded, "Pkarr cache hit");
         item
     } else {
-        tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
-            .await
-            .map_err(|_| {
-                warn_every!(
-                    WARN_INTERVAL,
-                    key = encoded,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Pkarr lookup timed out"
-                );
-                HttpError::transient(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Pkarr lookup timed out",
-                    RETRY_SOON,
-                )
-            })??
+        find_record(&gateway, key).await?
     };
     let packet = Packet::parse(item.value()).map_err(|error| {
         warn!(%error, "invalid Pkarr DNS packet");
@@ -157,14 +148,6 @@ pub(crate) async fn redirect(
         elapsed_ms = started.elapsed().as_millis(),
         "Pkarr DNS packet decoded"
     );
-    if !cache_hit {
-        gateway.0.pkarr.lock().expect("poisoned").insert(
-            key,
-            item.clone(),
-            &packet,
-            Instant::now(),
-        );
-    }
     let authority = target(&packet, encoded).ok_or_else(|| {
         debug!(key = encoded, "Pkarr packet has no usable target");
         HttpError::new(
@@ -213,6 +196,119 @@ pub(crate) async fn redirect(
         ],
     )
         .into_response())
+}
+
+/// The spawned Mainline searches, at most one per key.
+pub(crate) type Lookups = HashMap<[u8; 32], BackgroundLookup>;
+
+/// A spawned Mainline search for a single key, and its result once it ends.
+pub(crate) struct BackgroundLookup {
+    result: watch::Receiver<Option<Result<MutableItem, HttpError>>>,
+    task: AbortOnDropHandle<()>,
+}
+
+impl BackgroundLookup {
+    fn is_done(&self) -> bool {
+        self.result.borrow().is_some()
+    }
+
+    /// Stops the search, and waits until its task ends.
+    pub(crate) async fn stop(self) {
+        self.task.abort();
+        let _ = self.task.await;
+    }
+}
+
+/// Looks up the newest record of `key`, with one search for all its requests.
+///
+/// The lookup goes on in the background after the request ends, so a later
+/// request finds its result in the packet cache.
+async fn find_record(gateway: &Gateway, key: [u8; 32]) -> Result<MutableItem, HttpError> {
+    let Some(mut result) = join_or_start_lookup(gateway, key) else {
+        return resolve_and_cache(gateway, key).await;
+    };
+    let found = result
+        .wait_for(Option::is_some)
+        .await
+        .ok()
+        .and_then(|found| (*found).clone());
+    found.unwrap_or_else(|| {
+        Err(HttpError::new(
+            StatusCode::BAD_GATEWAY,
+            "Pkarr lookup stopped",
+        ))
+    })
+}
+
+/// Returns the running lookup of `key`, or starts one in the background.
+///
+/// Returns `None` while [`MAX_LOOKUPS`] run, and after [`Gateway::shutdown`].
+fn join_or_start_lookup(
+    gateway: &Gateway,
+    key: [u8; 32],
+) -> Option<watch::Receiver<Option<Result<MutableItem, HttpError>>>> {
+    let mut lookups = gateway.0.lookups.lock().expect("poisoned");
+    if let Some(running) = lookups.get(&key)
+        && !running.is_done()
+    {
+        debug!(key = %z32::encode(&key), "joining the running Pkarr lookup");
+        return Some(running.result.clone());
+    }
+    if gateway.0.is_shut_down.load(Ordering::Relaxed) {
+        return None;
+    }
+    lookups.retain(|_, lookup| !lookup.is_done());
+    // Each distinct key a page asks for would otherwise leave a lookup
+    // running for up to a minute.
+    if lookups.len() >= MAX_LOOKUPS {
+        debug!(key = %z32::encode(&key), "too many Pkarr lookups in the background");
+        return None;
+    }
+    let (sender, receiver) = watch::channel(None);
+    let task = n0_future::task::spawn({
+        let gateway = gateway.clone();
+        async move {
+            let result = resolve_and_cache(&gateway, key).await;
+            sender.send_replace(Some(result));
+        }
+    });
+    lookups.insert(
+        key,
+        BackgroundLookup {
+            result: receiver.clone(),
+            task: AbortOnDropHandle::new(task),
+        },
+    );
+    Some(receiver)
+}
+
+/// Looks `key` up with its retries, and caches the record for its TTL.
+async fn resolve_and_cache(gateway: &Gateway, key: [u8; 32]) -> Result<MutableItem, HttpError> {
+    let started = Instant::now();
+    let item = tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
+        .await
+        .map_err(|_| {
+            warn_every!(
+                WARN_INTERVAL,
+                key = %z32::encode(&key),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Pkarr lookup timed out"
+            );
+            HttpError::transient(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Pkarr lookup timed out",
+                RETRY_SOON,
+            )
+        })??;
+    if let Ok(packet) = Packet::parse(item.value()) {
+        gateway.0.pkarr.lock().expect("poisoned").insert(
+            key,
+            item.clone(),
+            &packet,
+            Instant::now(),
+        );
+    }
+    Ok(item)
 }
 
 /// Returns the hash when a target names content, as `<z32>.blake3.net`.
@@ -394,7 +490,17 @@ fn authority(svcb: &SVCB<'_>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use iroh::{Endpoint, endpoint::presets};
+    use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, UdpClient};
     use simple_dns::{ResourceRecord, rdata::HTTPS};
+
+    async fn setup_gateway() -> (Gateway, Endpoint) {
+        let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
+        let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
+        let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
+        (gateway, endpoint)
+    }
 
     fn signed_packet(ttl: u32) -> (n0_mainline::MutableItem, Vec<u8>) {
         signed_packet_with_sequence(ttl, 1)
@@ -512,6 +618,34 @@ mod tests {
         .await;
         assert!(matches!(result, Ok(Outcome::NotConnected)));
         assert_eq!(starts, [0, 1, 3]);
+    }
+
+    #[tokio::test]
+    async fn requests_for_a_key_share_its_lookup_up_to_a_limit() {
+        let (gateway, endpoint) = setup_gateway().await;
+        // The lookups cannot end before the test awaits.
+        let first = join_or_start_lookup(&gateway, [0; 32]).unwrap();
+        let again = join_or_start_lookup(&gateway, [0; 32]).unwrap();
+        assert!(first.same_channel(&again));
+        for index in 1..MAX_LOOKUPS {
+            let key = [u8::try_from(index).unwrap(); 32];
+            assert!(join_or_start_lookup(&gateway, key).is_some());
+        }
+        assert!(join_or_start_lookup(&gateway, [u8::MAX; 32]).is_none());
+        assert!(join_or_start_lookup(&gateway, [0; 32]).is_some());
+        assert_eq!(gateway.0.lookups.lock().unwrap().len(), MAX_LOOKUPS);
+        endpoint.close().await;
+    }
+
+    #[tokio::test]
+    async fn shutdown_stops_the_lookups_in_the_background() {
+        let (gateway, endpoint) = setup_gateway().await;
+        let mut result = join_or_start_lookup(&gateway, [0; 32]).unwrap();
+        gateway.shutdown().await;
+        assert!(gateway.0.lookups.lock().unwrap().is_empty());
+        assert!(result.wait_for(Option::is_some).await.is_err());
+        assert!(join_or_start_lookup(&gateway, [1; 32]).is_none());
+        endpoint.close().await;
     }
 
     #[test]

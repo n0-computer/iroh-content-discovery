@@ -185,6 +185,10 @@ in memory by public key (up to 1024 entries), for the minimum answer TTL capped 
 cached. Paths and queries are applied separately on each request. Cache misses
 perform a DHT lookup with a 60-second timeout. The first response can be an older
 signed version. This favors latency over a search for the newest version.
+Requests for the same key share one lookup. It goes on in the background after
+the request ends, so a later request finds its result in the cache. At most 64
+lookups run in the background. A request beyond that looks up on its own.
+`Gateway::shutdown` stops the lookups in the background.
 
 An empty lookup can mean two things. Either no node has a packet for the
 key, or no node answered at all. The second case happens when outbound UDP is

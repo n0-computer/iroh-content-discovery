@@ -157,6 +157,9 @@ struct Inner {
     cache: Mutex<LruCache<Hash, Source>>,
     collections: Mutex<LruCache<Hash, CollectionSource>>,
     sizes: Mutex<LruCache<Hash, u64>>,
+    lookups: Mutex<pkarr_redirect::Lookups>,
+    /// Whether [`Gateway::shutdown`] ran. No lookup starts in the background after it.
+    is_shut_down: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -187,7 +190,21 @@ impl Gateway {
             cache: Mutex::new(LruCache::new(SOURCE_SLOTS)),
             collections: Mutex::new(LruCache::new(SOURCE_SLOTS)),
             sizes: Mutex::new(LruCache::new(SIZE_SLOTS)),
+            lookups: Mutex::default(),
+            is_shut_down: AtomicBool::new(false),
         }))
+    }
+
+    /// Stops the Pkarr lookups in the background, and waits until they end.
+    ///
+    /// No lookup starts in the background afterwards. A running lookup keeps
+    /// the gateway in use for up to a minute, also after the app drops it.
+    pub async fn shutdown(&self) {
+        self.0.is_shut_down.store(true, Ordering::Relaxed);
+        let lookups = std::mem::take(&mut *self.0.lookups.lock().expect("poisoned"));
+        for lookup in lookups.into_values() {
+            lookup.stop().await;
+        }
     }
 
     /// Returns the routes for blobs and paths inside collections, plus CORS preflight.
