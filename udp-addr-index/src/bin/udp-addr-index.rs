@@ -2,7 +2,7 @@
 
 use n0_mainline::{Dht, Mode};
 use std::time::Instant;
-use std::{net::SocketAddr, sync::Arc};
+use std::{net::SocketAddr, num::NonZeroUsize, sync::Arc};
 
 use clap::Parser;
 use data_encoding::HEXLOWER_PERMISSIVE;
@@ -27,6 +27,12 @@ struct Cli {
     /// Maximum number of live entries.
     #[arg(long, default_value_t = 2_000_000)]
     max_entries: usize,
+    /// Maximum number of live entries per publishing IPv4 address.
+    ///
+    /// Hosts behind one NAT share it. At the limit, a new socket displaces
+    /// that address's entry nearest to expiry.
+    #[arg(long, default_value = "16")]
+    max_entries_per_ip: NonZeroUsize,
     /// How long an accepted value remains live, in seconds.
     #[arg(long, default_value_t = 3600)]
     value_ttl_secs: u64,
@@ -53,6 +59,7 @@ async fn main() -> Result<()> {
     let server = Server::new(Limits {
         max_value_len: cli.max_value_len,
         max_entries: cli.max_entries,
+        max_entries_per_ip: cli.max_entries_per_ip.get(),
         value_ttl_secs: cli.value_ttl_secs,
         token_bucket_secs: cli.token_bucket_secs,
         ..Limits::default()

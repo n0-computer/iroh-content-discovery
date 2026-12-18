@@ -13,7 +13,7 @@ use crate::Limits;
 pub enum PutError {
     /// The opaque value exceeds the server's configured limit.
     TooLarge,
-    /// The server reached its entry limit, or the address reached its own.
+    /// The server reached its entry limit and holds nothing it can evict.
     Full,
 }
 
@@ -21,7 +21,7 @@ impl std::fmt::Display for PutError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::TooLarge => write!(f, "value is too large"),
-            Self::Full => write!(f, "address index is full or the quota is used up"),
+            Self::Full => write!(f, "address index is full"),
         }
     }
 }
@@ -39,11 +39,11 @@ struct Entry {
 pub struct Store {
     entries: HashMap<SocketAddrV4, Entry>,
     expirations: BTreeSet<(u64, SocketAddrV4)>,
-    /// Entries held per address.
+    /// Ports with an entry, per address.
     ///
-    /// Counting them stops one host from claiming the whole store by publishing
+    /// Capping them stops one host from claiming the whole store by publishing
     /// from many source ports.
-    per_ip: HashMap<Ipv4Addr, usize>,
+    per_ip: HashMap<Ipv4Addr, Vec<u16>>,
 }
 
 impl Store {
@@ -76,16 +76,27 @@ impl Store {
         }
         let fresh = !self.entries.contains_key(&addr);
         if fresh {
-            if self.per_ip.get(addr.ip()).copied().unwrap_or(0) >= limits.max_entries_per_ip {
-                return Err(PutError::Full);
+            // A refusal would lock out a restarted publisher for a whole TTL.
+            // A minimum age would let a neighbor that keeps refreshing its own
+            // entries lock out the other hosts on this address for good.
+            if let Some(held) = self.per_ip.get(addr.ip())
+                && held.len() >= limits.max_entries_per_ip
+                && let Some((_, port)) = held
+                    .iter()
+                    .filter_map(|&port| {
+                        let entry = self.entries.get(&SocketAddrV4::new(*addr.ip(), port))?;
+                        Some((entry.expires_at, port))
+                    })
+                    .min()
+            {
+                self.remove_entry(SocketAddrV4::new(*addr.ip(), port));
             }
             // Evicting the entry nearest to expiry keeps the store useful under
             // pressure, where refusing new publishers would freeze it for a TTL.
             if self.entries.len() >= limits.max_entries {
-                let Some(&(expires_at, oldest)) = self.expirations.first() else {
+                let Some(&(_, oldest)) = self.expirations.first() else {
                     return Err(PutError::Full);
                 };
-                self.expirations.remove(&(expires_at, oldest));
                 self.remove_entry(oldest);
             }
         }
@@ -94,7 +105,7 @@ impl Store {
             Some(previous) => {
                 self.expirations.remove(&(previous.expires_at, addr));
             }
-            None => *self.per_ip.entry(*addr.ip()).or_default() += 1,
+            None => self.per_ip.entry(*addr.ip()).or_default().push(addr.port()),
         }
         self.expirations.insert((expires_at, addr));
         Ok(())
@@ -117,13 +128,15 @@ impl Store {
         }
     }
 
-    /// Drops one entry and its per-address count.
+    /// Drops one entry with its expiry and its place in the per-address quota.
     fn remove_entry(&mut self, addr: SocketAddrV4) {
-        if self.entries.remove(&addr).is_some()
-            && let Some(count) = self.per_ip.get_mut(addr.ip())
-        {
-            *count -= 1;
-            if *count == 0 {
+        let Some(entry) = self.entries.remove(&addr) else {
+            return;
+        };
+        self.expirations.remove(&(entry.expires_at, addr));
+        if let Some(held) = self.per_ip.get_mut(addr.ip()) {
+            held.retain(|&port| port != addr.port());
+            if held.is_empty() {
                 self.per_ip.remove(addr.ip());
             }
         }
@@ -193,14 +206,83 @@ mod tests {
         let two = "203.0.113.9:2".parse().unwrap();
         let other_host = "203.0.113.10:1".parse().unwrap();
         store.put(one, vec![0], 0, &limits).unwrap();
-        assert_eq!(store.put(two, vec![0], 0, &limits), Err(PutError::Full));
         // Refreshing an address it already holds stays within the quota.
         store.put(one, vec![1], 1, &limits).unwrap();
+        assert_eq!(store.get(one, 1), Some(vec![1]));
         // Another host has its own quota.
         store.put(other_host, vec![0], 1, &limits).unwrap();
+        // A new socket of a host at its quota displaces that host's entry
+        // nearest to expiry, never another host's.
+        store.put(two, vec![2], 2, &limits).unwrap();
+        assert_eq!(store.get(one, 2), None);
+        assert_eq!(store.get(two, 2), Some(vec![2]));
+        assert_eq!(store.get(other_host, 2), Some(vec![0]));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.expirations.len(), 2);
+        assert_eq!(store.per_ip.values().map(Vec::len).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn a_host_at_its_quota_in_a_full_store_displaces_its_own_entry() {
+        let limits = Limits {
+            max_entries: 2,
+            max_entries_per_ip: 1,
+            ..Limits::for_tests()
+        };
+        let mut store = Store::new();
+        let other_host = "203.0.113.10:1".parse().unwrap();
+        let one = "203.0.113.9:1".parse().unwrap();
+        let two = "203.0.113.9:2".parse().unwrap();
+        store.put(other_host, vec![0], 0, &limits).unwrap();
+        store.put(one, vec![1], 1, &limits).unwrap();
+        store.put(two, vec![2], 2, &limits).unwrap();
+        assert_eq!(store.get(other_host, 2), Some(vec![0]));
+        assert_eq!(store.get(one, 2), None);
+        assert_eq!(store.get(two, 2), Some(vec![2]));
+        assert_eq!(store.len(), 2);
+        assert_eq!(store.expirations.len(), 2);
+        assert_eq!(store.per_ip.values().map(Vec::len).sum::<usize>(), 2);
+    }
+
+    #[test]
+    fn a_quota_of_zero_counts_as_one() {
+        let limits = Limits {
+            max_entries_per_ip: 0,
+            ..Limits::for_tests()
+        };
+        let mut store = Store::new();
+        let one = "203.0.113.9:1".parse().unwrap();
+        let two = "203.0.113.9:2".parse().unwrap();
+        store.put(one, vec![1], 0, &limits).unwrap();
+        store.put(two, vec![2], 1, &limits).unwrap();
+        assert_eq!(store.get(one, 1), None);
+        assert_eq!(store.get(two, 1), Some(vec![2]));
+        assert_eq!(store.len(), 1);
+    }
+
+    #[test]
+    fn a_host_at_its_quota_keeps_its_freshest_entries() {
+        let limits = Limits {
+            max_entries_per_ip: 2,
+            value_ttl_secs: 10,
+            ..Limits::for_tests()
+        };
+        let mut store = Store::new();
+        let [a, b, c]: [SocketAddrV4; 3] =
+            ["203.0.113.9:1", "203.0.113.9:2", "203.0.113.9:3"].map(|s| s.parse().unwrap());
+        store.put(a, vec![0], 0, &limits).unwrap();
+        store.put(b, vec![0], 1, &limits).unwrap();
+        // `a` is refreshed, so `b` is now nearest to expiry.
+        store.put(a, vec![1], 2, &limits).unwrap();
+        store.put(c, vec![0], 3, &limits).unwrap();
+        assert_eq!(store.get(a, 3), Some(vec![1]));
+        assert_eq!(store.get(b, 3), None);
+        assert_eq!(store.get(c, 3), Some(vec![0]));
+        assert_eq!(store.per_ip.values().map(Vec::len).sum::<usize>(), 2);
         // Expiry returns the quota.
         store.gc(u64::MAX);
-        store.put(two, vec![0], 0, &limits).unwrap();
+        assert!(store.is_empty());
+        assert!(store.per_ip.is_empty());
     }
 
     #[test]
