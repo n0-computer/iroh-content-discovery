@@ -29,7 +29,7 @@ const PAGE_CSS: &str = include_str!("page.css");
 const CSP: HeaderValue = HeaderValue::from_static(concat!(
     "default-src 'none'; ",
     "style-src 'sha256-H4N46e//IezAZPrc8c1GWgxHrwyGyPuy/I7NjqvRA/Q='; ",
-    "script-src 'sha256-d9Nk3Gq6502Vva9FYetY+5ShNnqpQsJ98G2ucTiDoQM='",
+    "script-src 'sha256-V9fIvFas0BVvA6K4lMagen2fZMoGnHluJyvF/HbR6Pk='",
 ));
 
 /// Reloads the page with backoff, starting at the delay in `data-retry`.
@@ -66,7 +66,9 @@ const RELOAD_SCRIPT: &str = r#"
     left -= 1;
     if (left > 0) return show();
     clearInterval(timer);
-    status.textContent = "Trying again now.";
+    status.textContent = new URLSearchParams(location.search).has("download")
+      ? "Trying again. If the download starts, you can close this page."
+      : "Trying again now.";
     location.reload();
   }, 1000);
 })();
