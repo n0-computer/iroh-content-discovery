@@ -8,7 +8,7 @@ use iroh_link_gateway::Gateway;
 use iroh_mainline_endpoint_discovery::{
     AddrIndex, BLAKE3_DOMAIN, Resolver, UdpClient, infohash_from_blake3,
 };
-use n0_mainline::{Dht, MutableItem, SigningKey};
+use n0_mainline::{Dht, Id, MutableItem, SigningKey};
 use reqwest::{Client, StatusCode};
 use simple_dns::{
     CLASS, Packet, ResourceRecord,
@@ -409,7 +409,19 @@ async fn a_node_whose_peers_left_says_so() {
         .build()
         .unwrap();
     assert!(dht.bootstrapped().await.unwrap());
+    // Dropped nodes stop on their next turn, and may answer one more request
+    // before that. Wait until none answers.
     drop(network);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let answered = dht.get_closest_nodes(Id::random()).await.unwrap();
+            if answered.is_empty() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the dropped nodes kept answering");
     assert!(dht.info().await.unwrap().routing_table_size() > 0);
     let (gateway, endpoint) = gateway_on(dht).await;
     let (base, task) = serve(gateway);
