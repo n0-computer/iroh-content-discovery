@@ -464,50 +464,52 @@ mod tests {
         assert!(newest_verified(&mut stream, &[1; 32]).await.is_none());
     }
 
-    /// Runs [`retry`] over `outcomes`, one per lookup, in paused time.
+    /// Runs [`retry`] over `outcomes`, one per lookup, and returns when each lookup started.
     async fn retry_over(
         outcomes: Vec<Outcome<MutableItem>>,
-    ) -> (Result<Outcome<MutableItem>, HttpError>, usize) {
+    ) -> (Result<Outcome<MutableItem>, HttpError>, Vec<u64>) {
+        let started = tokio::time::Instant::now();
         let mut outcomes = outcomes.into_iter();
-        let mut lookups = 0;
+        let mut starts = Vec::new();
         let result = retry(|| {
-            lookups += 1;
+            starts.push(started.elapsed().as_secs());
             let outcome = outcomes.next().expect("no more lookups than outcomes");
             async move { Ok(outcome) }
         })
         .await;
-        (result, lookups)
+        (result, starts)
     }
 
     #[tokio::test(start_paused = true)]
     async fn a_packet_published_after_the_first_lookup_is_found() {
         let (item, _) = signed_packet(300);
-        let (result, lookups) = retry_over(vec![Outcome::NotFound, Outcome::Found(item)]).await;
+        let (result, starts) = retry_over(vec![Outcome::NotFound, Outcome::Found(item)]).await;
         assert!(matches!(result, Ok(Outcome::Found(_))));
-        assert_eq!(lookups, 2);
+        assert_eq!(starts, [0, 1]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn lookups_that_nodes_answer_end_as_no_packet() {
-        let (result, lookups) = retry_over(vec![
+        let (result, starts) = retry_over(vec![
             Outcome::NotConnected,
             Outcome::NotFound,
             Outcome::NotConnected,
         ])
         .await;
         assert!(matches!(result, Ok(Outcome::NotFound)));
-        assert_eq!(lookups, 3);
+        assert_eq!(starts, [0, 1, 3]);
     }
 
     #[tokio::test(start_paused = true)]
     async fn lookups_that_no_node_answers_are_not_connected() {
-        let (result, _) = retry_over(vec![
+        let (result, starts) = retry_over(vec![
             Outcome::NotConnected,
             Outcome::NotConnected,
             Outcome::NotConnected,
         ])
         .await;
         assert!(matches!(result, Ok(Outcome::NotConnected)));
+        assert_eq!(starts, [0, 1, 3]);
     }
 
     #[test]

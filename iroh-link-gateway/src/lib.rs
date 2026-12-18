@@ -1953,6 +1953,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_remembered_timeout_is_a_gateway_timeout() {
+        use iroh::endpoint::presets;
+        use iroh_mainline_endpoint_discovery::{AddrIndex, UdpClient};
+        use n0_mainline::Dht;
+        use provider_cache::Miss;
+
+        let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
+        let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
+        let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
+        let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
+        let hash = Hash::new(b"content");
+        gateway.0.providers.record_missing(hash, Miss::TimedOut);
+        let error = gateway.connection(hash).await.unwrap_err();
+        assert_eq!(error.status, StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(error.retry, Some(error_page::RETRY_SOON));
+        endpoint.close().await;
+    }
+
+    #[tokio::test]
     async fn collection_limits_cover_root_and_names() {
         use iroh::{endpoint::presets, protocol::Router};
         use iroh_blobs::{BlobsProtocol, store::mem::MemStore};
