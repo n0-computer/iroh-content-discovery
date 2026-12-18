@@ -175,9 +175,9 @@ own URL. Any other target redirects to `https://<target>/path?query`.
 Paths and queries retain their original percent encoding; the bare key uses `/`.
 Service-mode port parameters are supported. Targets must be conventional DNS
 hostnames; root targets, bare public keys, and records requiring mandatory SVCB
-parameters or no-default-alpn are not supported. Neither are IP addresses and
-local names, such as `printer.local`. A/AAAA records alone do not define a
-redirect target.
+parameters or no-default-alpn are not supported. IP addresses and local names,
+such as `printer.local`, are not supported either. A/AAAA records alone do not
+define a redirect target.
 
 Responses use `307 Temporary Redirect` and `Cache-Control: no-store`, so a new
 signed record can change the destination. The gateway caches successful signed packets
