@@ -372,7 +372,7 @@ impl State {
     }
 }
 
-/// Returns the target host that names the content `hash`.
+/// Returns the target host naming the content `hash`.
 fn blake3_target(hash: &[u8; 32]) -> String {
     format!("{}.{BLAKE3_DOMAIN}", z32::encode(hash))
 }
@@ -382,7 +382,7 @@ fn is_https_named(answer: &ResourceRecord<'_>, name: &str) -> bool {
     matches!(answer.rdata, RData::HTTPS(_)) && answer.name.to_string().eq_ignore_ascii_case(name)
 }
 
-/// Encodes `packet`, which must fit the BEP44 size limit.
+/// Encodes `packet`, and fails if it exceeds the BEP44 size limit.
 fn encode(packet: &Packet<'_>) -> Result<Vec<u8>> {
     let bytes = packet.build_bytes_vec_compressed().anyerr()?;
     n0_error::ensure_any!(

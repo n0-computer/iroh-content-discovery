@@ -127,7 +127,7 @@ impl FromStr for AppName {
     type Err = InvalidAppName;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        // No `--`: it would make labels such as `xn--...`, which IDNA reserves.
+        // IDNA reserves labels with `--`, such as `xn--...`, so an app name has none.
         let is_valid = (1..=MAX_APP_NAME_LEN).contains(&value.len())
             && value.split('-').all(|group| {
                 !group.is_empty()
