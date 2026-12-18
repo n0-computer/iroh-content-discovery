@@ -602,6 +602,7 @@ async fn a_root_without_its_name_list_is_not_cached_as_bytes() {
         let gateway = Gateway::with_cache(provider.client().await, None, cache.clone());
         let base = serve(gateway).await;
         let encoded = z32::encode(root.as_bytes());
+        let started = Instant::now();
         let res = client()
             .get(format!("{base}/blake3/{encoded}"))
             .send()
@@ -609,6 +610,7 @@ async fn a_root_without_its_name_list_is_not_cached_as_bytes() {
             .unwrap();
         assert_eq!(res.status(), StatusCode::OK);
         assert_eq!(res.headers()[header::CACHE_CONTROL], "public, no-cache");
+        assert!(started.elapsed() < Duration::from_secs(2));
         let url = format!("{base}/blake3/{encoded}/?{}", provider.hint());
         assert_eq!(get(&url).await.as_ref(), b"<p>page</p>");
         close(&cache).await;
