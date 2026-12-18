@@ -525,10 +525,9 @@ impl Gateway {
             return Ok(source);
         }
         debug!(%hash, "reading collection");
-        let collection = read_collection(&connection, hash).await.map_err(|error| {
-            debug!(%hash, ?error, "read collection failed");
-            HttpError::new(StatusCode::UNPROCESSABLE_ENTITY, "not a collection")
-        })?;
+        let collection = read_collection(&connection, hash)
+            .await
+            .map_err(|error| collection_read_failed(&connection, hash, error))?;
         debug!(%hash, entries = collection.iter().count(), "collection ready");
         let source = CollectionSource {
             connection,
@@ -1612,6 +1611,22 @@ async fn start(
     Ok(result)
 }
 
+/// Returns the failure for a read of the collection `hash` that failed with `error`.
+///
+/// A closed connection says nothing about the blob, so that failure passes
+/// by itself. Any other failure means the blob is no collection.
+fn collection_read_failed(
+    connection: &Connection,
+    hash: Hash,
+    error: n0_error::AnyError,
+) -> HttpError {
+    if connection.close_reason().is_some() {
+        return HttpError::upstream(error);
+    }
+    debug!(%hash, ?error, "read collection failed");
+    HttpError::new(StatusCode::UNPROCESSABLE_ENTITY, "not a collection")
+}
+
 async fn read_collection(connection: &Connection, hash: Hash) -> n0_error::Result<Collection> {
     let request = GetRequest::new(
         hash,
@@ -1971,6 +1986,16 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("byte limit"), "{error:#}");
+            let failure = collection_read_failed(&connection, oversized_root.hash, error);
+            assert_eq!(failure.status, StatusCode::UNPROCESSABLE_ENTITY);
+            assert_eq!(failure.retry, None);
+
+            // A read that fails because the connection closed is retried.
+            connection.close(0u32.into(), b"gone");
+            let error = read_collection(&connection, tag.hash).await.unwrap_err();
+            let failure = collection_read_failed(&connection, tag.hash, error);
+            assert_eq!(failure.status, StatusCode::BAD_GATEWAY);
+            assert_eq!(failure.retry, Some(error_page::RETRY_SOON));
 
             client.close().await;
             router.shutdown().await.unwrap();
