@@ -4,9 +4,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
 use iroh_blobs::{BlobsProtocol, format::collection::Collection, store::mem::MemStore};
-use iroh_link_gateway::Gateway;
+use iroh_link_gateway::{Gateway, PkarrRelays};
 use iroh_mainline_endpoint_discovery::{
-    AddrIndex, BLAKE3_DOMAIN, Resolver, UdpClient, infohash_from_blake3,
+    AddrIndex, BLAKE3_DOMAIN, Resolver, UdpClient, encode_signed_packet, infohash_from_blake3,
 };
 use n0_mainline::{Dht, Id, MutableItem, SigningKey};
 use reqwest::{Client, StatusCode};
@@ -14,6 +14,7 @@ use simple_dns::{
     CLASS, Packet, ResourceRecord,
     rdata::{HTTPS, RData, SVCB},
 };
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use udp_addr_index::{Limits, Server};
 
 mod common;
@@ -416,6 +417,116 @@ async fn a_node_whose_peers_left_says_so() {
     let (base, task) = serve(gateway);
     assert_not_connected(get_key(&base, &[42; 32]).await).await;
     assert_not_connected(get_hash(&base, &[42; 32]).await).await;
+    task.abort();
+    endpoint.close().await;
+}
+
+/// Serves `body` as the answer to every request, as a Pkarr relay does.
+async fn relay(body: Vec<u8>) -> String {
+    relay_with("200 OK", body).await
+}
+
+/// Serves `body` with `status` as the answer to every request.
+async fn relay_with(status: &'static str, body: Vec<u8>) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            let _ = socket.read(&mut request).await.unwrap();
+            let head = format!(
+                "HTTP/1.1 {status}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                body.len()
+            );
+            socket.write_all(head.as_bytes()).await.unwrap();
+            socket.write_all(&body).await.unwrap();
+        }
+    });
+    format!("http://{addr}")
+}
+
+/// A relay answers for a key that Mainline cannot find.
+#[tokio::test]
+async fn a_relay_answers_when_mainline_cannot() {
+    let key = SigningKey::from_bytes(&[44; 32]);
+    // A relay answers without the leading key.
+    let answer = encode_signed_packet(&record(&key, "example.com", 1)).unwrap()[32..].to_vec();
+    let relays = PkarrRelays::new([relay(answer).await]).unwrap();
+    let lonely = Dht::builder().no_bootstrap().port(0).build().unwrap();
+    let (gateway, endpoint) = gateway_on(lonely).await;
+    gateway.set_pkarr_relays(Some(relays));
+    let (base, task) = serve(gateway);
+    let response = get_key(&base, key.verifying_key().as_bytes()).await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.headers()["location"], "https://example.com/");
+    task.abort();
+    endpoint.close().await;
+}
+
+/// Returns a record of `key` that points at `target`, with `sequence`.
+fn record(key: &SigningKey, target: &str, sequence: i64) -> MutableItem {
+    let name = z32::encode(key.verifying_key().as_bytes());
+    let mut packet = Packet::new_reply(0);
+    packet.answers.push(ResourceRecord::new(
+        name.as_str().try_into().unwrap(),
+        CLASS::IN,
+        0,
+        RData::HTTPS(HTTPS(SVCB::new(0, target.try_into().unwrap()))),
+    ));
+    MutableItem::new(
+        key,
+        &packet.build_bytes_vec_compressed().unwrap(),
+        sequence,
+        None,
+    )
+}
+
+/// A relay that holds an older packet does not roll a name back.
+#[tokio::test]
+async fn a_newer_mainline_packet_beats_an_older_relay_packet() {
+    let network = n0_mainline::Testnet::new(3).await.unwrap();
+    let node = || {
+        Dht::builder()
+            .bootstrap(&network.bootstrap)
+            .port(0)
+            .build()
+            .unwrap()
+    };
+    let key = SigningKey::from_bytes(&[45; 32]);
+    let publisher = node();
+    publisher
+        .put_mutable(record(&key, "new.example", 2), None)
+        .await
+        .unwrap();
+    // A relay answers without the leading key.
+    let old = encode_signed_packet(&record(&key, "old.example", 1)).unwrap()[32..].to_vec();
+    let relays = PkarrRelays::new([relay(old).await]).unwrap();
+    let dht = node();
+    assert!(dht.bootstrapped().await.unwrap());
+    let (gateway, endpoint) = gateway_on(dht).await;
+    gateway.set_pkarr_relays(Some(relays));
+    let (base, task) = serve(gateway);
+    let response = get_key(&base, key.verifying_key().as_bytes()).await;
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(response.headers()["location"], "https://new.example/");
+    task.abort();
+    endpoint.close().await;
+}
+
+/// A key that a relay does not have is not found, even when Mainline is out of reach.
+///
+/// The key may be mistyped, so the answer carries no `Retry-After`.
+#[tokio::test]
+async fn a_relay_without_the_packet_means_not_found() {
+    let relays = PkarrRelays::new([relay_with("404 Not Found", Vec::new()).await]).unwrap();
+    let lonely = Dht::builder().no_bootstrap().port(0).build().unwrap();
+    let (gateway, endpoint) = gateway_on(lonely).await;
+    gateway.set_pkarr_relays(Some(relays));
+    let (base, task) = serve(gateway);
+    let response = get_key(&base, &[46; 32]).await;
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert!(response.headers().get("retry-after").is_none());
     task.abort();
     endpoint.close().await;
 }
