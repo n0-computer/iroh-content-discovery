@@ -8,7 +8,7 @@ use iroh_link_gateway::{Gateway, PkarrRelays};
 use iroh_mainline_endpoint_discovery::{
     AddrIndex, BLAKE3_DOMAIN, Resolver, UdpClient, encode_signed_packet, infohash_from_blake3,
 };
-use n0_mainline::{Dht, Id, MutableItem, SigningKey};
+use n0_mainline::{Dht, Id, Mode, MutableItem, SigningKey};
 use reqwest::{Client, StatusCode};
 use simple_dns::{
     CLASS, Packet, ResourceRecord,
@@ -392,9 +392,26 @@ async fn a_node_without_peers_says_so() {
 
 #[tokio::test]
 async fn a_node_whose_peers_left_says_so() {
-    let network = n0_mainline::Testnet::new(3).await.unwrap();
+    // Testnet binds port 6881 when it is free. Once this network is gone,
+    // another test's node could take that port and answer.
+    let node = |bootstrap: &[String]| {
+        Dht::builder()
+            .mode(Mode::Server)
+            .bootstrap(bootstrap)
+            .port(0)
+            .build()
+            .unwrap()
+    };
+    let first = node(&[]);
+    let port = first.info().await.unwrap().local_addr().port();
+    let bootstrap = [format!("127.0.0.1:{port}")];
+    let network = [first, node(&bootstrap), node(&bootstrap)];
+    // The first node has no one to bootstrap from, so only wait, as Testnet does.
+    for peer in &network {
+        peer.bootstrapped().await.unwrap();
+    }
     let dht = Dht::builder()
-        .bootstrap(&network.bootstrap)
+        .bootstrap(&bootstrap)
         .port(0)
         .build()
         .unwrap();
