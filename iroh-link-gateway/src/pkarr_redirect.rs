@@ -63,28 +63,31 @@ const MAX_LOOKUPS: usize = 64;
 /// Verified packets kept between requests for the same key.
 const PACKET_SLOTS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 
-/// Earlier contents kept per key, besides the current one.
-const PREVIOUS_TARGETS: usize = 3;
+/// Previous contents kept per key, besides the current one.
+const MAX_PREVIOUS_CONTENTS: usize = 3;
 
-/// How long after a fetch of an earlier content starts it may start again.
+/// How long after a fetch of a previous content starts it may start again.
 ///
 /// Content that no provider has then costs one lookup per interval.
 const PREVIOUS_RETRY: Duration = Duration::from_secs(120);
 
-/// Earlier contents whose last fetch is remembered.
+/// Previous contents whose last fetch is remembered.
 const FETCH_SLOTS: NonZeroUsize = NonZeroUsize::new(64).expect("nonzero");
 
-/// Marks a response served from content the key named before.
+/// Marks a response served from a previous content.
 const VERSION_HEADER: HeaderName = HeaderName::from_static("iroh-link-version");
+
+/// `Sec-Fetch-Dest` values of the requests served from previous contents.
+const SUBRESOURCES: [&str; 5] = ["script", "style", "font", "image", "worker"];
 
 pub(crate) struct Cache {
     packets: LruCache<[u8; 32], (Instant, MutableItem)>,
-    /// Content served for each key, most recently served first.
+    /// Contents served for each key, latest first.
     ///
-    /// The order is that of requests, not of sequence numbers: a stored
-    /// record can serve older content after a newer one.
+    /// A stored record can serve older content after a newer one, so the order
+    /// can differ from that of the sequence numbers.
     served: LruCache<[u8; 32], Vec<Hash>>,
-    /// Background fetches of earlier contents, with the time each started and its cache group.
+    /// Background fetches of previous contents, with the time each started and its cache group.
     fetches: LruCache<Hash, (Instant, String, AbortOnDropHandle<()>)>,
 }
 
@@ -99,7 +102,7 @@ impl Default for Cache {
 }
 
 impl Cache {
-    /// Forgets the record of `key`, the content it served, and the fetches into its cache `group`.
+    /// Forgets the record of `key` and the contents it served, and stops the fetches into `group`.
     #[cfg(feature = "cache")]
     pub(crate) fn remove(&mut self, key: &[u8; 32], group: &str) {
         self.packets.pop(key);
@@ -131,12 +134,12 @@ impl Cache {
         let served = self.served.get_or_insert_mut(key, Vec::new);
         served.retain(|served| *served != hash);
         served.insert(0, hash);
-        served.truncate(PREVIOUS_TARGETS + 1);
+        served.truncate(MAX_PREVIOUS_CONTENTS + 1);
         served.iter().skip(1).copied().collect()
     }
 
     /// Returns the contents `key` served before its current one, latest first.
-    pub(crate) fn earlier_contents(&self, key: &[u8; 32]) -> Vec<Hash> {
+    pub(crate) fn previous_contents(&self, key: &[u8; 32]) -> Vec<Hash> {
         self.served
             .peek(key)
             .map(|served| served.iter().skip(1).copied().collect())
@@ -281,7 +284,7 @@ pub(crate) async fn redirect(
             Some(response) => Ok(response),
             // A page shown before the name moved may ask for a file only its
             // own version has, such as a lazily loaded chunk with a hashed name.
-            None if !previous.is_empty() && from_own_page(&request.headers) => {
+            None if !previous.is_empty() && is_own_subresource(&request.headers) => {
                 serve_previous(&gateway, &root, &previous, &path, &request)
                     .await?
                     .ok_or(PATH_NOT_FOUND)
@@ -305,26 +308,25 @@ pub(crate) async fn redirect(
         .into_response())
 }
 
-/// Returns whether a page of the key itself asks for one of its files.
+/// Returns whether a page of the key loads the request as a script, style, font, image or worker.
 ///
-/// A navigation or a request from another site does not count, and a request
-/// without fetch metadata does.
-fn from_own_page(headers: &HeaderMap) -> bool {
-    // Other sites must not read files the key no longer names.
-    let is_navigation = headers
-        .get("sec-fetch-mode")
-        .is_some_and(|mode| mode == "navigate");
-    let is_other_site = headers
+/// A request without fetch metadata does not count.
+fn is_own_subresource(headers: &HeaderMap) -> bool {
+    // Other sites must not read files the key no longer names. A document,
+    // such as a page of the current version, must not get old files.
+    let is_same_origin = headers
         .get("sec-fetch-site")
-        .is_some_and(|site| site != "same-origin");
-    !is_navigation && !is_other_site
+        .is_some_and(|site| site == "same-origin");
+    let is_subresource = headers
+        .get("sec-fetch-dest")
+        .is_some_and(|dest| SUBRESOURCES.iter().any(|known| dest == known));
+    is_same_origin && is_subresource
 }
 
-/// Serves the file at `path` from content the key served before, latest first.
+/// Serves the file at `path` from the latest of the `previous` contents that has it.
 ///
 /// Only collections in memory or the store are asked, so a miss needs no
-/// network. The latest is fetched in the background if it is missing. Only
-/// the collection serving the file records a use.
+/// network. Only the collection serving the file records a use.
 async fn serve_previous(
     gateway: &Gateway,
     root: &Root,
@@ -339,7 +341,9 @@ async fn serve_previous(
             Ok(collection) => collection,
             Err(NoCollection::Raw) => continue,
             Err(_) => {
-                debug!(%hash, "content the key named before is not here");
+                debug!(%hash, "previous content is not here");
+                // The fetch records a use of the root and the name list, so
+                // misses keep the latest previous content in the store.
                 if index == 0 {
                     fetch_previous(gateway, hash, &root.group);
                 }
@@ -356,7 +360,7 @@ async fn serve_previous(
         match collection_entry(gateway, root, hash, collection, &url_path, request).await {
             Ok(None) => continue,
             Ok(Some(mut response)) => {
-                debug!(%hash, path, "serving a file from content the key named before");
+                debug!(%hash, path, "serving a file from a previous content");
                 if let Ok(version) = HeaderValue::from_str(&z32::encode(hash.as_bytes())) {
                     response.headers_mut().insert(VERSION_HEADER, version);
                 }
@@ -369,7 +373,7 @@ async fn serve_previous(
                     status = %error.status,
                     reason = %error.message,
                     elapsed_ms = started.elapsed().as_millis(),
-                    "content the key named before has the file but cannot serve it"
+                    "previous content has the file but cannot serve it"
                 );
                 return Err(error);
             }
@@ -389,15 +393,15 @@ fn fetch_previous(gateway: &Gateway, hash: Hash, group: &str) {
                 tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash, Some(&group))).await;
             let elapsed_ms = started.elapsed().as_millis();
             match fetched {
-                Ok(Ok(_)) => debug!(%hash, elapsed_ms, "fetched content the key named before"),
+                Ok(Ok(_)) => debug!(%hash, elapsed_ms, "fetched a previous content"),
                 Ok(Err(error)) => debug!(
                     %hash,
                     elapsed_ms,
                     reason = %error.message,
-                    "cannot fetch content the key named before"
+                    "cannot fetch a previous content"
                 ),
                 Err(_) => {
-                    debug!(%hash, elapsed_ms, "fetch of content the key named before timed out")
+                    debug!(%hash, elapsed_ms, "fetch of a previous content timed out")
                 }
             }
         }))
@@ -408,11 +412,11 @@ fn fetch_previous(gateway: &Gateway, hash: Hash, group: &str) {
         return;
     }
     if cache.start_fetch(hash, group, Instant::now(), fetch) {
-        debug!(%hash, "fetching content the key named before in the background");
+        debug!(%hash, "fetching a previous content in the background");
     }
 }
 
-/// Stops the fetches of earlier contents, and waits until they have stopped.
+/// Stops the fetches of previous contents, and waits until they have stopped.
 pub(crate) async fn stop_fetches(gateway: &Gateway) {
     let fetches = std::mem::replace(
         &mut gateway.0.pkarr.lock().expect("poisoned").fetches,
@@ -1035,7 +1039,7 @@ mod tests {
     }
 
     #[test]
-    fn previous_targets_are_newest_first_unique_and_bounded() {
+    fn previous_contents_are_latest_first_unique_and_at_most_three() {
         let hash = |n: u8| Hash::from_bytes([n; 32]);
         let key = [1; 32];
         let mut cache = Cache::default();
@@ -1046,14 +1050,14 @@ mod tests {
         assert_eq!(cache.observe(key, hash(3)), [hash(1), hash(2)]);
         assert_eq!(cache.observe(key, hash(4)), [hash(3), hash(1), hash(2)]);
         assert_eq!(cache.observe(key, hash(5)), [hash(4), hash(3), hash(1)]);
-        assert_eq!(cache.earlier_contents(&key), [hash(4), hash(3), hash(1)]);
+        assert_eq!(cache.previous_contents(&key), [hash(4), hash(3), hash(1)]);
         assert_eq!(cache.observe([2; 32], hash(5)), []);
-        assert_eq!(cache.earlier_contents(&[3; 32]), []);
+        assert_eq!(cache.previous_contents(&[3; 32]), []);
     }
 
     #[cfg(feature = "cache")]
     #[tokio::test]
-    async fn remove_forgets_the_content_a_key_served() {
+    async fn remove_forgets_the_contents_of_a_key_and_stops_its_fetches() {
         let hash = |n: u8| Hash::from_bytes([n; 32]);
         let (key, other) = ([1; 32], [2; 32]);
         let now = Instant::now();
@@ -1069,16 +1073,16 @@ mod tests {
         assert!(cache.start_fetch(hash(2), "key", now, task));
         assert!(cache.start_fetch(hash(4), "key", now, task));
         cache.remove(&key, "key");
-        assert_eq!(cache.earlier_contents(&key), []);
+        assert_eq!(cache.previous_contents(&key), []);
         assert_eq!(cache.observe(key, hash(5)), []);
         assert!(cache.start_fetch(hash(2), "key", now, task));
         assert!(cache.start_fetch(hash(4), "other", now, task));
-        assert_eq!(cache.earlier_contents(&other), [hash(4), hash(1)]);
+        assert_eq!(cache.previous_contents(&other), [hash(4), hash(1)]);
         assert!(!cache.start_fetch(hash(1), "other", now, task));
     }
 
     #[tokio::test]
-    async fn an_earlier_content_is_fetched_again_only_after_the_retry_interval() {
+    async fn a_previous_content_is_fetched_again_only_after_the_retry_interval() {
         let hash = Hash::from_bytes([1; 32]);
         let now = Instant::now();
         let mut cache = Cache::default();
@@ -1090,7 +1094,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn shutdown_stops_fetches_of_earlier_contents() {
+    async fn shutdown_stops_fetches_of_previous_contents() {
         let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
         // The gateway has no resolver, so the fetch stays running.
         let gateway = Gateway::build(endpoint.clone(), None, None);
@@ -1105,7 +1109,7 @@ mod tests {
 
     #[cfg(feature = "cache")]
     #[tokio::test]
-    async fn only_the_earlier_content_serving_a_file_records_a_use() {
+    async fn only_the_previous_content_serving_a_file_records_a_use() {
         use crate::local::Local;
         use iroh_blobs::{format::collection::Collection, store::mem::MemStore};
         use iroh_blobs_cache::{BlobCache, CacheConfig};
@@ -1142,7 +1146,7 @@ mod tests {
     }
 
     #[test]
-    fn only_requests_from_the_own_page_fall_back() {
+    fn only_subresources_of_the_own_origin_fall_back() {
         let headers = |pairs: &[(&'static str, &'static str)]| {
             let mut headers = HeaderMap::new();
             for (name, value) in pairs {
@@ -1150,15 +1154,30 @@ mod tests {
             }
             headers
         };
-        assert!(from_own_page(&headers(&[])));
-        assert!(from_own_page(&headers(&[
-            ("sec-fetch-mode", "no-cors"),
-            ("sec-fetch-site", "same-origin"),
-        ])));
-        assert!(!from_own_page(&headers(&[("sec-fetch-mode", "navigate")])));
+        for dest in SUBRESOURCES {
+            assert!(is_own_subresource(&headers(&[
+                ("sec-fetch-dest", dest),
+                ("sec-fetch-site", "same-origin"),
+            ])));
+        }
+        assert!(!is_own_subresource(&headers(&[])));
+        assert!(!is_own_subresource(&headers(&[(
+            "sec-fetch-dest",
+            "script"
+        )])));
+        assert!(!is_own_subresource(&headers(&[(
+            "sec-fetch-site",
+            "same-origin"
+        )])));
+        for dest in ["document", "iframe", "empty"] {
+            assert!(!is_own_subresource(&headers(&[
+                ("sec-fetch-dest", dest),
+                ("sec-fetch-site", "same-origin"),
+            ])));
+        }
         for site in ["same-site", "cross-site", "none"] {
-            assert!(!from_own_page(&headers(&[
-                ("sec-fetch-mode", "cors"),
+            assert!(!is_own_subresource(&headers(&[
+                ("sec-fetch-dest", "script"),
                 ("sec-fetch-site", site),
             ])));
         }

@@ -20,7 +20,7 @@ use simple_dns::{
     rdata::{HTTPS, RData, SVCB},
 };
 
-/// Marks a response served from content the key named before.
+/// Marks a response served from a previous content.
 const VERSION: &str = "iroh-link-version";
 
 /// A Pkarr name served by a gateway, and a provider of its versions.
@@ -121,18 +121,18 @@ impl Name {
         }
     }
 
-    /// Returns a request for `path` under the name, as a page's script sends it.
+    /// Returns a request for `path` under the name, as a page's script tag sends it.
     fn file(&self, path: &str) -> RequestBuilder {
-        self.request(path, Some(("no-cors", "same-origin")))
+        self.request(path, Some(("script", "same-origin")))
     }
 
-    /// Returns a request for `path` with `Sec-Fetch-Mode` and `Sec-Fetch-Site`.
+    /// Returns a request for `path` with `Sec-Fetch-Dest` and `Sec-Fetch-Site`.
     fn request(&self, path: &str, fetch: Option<(&str, &str)>) -> RequestBuilder {
         let name = z32::encode(self.key.verifying_key().as_bytes());
         let request = client().get(format!("{}/pkarr/{name}/{path}", self.base));
         match fetch {
-            Some((mode, site)) => request
-                .header("sec-fetch-mode", mode)
+            Some((dest, site)) => request
+                .header("sec-fetch-dest", dest)
                 .header("sec-fetch-site", site),
             None => request,
         }
@@ -140,7 +140,7 @@ impl Name {
 
     /// Loads the top page of the name, and checks that it is `page`.
     async fn load(&self, page: &str) {
-        let response = self.file("").send().await.unwrap();
+        let response = self.request("", None).send().await.unwrap();
         let status = response.status();
         let text = response.text().await.unwrap();
         assert_eq!((status, text.as_str()), (StatusCode::OK, page));
@@ -229,7 +229,7 @@ async fn a_page_on_the_key_subdomain_gets_files_of_its_own_version() {
         let request = |site: &str| {
             client
                 .get(&url)
-                .header("sec-fetch-mode", "no-cors")
+                .header("sec-fetch-dest", "script")
                 .header("sec-fetch-site", site)
         };
         let response = request("same-origin").send().await.unwrap();
@@ -244,7 +244,7 @@ async fn a_page_on_the_key_subdomain_gets_files_of_its_own_version() {
 }
 
 #[tokio::test]
-async fn navigations_and_other_sites_get_the_current_version_only() {
+async fn other_sites_get_the_current_version_only() {
     within(60, async {
         let name = Name::new().await;
         let one = name
@@ -253,21 +253,38 @@ async fn navigations_and_other_sites_get_the_current_version_only() {
         let two = name.version(&[("index.html", Some("two"))]).await;
         name.serve_and_move(one, two).await;
 
-        for (mode, site) in [
-            ("navigate", "same-origin"),
-            ("cors", "same-site"),
-            ("no-cors", "cross-site"),
-            ("navigate", "none"),
-        ] {
+        for site in ["same-site", "cross-site", "none"] {
             let response = name
-                .request("a.js", Some((mode, site)))
+                .request("a.js", Some(("script", site)))
                 .send()
                 .await
                 .unwrap();
-            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{mode} {site}");
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{site}");
         }
-        // A client without fetch metadata, like curl, gets the fallback.
-        let response = name.request("a.js", None).send().await.unwrap();
+        name.shutdown().await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_document_or_a_request_without_fetch_metadata_gets_the_miss() {
+    within(60, async {
+        let name = Name::new().await;
+        let one = name
+            .version(&[("index.html", Some("one")), ("old.html", Some("old"))])
+            .await;
+        let two = name.version(&[("index.html", Some("two"))]).await;
+        name.serve_and_move(one, two).await;
+
+        for fetch in [
+            None,
+            Some(("document", "same-origin")),
+            Some(("iframe", "same-origin")),
+        ] {
+            let response = name.request("old.html", fetch).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND, "{fetch:?}");
+        }
+        let response = name.file("old.html").send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         name.shutdown().await;
     })
@@ -301,7 +318,7 @@ async fn a_fallback_response_revalidates_with_its_etag() {
 }
 
 #[tokio::test]
-async fn a_directory_of_an_earlier_version_is_no_answer() {
+async fn a_directory_of_a_previous_version_is_no_answer() {
     within(60, async {
         let name = Name::new().await;
         let one = name
@@ -326,7 +343,7 @@ async fn a_directory_of_an_earlier_version_is_no_answer() {
 }
 
 #[tokio::test]
-async fn an_earlier_version_the_gateway_lost_is_fetched_in_the_background() {
+async fn a_previous_version_the_gateway_lost_is_fetched_in_the_background() {
     within(120, async {
         let mut name = Name::new().await;
         let files = [("index.html", Some("one")), ("a.js", Some("a of one"))];
@@ -366,7 +383,7 @@ async fn an_earlier_version_the_gateway_lost_is_fetched_in_the_background() {
 }
 
 #[tokio::test]
-async fn an_earlier_version_that_fails_reports_its_error() {
+async fn a_previous_version_that_fails_reports_its_error() {
     within(120, async {
         let name = Name::new().await;
         let one = name
@@ -408,7 +425,7 @@ async fn a_failing_file_of_the_current_version_does_not_fall_back() {
 
 #[cfg(feature = "cache")]
 #[tokio::test]
-async fn with_a_store_earlier_versions_need_no_provider() {
+async fn with_a_store_previous_versions_need_no_provider() {
     within(120, async {
         let (_dir, cache) = common::store::temp_cache().await;
         let mut name = Name::with_gateway(|endpoint, resolver| {
@@ -439,7 +456,7 @@ async fn with_a_store_earlier_versions_need_no_provider() {
 }
 
 #[tokio::test]
-async fn the_debug_page_lists_earlier_versions_to_the_user_only() {
+async fn the_debug_page_lists_previous_versions_to_the_user_only() {
     within(120, async {
         let name = Name::new().await;
         let one = name.version(&[("index.html", Some("one"))]).await;

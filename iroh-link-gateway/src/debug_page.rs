@@ -142,7 +142,7 @@ pub(crate) async fn pkarr(
             .pkarr
             .lock()
             .expect("poisoned")
-            .earlier_contents(&key)
+            .previous_contents(&key)
     };
     let mut response = streamed_page(
         &format!("Pkarr {encoded}"),
@@ -651,9 +651,8 @@ fn from_page(headers: &HeaderMap) -> bool {
 
 /// Renders the cache page.
 ///
-/// A request that a page sent gets 403, see [`from_page`]. The response also
-/// has no CORS headers, so a page cannot read it if a client sends neither
-/// header.
+/// A request that [`from_page`] marks gets 403. The response also has no CORS
+/// headers, so a page cannot read it if a client sends neither header.
 pub(crate) fn cache(gateway: &Gateway, headers: &HeaderMap) -> Response {
     if from_page(headers) {
         return (StatusCode::FORBIDDEN, "open this page directly").into_response();

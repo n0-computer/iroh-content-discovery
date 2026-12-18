@@ -233,22 +233,24 @@ current one. A file that the current content does not have comes from the
 most recently served of them that has it. The fallback applies only to a
 request that meets all of these conditions:
 
-- It asks for a file. A directory of an earlier content gives no listing and
+- It asks for a file. A directory of a previous content gives no listing and
   no redirect.
-- It is not a navigation (`Sec-Fetch-Mode: navigate`).
-- Its `Sec-Fetch-Site` is `same-origin`, or it has no fetch metadata, as from
-  `curl`. A request without `Sec-Fetch-Site` counts as one from the key's own
-  page. Other sites thus cannot read files the key no longer names, but only
-  in a browser that sends fetch metadata.
+- Its `Sec-Fetch-Site` is `same-origin`. Other sites thus cannot read files
+  the key no longer names. A request without fetch metadata, as from `curl`,
+  gets no fallback.
+- Its `Sec-Fetch-Dest` is `script`, `style`, `font`, `image` or `worker`. A
+  page or a frame gets no old file, so a link to a path that only an old
+  version has gives `404`.
 - In a browser, it comes in on the key's subdomain,
   `<public-key>.pkarr.localhost`. Pages on the `/pkarr/<public-key>/` route
   are sandboxed, so their requests are `cross-site`.
 
-The gateway reads earlier contents from memory or the store, so a miss does
-not wait for the network. If the latest earlier content is not there, the
-gateway fetches it in the background. A response from an earlier content has
-the header `iroh-link-version: <hash>`. The key's `?debug` page lists the
-earlier contents when the user opens it directly.
+The gateway reads previous contents from memory or its store, so a miss does
+not wait for the network. If the latest previous content is not there, the
+gateway fetches it in the background, at most once every 2 minutes.
+`Gateway::shutdown` stops these fetches. A response from a previous content
+has the header `iroh-link-version: <hash>`. The key's `?debug` page lists the
+previous contents when the user opens it directly.
 
 ## Discovery
 
@@ -364,7 +366,7 @@ With a store:
 A `Site` is content named by its hash, or a Pkarr name. `site`, `sites`,
 `set_offline`, `watch_site`, `forget`, `clear`, `storage`, and
 `set_auto_update` cover what an app shows for one. `shutdown` stops the
-saves, lookups and fetches of earlier contents that run in the background.
+saves, lookups and fetches of previous contents that run in the background.
 An app calls it before it shuts the cache down.
 
 ### Sites available offline

@@ -211,7 +211,7 @@ impl Gateway {
         Self::build(endpoint, Some(resolver), None)
     }
 
-    /// Stops the background Pkarr lookups, fetches of previous contents and saves, and waits for them.
+    /// Stops the Pkarr lookups and fetches and the offline saves, and waits until they end.
     ///
     /// None starts in the background afterwards. A running lookup or fetch
     /// keeps the gateway in use for up to a minute, also after the app drops
