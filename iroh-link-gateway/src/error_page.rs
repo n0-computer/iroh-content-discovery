@@ -29,7 +29,7 @@ const PAGE_CSS: &str = include_str!("page.css");
 const CSP: HeaderValue = HeaderValue::from_static(concat!(
     "default-src 'none'; ",
     "style-src 'sha256-H4N46e//IezAZPrc8c1GWgxHrwyGyPuy/I7NjqvRA/Q='; ",
-    "script-src 'sha256-NmHc/ey7EeG82Tq6kxZaGWpdwbda2yvnfDhyV/IjszE='",
+    "script-src 'sha256-Knfi/C07NHRyi1NvOPMEVcR+kkPzeJ2ZALEY3cw8aXg='",
 ));
 
 /// Reloads the page with backoff, starting at the delay in `data-retry`.
@@ -59,10 +59,14 @@ const RELOAD_SCRIPT: &str = r#"
   let left = Math.min(Number(status.dataset.retry) * 2 ** reloads, maxDelay);
   const show = () => { status.textContent = `Trying again in ${left} s.`; };
   show();
-  setInterval(() => {
+  // Reload once: a second reload would cancel the first, and the page
+  // would never get its slow answer.
+  const timer = setInterval(() => {
     left -= 1;
-    if (left <= 0) location.reload();
-    else show();
+    if (left > 0) return show();
+    clearInterval(timer);
+    status.textContent = "Trying again now.";
+    location.reload();
   }, 1000);
 })();
 "#;
