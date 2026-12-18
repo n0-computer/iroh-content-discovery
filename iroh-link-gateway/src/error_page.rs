@@ -79,7 +79,7 @@ const RELOAD_SCRIPT: &str = r#"
 /// A `?download` request gets a failure that can pass as 503, with its
 /// `Retry-After`. Download managers, such as Android's, retry only that
 /// status, and give up on a 404, 502 or 504.
-pub(crate) async fn html(request: Request, next: Next) -> Response {
+pub(crate) async fn render_failures(request: Request, next: Next) -> Response {
     let wants_html = request
         .headers()
         .get(header::ACCEPT)
@@ -218,7 +218,7 @@ mod tests {
                     crate::HttpError::new(StatusCode::NOT_FOUND, "missing")
                 }),
             )
-            .layer(axum::middleware::from_fn(html));
+            .layer(axum::middleware::from_fn(render_failures));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind");
@@ -267,7 +267,7 @@ mod tests {
         let other = HttpError::new(StatusCode::NOT_FOUND, "path not found in collection");
         let other = render(StatusCode::NOT_FOUND, &other);
         assert!(other.contains("<h1>This site can't be reached</h1>"));
-        let unavailable = crate::no_provider(iroh_blobs::Hash::new(b"content"));
+        let unavailable = HttpError::no_provider(iroh_blobs::Hash::new(b"content"));
         let unavailable = render(StatusCode::SERVICE_UNAVAILABLE, &unavailable);
         assert!(unavailable.contains("<h1>This content isn't available right now</h1>"));
         assert!(unavailable.contains("data-retry=\"10\""));

@@ -225,7 +225,7 @@ impl Gateway {
             // Inside the rewrite, so it sees which requests came by subdomain.
             .layer(from_fn(sandbox_path_routes))
             // Outside the sandbox, which would stop the reload script of an error page.
-            .layer(from_fn(error_page::html))
+            .layer(from_fn(error_page::render_failures))
             .layer(map_request(rewrite_subdomain))
             .layer(
                 CorsLayer::new()
@@ -298,7 +298,7 @@ impl Gateway {
         {
             Some(Miss::NotFound) => {
                 debug!("no provider found recently; not looking again yet");
-                return Err(no_provider(hash));
+                return Err(HttpError::no_provider(hash));
             }
             Some(Miss::TimedOut) => {
                 debug!("provider lookup timed out recently; not looking again yet");
@@ -370,7 +370,7 @@ impl Gateway {
             Ok(Ok(Outcome::NotFound)) => {
                 debug!(%hash, elapsed_ms = started.elapsed().as_millis(), "no verified provider found");
                 self.0.providers.record_missing(hash, Miss::NotFound);
-                return Err(no_provider(hash));
+                return Err(HttpError::no_provider(hash));
             }
             // A remembered miss would answer "no provider" to the next
             // request, even once the gateway is connected.
@@ -520,7 +520,7 @@ impl Gateway {
         debug!(%hash, "reading collection");
         let collection = read_collection(&connection, hash)
             .await
-            .map_err(|error| collection_read_failed(&connection, hash, error))?;
+            .map_err(|error| classify_collection_error(&connection, hash, error))?;
         debug!(%hash, entries = collection.iter().count(), "collection ready");
         let source = CollectionSource {
             connection,
@@ -680,23 +680,7 @@ where
             Err(_) => std::future::pending().await,
         }
     };
-    mainline::outcome(lookups, responders).await
-}
-
-/// No provider of `hash` passed its probe, which most likely passes by itself.
-fn no_provider(hash: Hash) -> HttpError {
-    HttpError {
-        kind: ErrorKind::Unavailable,
-        ..HttpError::transient(
-            StatusCode::SERVICE_UNAVAILABLE,
-            format!(
-                "no provider for BLAKE3 hash {} right now. \
-                 The publisher may be offline or restarting.",
-                z32::encode(hash.as_bytes())
-            ),
-            error_page::RETRY_SOON,
-        )
-    }
+    mainline::classify(lookups, responders).await
 }
 
 /// A failed request, with the reason given to the client.
@@ -743,6 +727,22 @@ impl HttpError {
         }
     }
 
+    /// Returns the failure for a hash without a reachable provider.
+    fn no_provider(hash: Hash) -> Self {
+        Self {
+            kind: ErrorKind::Unavailable,
+            ..Self::transient(
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!(
+                    "no provider for BLAKE3 hash {} right now. \
+                     The publisher may be offline or restarting.",
+                    z32::encode(hash.as_bytes())
+                ),
+                error_page::RETRY_SOON,
+            )
+        }
+    }
+
     fn upstream(error: impl std::fmt::Display + std::fmt::Debug) -> Self {
         debug!(?error, "gateway upstream error details");
         warn!(%error, "gateway upstream failed");
@@ -777,7 +777,7 @@ impl IntoResponse for HttpError {
                 .headers_mut()
                 .insert(header::RETRY_AFTER, retry.as_secs().into());
         }
-        // Browsers get the failure as a page, see `error_page::html`.
+        // Browsers get the failure as a page, see `error_page::render_failures`.
         response.extensions_mut().insert(self);
         response
     }
@@ -1608,7 +1608,7 @@ async fn start(
 ///
 /// A closed connection says nothing about the blob, so that failure passes
 /// by itself. Any other failure means the blob is no collection.
-fn collection_read_failed(
+fn classify_collection_error(
     connection: &Connection,
     hash: Hash,
     error: n0_error::AnyError,
@@ -1979,14 +1979,14 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("byte limit"), "{error:#}");
-            let failure = collection_read_failed(&connection, oversized_root.hash, error);
+            let failure = classify_collection_error(&connection, oversized_root.hash, error);
             assert_eq!(failure.status, StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(failure.retry, None);
 
             // A read that fails because the connection closed is retried.
             connection.close(0u32.into(), b"gone");
             let error = read_collection(&connection, tag.hash).await.unwrap_err();
-            let failure = collection_read_failed(&connection, tag.hash, error);
+            let failure = classify_collection_error(&connection, tag.hash, error);
             assert_eq!(failure.status, StatusCode::BAD_GATEWAY);
             assert_eq!(failure.retry, Some(error_page::RETRY_SOON));
 

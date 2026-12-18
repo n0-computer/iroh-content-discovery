@@ -33,7 +33,7 @@ pub(crate) enum Outcome<T> {
 /// Runs `search`, and tells from `responders` whether any node answered.
 ///
 /// Waits for `responders` only if `search` finds nothing.
-pub(crate) async fn outcome<T>(
+pub(crate) async fn classify<T>(
     search: impl Future<Output = Option<T>>,
     responders: impl Future<Output = Result<Box<[Node]>, ActorShutdown>>,
 ) -> Result<Outcome<T>, HttpError> {
@@ -52,14 +52,16 @@ pub(crate) async fn outcome<T>(
         Some(nodes) => nodes,
         None => responders.await,
     };
-    if nodes.map_err(shut_down)?.is_empty() {
+    if nodes?.is_empty() {
         Ok(Outcome::NotConnected)
     } else {
         Ok(Outcome::NotFound)
     }
 }
 
-pub(crate) fn shut_down(_: ActorShutdown) -> HttpError {
-    warn_every!(WARN_INTERVAL, "the Mainline node has shut down");
-    HttpError::new(StatusCode::BAD_GATEWAY, "the Mainline node has shut down")
+impl From<ActorShutdown> for HttpError {
+    fn from(_: ActorShutdown) -> Self {
+        warn_every!(WARN_INTERVAL, "the Mainline node has shut down");
+        Self::new(StatusCode::BAD_GATEWAY, "the Mainline node has shut down")
+    }
 }

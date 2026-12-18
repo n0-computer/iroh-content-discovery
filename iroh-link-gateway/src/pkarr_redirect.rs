@@ -23,7 +23,7 @@ use percent_encoding::percent_decode_str;
 use crate::{
     Caching, Gateway, HttpError, LOOKUP_TIMEOUT, Root, Subdomain,
     error_page::RETRY_SOON,
-    mainline::{NOT_CONNECTED, Outcome, WARN_INTERVAL, outcome, shut_down},
+    mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
     parse_hash, parse_z32_bytes, serve_path, serve_root,
 };
 
@@ -230,7 +230,20 @@ fn parse_key(encoded: &str) -> Result<[u8; 32], HttpError> {
 async fn resolve(dht: &Dht, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
     match retry(|| lookup(dht, key)).await? {
         Outcome::Found(item) => Ok(item),
-        Outcome::NotFound => Err(not_found(&z32::encode(key))),
+        Outcome::NotFound => {
+            debug!(
+                key = %z32::encode(key),
+                lookups = QUERY_ATTEMPTS,
+                "no Pkarr packet found"
+            );
+            Err(HttpError::new(
+                StatusCode::NOT_FOUND,
+                format!(
+                    "no Pkarr packet found for this key after {QUERY_ATTEMPTS} lookups. \
+                     The publisher may be offline, or its record may have expired."
+                ),
+            ))
+        }
         Outcome::NotConnected => {
             warn_every!(
                 WARN_INTERVAL,
@@ -240,22 +253,6 @@ async fn resolve(dht: &Dht, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
             Err(NOT_CONNECTED)
         }
     }
-}
-
-/// Returns the error when no node has a packet for the key.
-fn not_found(encoded: &str) -> HttpError {
-    debug!(
-        key = encoded,
-        lookups = QUERY_ATTEMPTS,
-        "no Pkarr packet found"
-    );
-    HttpError::new(
-        StatusCode::NOT_FOUND,
-        format!(
-            "no Pkarr packet found for this key after {QUERY_ATTEMPTS} lookups. \
-             The publisher may be offline, or its record may have expired."
-        ),
-    )
 }
 
 /// Repeats `lookup` with backoff while it finds nothing.
@@ -293,13 +290,13 @@ where
 
 /// Asks Mainline once, and reports whether any node answered.
 async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Outcome<MutableItem>, HttpError> {
-    let mut items = dht.get_mutable(key, None, None).await.map_err(shut_down)?;
+    let mut items = dht.get_mutable(key, None, None).await?;
     // The same request joins the lookup that `get_mutable` started, and
     // returns the nodes that answered it once it ends. A routing table can be
     // full of nodes that went away, as after a sleep or a network change, so
     // its size says nothing about whether nodes answer.
     let responders = dht.get_closest_nodes(MutableItem::target_from_key(key, None));
-    outcome(newest_verified(&mut items, key), responders).await
+    mainline::classify(newest_verified(&mut items, key), responders).await
 }
 
 /// Takes the newest answer, waiting [`NEWEST_GRACE`] after the first one.
