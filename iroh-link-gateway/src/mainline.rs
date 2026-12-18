@@ -1,0 +1,65 @@
+//! Outcomes of Mainline lookups, shared by Pkarr and provider lookups.
+
+use std::{borrow::Cow, time::Duration};
+
+use axum::http::StatusCode;
+use n0_mainline::{ActorShutdown, Node};
+use throttled_tracing::warn_every;
+
+use crate::{ErrorKind, HttpError, error_page};
+
+/// Shortest time between two warnings about the same Mainline failure.
+pub(crate) const WARN_INTERVAL: Duration = Duration::from_secs(60);
+
+/// The answer while no Mainline node answers the gateway's lookups.
+pub(crate) const NOT_CONNECTED: HttpError = HttpError {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    message: Cow::Borrowed("not connected to the network yet"),
+    retry: Some(error_page::RETRY_NOT_CONNECTED),
+    kind: ErrorKind::General,
+};
+
+/// What Mainline knows about a target, after one lookup or after all retries.
+#[derive(Debug)]
+pub(crate) enum Outcome<T> {
+    /// The lookup found what it looked for.
+    Found(T),
+    /// Nodes answered, but none had it.
+    NotFound,
+    /// No node answered.
+    NotConnected,
+}
+
+/// Runs `search`, and tells from `responders` whether any node answered.
+///
+/// Waits for `responders` only if `search` finds nothing.
+pub(crate) async fn outcome<T>(
+    search: impl Future<Output = Option<T>>,
+    responders: impl Future<Output = Result<Box<[Node]>, ActorShutdown>>,
+) -> Result<Outcome<T>, HttpError> {
+    tokio::pin!(search, responders);
+    let mut nodes = None;
+    let found = loop {
+        tokio::select! {
+            found = &mut search => break found,
+            result = &mut responders, if nodes.is_none() => nodes = Some(result),
+        }
+    };
+    if let Some(found) = found {
+        return Ok(Outcome::Found(found));
+    }
+    let nodes = match nodes {
+        Some(nodes) => nodes,
+        None => responders.await,
+    };
+    if nodes.map_err(shut_down)?.is_empty() {
+        Ok(Outcome::NotConnected)
+    } else {
+        Ok(Outcome::NotFound)
+    }
+}
+
+pub(crate) fn shut_down(_: ActorShutdown) -> HttpError {
+    warn_every!(WARN_INTERVAL, "the Mainline node has shut down");
+    HttpError::new(StatusCode::BAD_GATEWAY, "the Mainline node has shut down")
+}

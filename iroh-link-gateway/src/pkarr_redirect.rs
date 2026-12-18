@@ -21,13 +21,15 @@ use simple_dns::{
 use percent_encoding::percent_decode_str;
 
 use crate::{
-    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, NOT_CONNECTED, Root, Subdomain,
-    error_page::RETRY_SOON, parse_hash, parse_z32_bytes, serve_path, serve_root,
+    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, Root, Subdomain,
+    error_page::RETRY_SOON,
+    mainline::{NOT_CONNECTED, Outcome, WARN_INTERVAL, outcome, shut_down},
+    parse_hash, parse_z32_bytes, serve_path, serve_root,
 };
 
 /// Targets under this domain name content this gateway can serve itself.
 use iroh_mainline_endpoint_discovery::{BLAKE3_DOMAIN, is_hostname};
-use n0_mainline::{ActorShutdown, Dht, MutableItem, Node};
+use n0_mainline::{Dht, MutableItem};
 use throttled_tracing::warn_every;
 use tracing::{debug, warn};
 
@@ -46,9 +48,6 @@ const QUERY_ATTEMPTS: u32 = 3;
 
 /// Pause before the second lookup. It doubles before each later lookup.
 const QUERY_BACKOFF: Duration = Duration::from_secs(1);
-
-/// Shortest time between two warnings about the same Mainline failure.
-pub(crate) const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// Verified packets kept between requests for the same key.
 const PACKET_SLOTS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
@@ -259,17 +258,6 @@ fn not_found(encoded: &str) -> HttpError {
     )
 }
 
-/// What Mainline knows about a target, after one lookup or after all retries.
-#[derive(Debug)]
-pub(crate) enum Outcome<T> {
-    /// The lookup found what it looked for.
-    Found(T),
-    /// Nodes answered, but none had it.
-    NotFound,
-    /// No node answered.
-    NotConnected,
-}
-
 /// Repeats `lookup` with backoff while it finds nothing.
 ///
 /// Returns [`Outcome::NotFound`] if a node answered any of the lookups.
@@ -312,40 +300,6 @@ async fn lookup(dht: &Dht, key: &[u8; 32]) -> Result<Outcome<MutableItem>, HttpE
     // its size says nothing about whether nodes answer.
     let responders = dht.get_closest_nodes(MutableItem::target_from_key(key, None));
     outcome(newest_verified(&mut items, key), responders).await
-}
-
-/// Runs `search`, and tells from `responders` whether any node answered.
-///
-/// Waits for `responders` only if `search` finds nothing.
-pub(crate) async fn outcome<T>(
-    search: impl Future<Output = Option<T>>,
-    responders: impl Future<Output = Result<Box<[Node]>, ActorShutdown>>,
-) -> Result<Outcome<T>, HttpError> {
-    tokio::pin!(search, responders);
-    let mut nodes = None;
-    let found = loop {
-        tokio::select! {
-            found = &mut search => break found,
-            result = &mut responders, if nodes.is_none() => nodes = Some(result),
-        }
-    };
-    if let Some(found) = found {
-        return Ok(Outcome::Found(found));
-    }
-    let nodes = match nodes {
-        Some(nodes) => nodes,
-        None => responders.await,
-    };
-    if nodes.map_err(shut_down)?.is_empty() {
-        Ok(Outcome::NotConnected)
-    } else {
-        Ok(Outcome::NotFound)
-    }
-}
-
-fn shut_down(_: ActorShutdown) -> HttpError {
-    warn_every!(WARN_INTERVAL, "the Mainline node has shut down");
-    HttpError::new(StatusCode::BAD_GATEWAY, "the Mainline node has shut down")
 }
 
 /// Takes the newest answer, waiting [`NEWEST_GRACE`] after the first one.

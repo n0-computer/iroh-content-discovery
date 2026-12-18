@@ -37,12 +37,12 @@ use iroh_blobs::{
 };
 use iroh_mainline_endpoint_discovery::{Resolver, infohash_from_blake3};
 use lru::LruCache;
+use mainline::Outcome;
 use mime_classifier::MimeClassifier;
 use n0_error::{StdResultExt, anyerr, bail_any, e, ensure, ensure_any};
 use n0_future::{BufferedStreamExt, StreamExt, stream};
 use n0_mainline::{ActorShutdown, Node};
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
-use pkarr_redirect::Outcome;
 use throttled_tracing::warn_every;
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{Instrument, debug, debug_span, warn};
@@ -50,6 +50,7 @@ use tracing::{Instrument, debug, debug_span, warn};
 mod debug_page;
 mod error_page;
 mod hints;
+mod mainline;
 mod pkarr_redirect;
 mod provider_cache;
 mod providers;
@@ -118,14 +119,6 @@ const PATH_SEGMENT: &AsciiSet = &CONTROLS
     .add(b'"')
     .add(b'\'')
     .add(b'&');
-
-/// The answer while no Mainline node answers the gateway's lookups.
-pub(crate) const NOT_CONNECTED: HttpError = HttpError {
-    status: StatusCode::SERVICE_UNAVAILABLE,
-    message: Cow::Borrowed("not connected to the network yet"),
-    retry: Some(error_page::RETRY_NOT_CONNECTED),
-    kind: ErrorKind::General,
-};
 
 /// The answer when a collection has nothing at the requested path.
 const PATH_NOT_FOUND: HttpError = HttpError {
@@ -383,11 +376,11 @@ impl Gateway {
             // request, even once the gateway is connected.
             Ok(Ok(Outcome::NotConnected)) => {
                 warn_every!(
-                    pkarr_redirect::WARN_INTERVAL,
+                    mainline::WARN_INTERVAL,
                     "no Mainline node answered a provider lookup. Outbound UDP may be blocked, \
                      the network may be IPv6 only, or it may have changed."
                 );
-                return Err(NOT_CONNECTED);
+                return Err(mainline::NOT_CONNECTED);
             }
             Ok(Err(error)) => return Err(error),
             Err(elapsed) => {
@@ -687,7 +680,7 @@ where
             Err(_) => std::future::pending().await,
         }
     };
-    pkarr_redirect::outcome(lookups, responders).await
+    mainline::outcome(lookups, responders).await
 }
 
 /// No provider of `hash` passed its probe, which most likely passes by itself.
