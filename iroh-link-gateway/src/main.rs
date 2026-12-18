@@ -66,6 +66,19 @@ impl Args {
         }
         builder
     }
+
+    /// Returns the Pkarr relays from the command line, if any.
+    fn relays(&self) -> Result<Option<PkarrRelays>> {
+        // An empty IROH_PKARR_RELAYS, or a trailing comma in it, names no relay.
+        let urls: Vec<_> = self
+            .pkarr_relays
+            .iter()
+            .filter(|url| !url.trim().is_empty())
+            .collect();
+        (!urls.is_empty())
+            .then(|| PkarrRelays::new(urls))
+            .transpose()
+    }
 }
 
 #[tokio::main]
@@ -86,9 +99,7 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     let endpoint = iroh::Endpoint::bind(presets::N0).await?;
     let dht = Dht::builder().port(args.dht_port).build()?;
-    let relays = (!args.pkarr_relays.is_empty())
-        .then(|| PkarrRelays::new(&args.pkarr_relays))
-        .transpose()?;
+    let relays = args.relays()?;
     if let Some(runtime) = &runtime {
         runtime.ready()?;
     }
@@ -267,6 +278,18 @@ mod tests {
         *bytes.last_mut().unwrap() ^= 1;
         std::fs::write(&path, bytes).unwrap();
         assert!(load_index_list(state.path()).is_none());
+    }
+
+    #[test]
+    fn empty_pkarr_relays_are_skipped() {
+        let relays = |value| {
+            Args::try_parse_from(["gateway", "--pkarr-relay", value])
+                .unwrap()
+                .relays()
+                .unwrap()
+        };
+        assert!(relays("").is_none());
+        assert!(relays("https://relay.pkarr.org,").is_some());
     }
 
     #[test]
