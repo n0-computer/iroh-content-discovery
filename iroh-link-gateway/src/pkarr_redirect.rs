@@ -25,11 +25,11 @@ use percent_encoding::percent_decode_str;
 use tokio::sync::watch;
 
 use crate::{
-    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, NoCollection, PATH_NOT_FOUND, RequestParts, Root,
-    Subdomain, collection_entry, collection_file,
+    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, NoCollection, PATH_NOT_FOUND, PkarrName,
+    RequestParts, Root, Subdomain, collection_entry, collection_file,
     error_page::RETRY_SOON,
     mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
-    parse_hash, parse_z32_bytes, serve_path, serve_root,
+    parse_hash, serve_path, serve_root,
 };
 
 /// Targets under this domain name content this gateway can serve itself.
@@ -63,7 +63,7 @@ const MAX_LOOKUPS: usize = 64;
 /// Verified packets kept between requests for the same key.
 const PACKET_SLOTS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 
-/// Previous contents kept per key, besides the current one.
+/// Previous contents kept per name, besides the current one.
 const MAX_PREVIOUS_CONTENTS: usize = 3;
 
 /// How long after a fetch of a previous content starts it may start again.
@@ -82,11 +82,12 @@ const SUBRESOURCES: [&str; 5] = ["script", "style", "font", "image", "worker"];
 
 pub(crate) struct Cache {
     packets: LruCache<[u8; 32], (Instant, MutableItem)>,
-    /// Contents served for each key, latest first.
+    /// Contents served for each name, latest first.
     ///
     /// A stored record can serve older content after a newer one, so the order
-    /// can differ from that of the sequence numbers.
-    served: LruCache<[u8; 32], Vec<Hash>>,
+    /// can differ from that of the sequence numbers. A page of one app must
+    /// not get files of another app of the key.
+    served: LruCache<PkarrName, Vec<Hash>>,
     /// Background fetches of previous contents, with the time each started and its cache group.
     fetches: LruCache<Hash, (Instant, String, AbortOnDropHandle<()>)>,
 }
@@ -102,11 +103,13 @@ impl Default for Cache {
 }
 
 impl Cache {
-    /// Forgets the record of `key` and the contents it served, and stops the fetches into `group`.
+    /// Forgets the packet of the key of `name` and the contents `name` served.
+    ///
+    /// Stops the fetches into `group`.
     #[cfg(feature = "cache")]
-    pub(crate) fn remove(&mut self, key: &[u8; 32], group: &str) {
-        self.packets.pop(key);
-        self.served.pop(key);
+    pub(crate) fn remove(&mut self, name: &PkarrName, group: &str) {
+        self.packets.pop(name.key.as_bytes());
+        self.served.pop(name);
         let stopped: Vec<Hash> = self
             .fetches
             .iter()
@@ -129,19 +132,19 @@ impl Cache {
         self.packets.get(key).map(|(_, item)| item.clone())
     }
 
-    /// Records that `key` serves `hash`, and returns what it served before, latest first.
-    fn observe(&mut self, key: [u8; 32], hash: Hash) -> Vec<Hash> {
-        let served = self.served.get_or_insert_mut(key, Vec::new);
+    /// Records that `name` serves `hash`, and returns what it served before, latest first.
+    fn observe(&mut self, name: PkarrName, hash: Hash) -> Vec<Hash> {
+        let served = self.served.get_or_insert_mut(name, Vec::new);
         served.retain(|served| *served != hash);
         served.insert(0, hash);
         served.truncate(MAX_PREVIOUS_CONTENTS + 1);
         served.iter().skip(1).copied().collect()
     }
 
-    /// Returns the contents `key` served before its current one, latest first.
-    pub(crate) fn previous_contents(&self, key: &[u8; 32]) -> Vec<Hash> {
+    /// Returns the contents `name` served before its current one, latest first.
+    pub(crate) fn previous_contents(&self, name: &PkarrName) -> Vec<Hash> {
         self.served
-            .peek(key)
+            .peek(name)
             .map(|served| served.iter().skip(1).copied().collect())
             .unwrap_or_default()
     }
@@ -211,15 +214,16 @@ pub(crate) async fn redirect(
         .map_or((rest, "/".to_owned()), |(key, path)| {
             (key, format!("/{path}"))
         });
-    let key = parse_key(encoded)?;
+    let name = parse_name(encoded)?;
+    let key = *name.key.as_bytes();
     if crate::has_flag(uri.query(), "debug") {
         let host = subdomain
             .as_ref()
             .and_then(|_| headers.get(header::HOST)?.to_str().ok());
-        return Ok(crate::debug_page::pkarr(&gateway, &key, encoded, host, &headers).await);
+        return Ok(crate::debug_page::pkarr(&gateway, &name, host, &headers).await);
     }
     let started = std::time::Instant::now();
-    debug!(key = encoded, "resolving Pkarr record");
+    debug!(name = encoded, "resolving Pkarr record");
     let cached = gateway
         .0
         .pkarr
@@ -227,13 +231,13 @@ pub(crate) async fn redirect(
         .expect("poisoned")
         .get(&key, Instant::now());
     let item = if let Some(item) = cached {
-        debug!(key = encoded, "Pkarr cache hit");
+        debug!(name = encoded, "Pkarr cache hit");
         item
     } else {
-        find_record(&gateway, key).await?
+        find_record(&gateway, name).await?
     };
     debug!(
-        key = encoded,
+        name = encoded,
         elapsed_ms = started.elapsed().as_millis(),
         "Pkarr record ready"
     );
@@ -242,24 +246,30 @@ pub(crate) async fn redirect(
         HttpError::new(StatusCode::BAD_GATEWAY, "invalid Pkarr DNS packet")
     })?;
     debug!(
-        key = encoded,
+        name = encoded,
         sequence = item.seq(),
         answers = packet.answers.len(),
         elapsed_ms = started.elapsed().as_millis(),
         "Pkarr DNS packet decoded"
     );
-    let authority = target(&packet, encoded).ok_or_else(|| {
-        debug!(key = encoded, "Pkarr packet has no usable target");
+    let authority = target(&packet, &name.record_name()).ok_or_else(|| {
+        debug!(name = encoded, "Pkarr packet has no usable target");
         HttpError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "the Pkarr packet for this key has no usable target: no supported apex HTTPS record",
+            "the Pkarr packet for this key has no usable target: \
+             no supported HTTPS record for this name",
         )
     })?;
     // A content-addressed target is served here instead of being handed back
     // to the browser, so the key stays in the address bar and the bytes stay
     // verified.
     if let Some(hash) = content_hash(&authority) {
-        let previous = gateway.0.pkarr.lock().expect("poisoned").observe(key, hash);
+        let previous = gateway
+            .0
+            .pkarr
+            .lock()
+            .expect("poisoned")
+            .observe(name, hash);
         let base = match subdomain {
             Some(_) => String::new(),
             None => format!("/pkarr/{encoded}"),
@@ -297,7 +307,7 @@ pub(crate) async fn redirect(
         location.push('?');
         location.push_str(query);
     }
-    debug!(key = encoded, %location, "redirecting Pkarr request");
+    debug!(name = encoded, %location, "redirecting Pkarr request");
     Ok((
         StatusCode::TEMPORARY_REDIRECT,
         [
@@ -308,13 +318,13 @@ pub(crate) async fn redirect(
         .into_response())
 }
 
-/// Returns whether a page of the key loads the request as one of the [`SUBRESOURCES`].
+/// Returns whether a page of the name loads the request as one of the [`SUBRESOURCES`].
 ///
 /// Each fetch metadata header of the request must allow it. A request without
 /// them counts.
 fn is_own_subresource(headers: &HeaderMap) -> bool {
-    // Browsers send fetch metadata, so other sites cannot read files the key
-    // no longer names. A document, such as a page of the current version,
+    // Browsers send fetch metadata, so other sites cannot read files the name
+    // no longer points at. A document, such as a page of the current version,
     // must not get old files. The Android app's WebView passes subresource
     // requests on without fetch metadata, and those must fall back.
     let site = headers.get("sec-fetch-site");
@@ -451,17 +461,18 @@ impl BackgroundLookup {
     }
 }
 
-/// Looks up the newest record of `key`, or after [`KEPT_RECORD_WAIT`] uses a stored one.
+/// Looks up the newest record of `name`'s key, or after [`KEPT_RECORD_WAIT`] uses a stored one.
 ///
-/// The stored record is the newest whose content is complete, else the
-/// newest. The lookup goes on in the background after the request ends, so
-/// a later request finds its result in the packet cache.
-async fn find_record(gateway: &Gateway, key: [u8; 32]) -> Result<MutableItem, HttpError> {
+/// The stored record is the newest whose content for `name` is complete,
+/// else the newest. The lookup goes on in the background after the request
+/// ends, so a later request finds its result in the packet cache.
+async fn find_record(gateway: &Gateway, name: PkarrName) -> Result<MutableItem, HttpError> {
+    let key = *name.key.as_bytes();
     let (newest, offline) = match &gateway.0.local {
-        Some(local) => local.records(&key).await,
+        Some(local) => local.records(&name).await,
         None => (None, None),
     };
-    let lookup = wait_for_lookup(gateway, key, offline.as_ref().map(MutableItem::seq));
+    let lookup = wait_for_lookup(gateway, key);
     let mut records: Vec<_> = [newest, offline].into_iter().flatten().collect();
     records.sort_by_key(|item| std::cmp::Reverse(item.seq()));
     let Some(mut stored) = records.first().cloned() else {
@@ -474,7 +485,7 @@ async fn find_record(gateway: &Gateway, key: [u8; 32]) -> Result<MutableItem, Ht
     };
     if let Some(local) = &gateway.0.local {
         for item in &records {
-            if let Some(root) = record_content(item)
+            if let Some(root) = record_content(item, &name)
                 && local.complete(root).await
             {
                 stored = item.clone();
@@ -483,7 +494,7 @@ async fn find_record(gateway: &Gateway, key: [u8; 32]) -> Result<MutableItem, Ht
         }
     }
     debug!(
-        key = %z32::encode(&key),
+        %name,
         %reason,
         sequence = stored.seq(),
         "using a stored Pkarr record"
@@ -492,17 +503,13 @@ async fn find_record(gateway: &Gateway, key: [u8; 32]) -> Result<MutableItem, Ht
     Ok(stored)
 }
 
-/// Waits for the lookup of `key`, with one search for all its requests and saves.
-///
-/// A record newer than `offline`, the sequence number of an offline name's
-/// record, starts an update of the name.
+/// Waits for the lookup of `key`, with one search for all requests and saves of its names.
 pub(crate) async fn wait_for_lookup(
     gateway: &Gateway,
     key: [u8; 32],
-    offline: Option<i64>,
 ) -> Result<MutableItem, HttpError> {
-    let Some(mut result) = join_or_start_lookup(gateway, key, offline) else {
-        return resolve_and_cache(gateway, key, offline).await;
+    let Some(mut result) = join_or_start_lookup(gateway, key) else {
+        return resolve_and_cache(gateway, key).await;
     };
     let found = result
         .wait_for(Option::is_some)
@@ -523,7 +530,6 @@ pub(crate) async fn wait_for_lookup(
 fn join_or_start_lookup(
     gateway: &Gateway,
     key: [u8; 32],
-    offline: Option<i64>,
 ) -> Option<watch::Receiver<Option<Result<MutableItem, HttpError>>>> {
     let mut lookups = gateway.0.lookups.lock().expect("poisoned");
     if let Some(running) = lookups.get(&key)
@@ -546,7 +552,7 @@ fn join_or_start_lookup(
     let task = n0_future::task::spawn({
         let gateway = gateway.clone();
         async move {
-            let result = resolve_and_cache(&gateway, key, offline).await;
+            let result = resolve_and_cache(&gateway, key).await;
             sender.send_replace(Some(result));
         }
     });
@@ -562,12 +568,8 @@ fn join_or_start_lookup(
 
 /// Looks `key` up with its retries, then stores and caches the record.
 ///
-/// A record newer than `offline` starts an update of the offline name.
-async fn resolve_and_cache(
-    gateway: &Gateway,
-    key: [u8; 32],
-    offline: Option<i64>,
-) -> Result<MutableItem, HttpError> {
+/// The record starts an update of each offline name of the key it is newer for.
+async fn resolve_and_cache(gateway: &Gateway, key: [u8; 32]) -> Result<MutableItem, HttpError> {
     let resolver = gateway.resolver().await?;
     let started = Instant::now();
     let found = tokio::time::timeout(LOOKUP_TIMEOUT, resolve(resolver.dht(), &key))
@@ -589,10 +591,9 @@ async fn resolve_and_cache(
         Some(local) => local.keep_record(&key, &found).await,
         None => found,
     };
-    if offline.is_some_and(|offline| item.seq() > offline) {
-        gateway.follow(&key, item.clone());
-    }
     cache_record(gateway, key, &item);
+    // Other names of the key reuse this lookup or its packet, so all of them update here.
+    gateway.follow_key(&key, &item).await;
     Ok(item)
 }
 
@@ -608,10 +609,10 @@ fn cache_record(gateway: &Gateway, key: [u8; 32], item: &MutableItem) {
     }
 }
 
-/// Returns the content a Pkarr record points at, if it points at content.
-pub(crate) fn record_content(item: &MutableItem) -> Option<Hash> {
+/// Returns the content the record of `name` points at, if it points at content.
+pub(crate) fn record_content(item: &MutableItem, name: &PkarrName) -> Option<Hash> {
     let packet = Packet::parse(item.value()).ok()?;
-    target(&packet, &z32::encode(item.key()))
+    target(&packet, &name.record_name())
         .as_deref()
         .and_then(content_hash)
 }
@@ -622,11 +623,11 @@ pub(crate) fn content_hash(authority: &str) -> Option<Hash> {
     parse_hash(label).ok()
 }
 
-fn parse_key(encoded: &str) -> Result<[u8; 32], HttpError> {
-    parse_z32_bytes(encoded).map_err(|_| {
+fn parse_name(encoded: &str) -> Result<PkarrName, HttpError> {
+    encoded.parse().map_err(|_| {
         HttpError::new(
             StatusCode::BAD_REQUEST,
-            "invalid z-base-32 Pkarr public key",
+            "invalid Pkarr name: expected a z-base-32 key, or <app>-<key>",
         )
     })
 }
@@ -750,12 +751,15 @@ fn is_well_formed(item: &MutableItem, key: &[u8; 32]) -> bool {
     is_well_formed
 }
 
-pub(crate) fn target(packet: &Packet<'_>, key: &str) -> Option<String> {
+/// Returns the target with the lowest priority of the `HTTPS` records named `name`.
+///
+/// `name` is the key, or `<app>.<key>` for an app, see [`PkarrName::record_name`].
+pub(crate) fn target(packet: &Packet<'_>, name: &str) -> Option<String> {
     packet
         .answers
         .iter()
         .filter(|record| {
-            record.class == CLASS::IN && record.name.to_string().eq_ignore_ascii_case(key)
+            record.class == CLASS::IN && record.name.to_string().eq_ignore_ascii_case(name)
         })
         .filter_map(|record| {
             let RData::HTTPS(https) = &record.rdata else {
@@ -805,6 +809,14 @@ mod tests {
         let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
         let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
         (gateway, endpoint)
+    }
+
+    /// Returns the apex of a key made from `n`, or its app `app`.
+    fn name(n: u8, app: Option<&str>) -> PkarrName {
+        PkarrName {
+            key: iroh::SecretKey::from_bytes(&[n; 32]).public(),
+            app: app.map(|app| app.parse().unwrap()),
+        }
     }
 
     fn signed_packet(ttl: u32) -> (n0_mainline::MutableItem, Vec<u8>) {
@@ -929,15 +941,15 @@ mod tests {
     async fn requests_for_a_key_share_its_lookup_up_to_a_limit() {
         let (gateway, endpoint) = setup_gateway().await;
         // The lookups cannot end before the test awaits.
-        let first = join_or_start_lookup(&gateway, [0; 32], None).unwrap();
-        let again = join_or_start_lookup(&gateway, [0; 32], None).unwrap();
+        let first = join_or_start_lookup(&gateway, [0; 32]).unwrap();
+        let again = join_or_start_lookup(&gateway, [0; 32]).unwrap();
         assert!(first.same_channel(&again));
         for index in 1..MAX_LOOKUPS {
             let key = [u8::try_from(index).unwrap(); 32];
-            assert!(join_or_start_lookup(&gateway, key, None).is_some());
+            assert!(join_or_start_lookup(&gateway, key).is_some());
         }
-        assert!(join_or_start_lookup(&gateway, [u8::MAX; 32], None).is_none());
-        assert!(join_or_start_lookup(&gateway, [0; 32], None).is_some());
+        assert!(join_or_start_lookup(&gateway, [u8::MAX; 32]).is_none());
+        assert!(join_or_start_lookup(&gateway, [0; 32]).is_some());
         assert_eq!(gateway.0.lookups.lock().unwrap().len(), MAX_LOOKUPS);
         endpoint.close().await;
     }
@@ -945,11 +957,11 @@ mod tests {
     #[tokio::test]
     async fn shutdown_stops_the_lookups_in_the_background() {
         let (gateway, endpoint) = setup_gateway().await;
-        let mut result = join_or_start_lookup(&gateway, [0; 32], None).unwrap();
+        let mut result = join_or_start_lookup(&gateway, [0; 32]).unwrap();
         gateway.shutdown().await;
         assert!(gateway.0.lookups.lock().unwrap().is_empty());
         assert!(result.wait_for(Option::is_some).await.is_err());
-        assert!(join_or_start_lookup(&gateway, [1; 32], None).is_none());
+        assert!(join_or_start_lookup(&gateway, [1; 32]).is_none());
         endpoint.close().await;
     }
 
@@ -971,7 +983,11 @@ mod tests {
         let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
         let endpoint = Endpoint::builder(presets::Minimal).bind().await.unwrap();
         let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
-        let request = n0_future::future::poll_once(find_record(&gateway, key)).await;
+        let name = PkarrName {
+            key: iroh::PublicKey::from_bytes(&key).unwrap(),
+            app: None,
+        };
+        let request = n0_future::future::poll_once(find_record(&gateway, name)).await;
         assert!(request.is_none());
         let mut result = gateway.0.lookups.lock().unwrap()[&key].result.clone();
         let done = tokio::time::timeout(Duration::from_secs(30), result.wait_for(Option::is_some));
@@ -1043,7 +1059,7 @@ mod tests {
     #[test]
     fn previous_contents_are_latest_first_unique_and_at_most_three() {
         let hash = |n: u8| Hash::from_bytes([n; 32]);
-        let key = [1; 32];
+        let key = name(1, None);
         let mut cache = Cache::default();
         assert_eq!(cache.observe(key, hash(1)), []);
         assert_eq!(cache.observe(key, hash(1)), []);
@@ -1053,15 +1069,17 @@ mod tests {
         assert_eq!(cache.observe(key, hash(4)), [hash(3), hash(1), hash(2)]);
         assert_eq!(cache.observe(key, hash(5)), [hash(4), hash(3), hash(1)]);
         assert_eq!(cache.previous_contents(&key), [hash(4), hash(3), hash(1)]);
-        assert_eq!(cache.observe([2; 32], hash(5)), []);
-        assert_eq!(cache.previous_contents(&[3; 32]), []);
+        assert_eq!(cache.observe(name(2, None), hash(5)), []);
+        assert_eq!(cache.observe(name(1, Some("app")), hash(6)), []);
+        assert_eq!(cache.previous_contents(&name(3, None)), []);
+        assert_eq!(cache.previous_contents(&name(1, Some("app"))), []);
     }
 
     #[cfg(feature = "cache")]
     #[tokio::test]
-    async fn remove_forgets_the_contents_of_a_key_and_stops_its_fetches() {
+    async fn remove_forgets_the_contents_of_a_name_and_stops_its_fetches() {
         let hash = |n: u8| Hash::from_bytes([n; 32]);
-        let (key, other) = ([1; 32], [2; 32]);
+        let (key, other) = (name(1, None), name(1, Some("app")));
         let now = Instant::now();
         let mut cache = Cache::default();
         let task = || AbortOnDropHandle::new(n0_future::task::spawn(async {}));
@@ -1198,7 +1216,9 @@ mod tests {
     fn dns_targets_and_validation() {
         use simple_dns::{ResourceRecord, rdata::HTTPS};
 
-        let key = z32::encode(&[7; 32]);
+        let (apex, app) = (name(7, None), name(7, Some("app")));
+        let key = z32::encode(apex.key.as_bytes());
+        let app_record = app.record_name();
         let mut preferred = SVCB::new(1, "example.com".try_into().unwrap());
         preferred.set_port(8443);
         let mut packet = Packet::new_reply(0);
@@ -1208,6 +1228,10 @@ mod tests {
                 SVCB::new(2, "other.example".try_into().unwrap()),
             ),
             (key.as_str(), preferred),
+            (
+                app_record.as_str(),
+                SVCB::new(0, "app.example".try_into().unwrap()),
+            ),
             (
                 "unrelated",
                 SVCB::new(0, "wrong.example".try_into().unwrap()),
@@ -1223,11 +1247,14 @@ mod tests {
         let bytes = packet.build_bytes_vec_compressed().unwrap();
         let packet = Packet::parse(&bytes).unwrap();
         assert_eq!(target(&packet, &key).as_deref(), Some("example.com:8443"));
+        assert_eq!(target(&packet, &app_record).as_deref(), Some("app.example"));
         assert!(target(&packet, &z32::encode(&[8; 32])).is_none());
-        assert!(parse_key(&key).is_ok());
-        assert!(parse_key("invalid").is_err());
+        assert_eq!(parse_name(&key).unwrap(), apex);
+        assert_eq!(parse_name(&format!("app-{key}")).unwrap(), app);
+        assert!(parse_name("invalid").is_err());
+        assert!(parse_name(&format!("app.{key}")).is_err());
         let noncanonical = format!("{}b", "y".repeat(51));
-        assert!(parse_key(&noncanonical).is_err());
+        assert!(parse_name(&noncanonical).is_err());
         for name in [
             ".",
             "user@example.com",

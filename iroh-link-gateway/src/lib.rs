@@ -67,6 +67,7 @@ mod site;
 /// The cache crate behind [`Gateway::with_cache`].
 #[cfg(feature = "cache")]
 pub use iroh_blobs_cache;
+pub use iroh_mainline_endpoint_discovery::{AppName, InvalidAppName, InvalidPkarrName, PkarrName};
 #[cfg(feature = "cache")]
 pub use local::{STORE_GC_INTERVAL, open_cache};
 pub use providers::filter_verified_providers;
@@ -275,11 +276,14 @@ impl Gateway {
     ///
     /// `/pkarr/{key}` resolves a signed HTTPS target. It serves a
     /// `{z32}.blake3.net` target inline, and redirects to any other.
+    /// `/pkarr/{app}-{key}` does the same for an app of the key.
     ///
-    /// Requests to `http://{z32}.blake3.localhost/{path}` and
-    /// `http://{z32}.pkarr.localhost/{path}` are handled like the matching
-    /// path, giving each hash and key its own browser origin. Responses to the
-    /// paths themselves are sandboxed, since they all share one origin.
+    /// Requests to `http://{z32}.blake3.localhost/{path}`,
+    /// `http://{z32}.pkarr.localhost/{path}` and
+    /// `http://{app}-{z32}.pkarr.localhost/{path}` are handled like the
+    /// matching path, giving each hash, key and app its own browser origin.
+    /// Responses to the paths themselves are sandboxed, since they all share
+    /// one origin.
     pub fn router(&self) -> Router {
         let routes = Router::new()
             .route("/pkarr/{key}", get(pkarr_redirect::redirect))
@@ -1032,8 +1036,9 @@ const SUBDOMAIN_ROUTES: [(&str, &str); 2] = [
 
 /// Rewrites a per-hash subdomain to the path that serves it.
 ///
-/// `{z32}.blake3.localhost` becomes `/blake3/{z32}`, and `{z32}.pkarr.localhost`
-/// becomes `/pkarr/{z32}`.
+/// `{z32}.blake3.localhost` becomes `/blake3/{z32}`, `{z32}.pkarr.localhost`
+/// becomes `/pkarr/{z32}`, and `{app}-{z32}.pkarr.localhost` becomes
+/// `/pkarr/{app}-{z32}`.
 async fn rewrite_subdomain(mut request: Request) -> Request {
     let host = request.uri().host().map(str::to_owned).or_else(|| {
         let host = request.headers().get(header::HOST)?.to_str().ok()?;
@@ -1049,8 +1054,13 @@ async fn rewrite_subdomain(mut request: Request) -> Request {
     let Some((label, route)) = host.as_deref().and_then(|host| {
         SUBDOMAIN_ROUTES.iter().find_map(|(suffix, route)| {
             let label = host.strip_suffix(suffix)?;
-            // Hashes and keys are both 32 bytes in z-base-32.
-            parse_z32_bytes(label).ok().map(|_| (label, route))
+            // Hashes and keys are both 32 bytes in z-base-32. A Pkarr key
+            // may have an app before it, as `<app>-<key>`.
+            let is_valid = match *route {
+                "pkarr" => label.parse::<PkarrName>().is_ok(),
+                _ => parse_z32_bytes(label).is_ok(),
+            };
+            is_valid.then_some((label, route))
         })
     }) else {
         return request;
@@ -1233,7 +1243,8 @@ impl Root {
 
     /// Creates a listing shown under another route, such as a Pkarr key.
     ///
-    /// `encoded` is the Pkarr key, whose host label is the site's group.
+    /// `encoded` is the label of a Pkarr name, `<key>` or `<app>-<key>`,
+    /// whose host label is the site's group.
     pub(crate) fn at(encoded: String, base: String, caching: Caching) -> Self {
         let group = format!("{encoded}.pkarr");
         Self {

@@ -37,8 +37,8 @@ use n0_future::{
 use tracing::{debug, warn};
 
 use crate::{
-    Gateway, HttpError, NoCollection, READ_TIMEOUT, Site, SiteError, chunks_for, could_be_hash_seq,
-    format_age, format_size, html_escape,
+    Gateway, HttpError, NoCollection, PkarrName, READ_TIMEOUT, Site, SiteError, chunks_for,
+    could_be_hash_seq, format_age, format_size, html_escape,
     site::{fetch_failed, store_failed as site_store_failed},
 };
 
@@ -458,16 +458,17 @@ impl Local {
         decode_signed_packet(&bytes).filter(|item| item.key() == key)
     }
 
-    /// Returns the newest stored record of `key`, and the record its offline content came from.
+    /// Returns the newest stored record of `name`'s key, and the record of its offline content.
     pub(crate) async fn records(
         &self,
-        key: &[u8; 32],
+        name: &PkarrName,
     ) -> (
         Option<n0_mainline::MutableItem>,
         Option<n0_mainline::MutableItem>,
     ) {
+        let key = name.key.as_bytes();
         let newest = self.record(&record_tag(key), key).await;
-        let offline = self.record(&offline_record_tag(key), key).await;
+        let offline = self.record(&offline_record_tag(name), key).await;
         (newest, offline)
     }
 
@@ -622,7 +623,7 @@ impl Local {
     }
 }
 
-/// Returns the tag of the newest verified record of the Pkarr name `key`.
+/// Returns the tag of the newest verified record of the Pkarr key `key`.
 pub(crate) fn record_tag(key: &[u8; 32]) -> String {
     format!("pkarr/{}", z32::encode(key))
 }
@@ -637,17 +638,21 @@ pub(crate) fn offline_next_tag(site: &Site) -> String {
     format!("{OFFLINE_NEXT_PREFIX}{site}")
 }
 
-/// Returns the tag of the record that points at an offline name's content.
-pub(crate) fn offline_record_tag(key: &[u8; 32]) -> String {
-    format!("offline-record/{}", z32::encode(key))
+/// Returns the tag of the record pointing at the offline content of `name`.
+///
+/// The apex of a key keeps the tag `offline-record/<key>`.
+pub(crate) fn offline_record_tag(name: &PkarrName) -> String {
+    format!("{OFFLINE_RECORD_PREFIX}{name}")
 }
 
 /// Tag prefix of the content of sites available offline.
 pub(crate) const OFFLINE_PREFIX: &str = "offline/";
 /// Tag prefix of the content sites are being saved or updated to.
 pub(crate) const OFFLINE_NEXT_PREFIX: &str = "offline-next/";
-/// Tag prefix of the newest records of Pkarr names.
+/// Tag prefix of the newest records of Pkarr keys.
 pub(crate) const RECORD_PREFIX: &str = "pkarr/";
+/// Tag prefix of the records Pkarr names available offline are served from.
+pub(crate) const OFFLINE_RECORD_PREFIX: &str = "offline-record/";
 
 /// Fetches the chunks of one blob that the store lacks.
 struct Fetcher {

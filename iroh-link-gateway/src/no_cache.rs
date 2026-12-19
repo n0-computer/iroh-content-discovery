@@ -8,7 +8,7 @@ use iroh_blobs::{Hash, format::collection::Collection};
 use n0_future::boxed::BoxStream;
 use n0_mainline::MutableItem;
 
-use crate::{Gateway, HttpError, NoCollection};
+use crate::{Gateway, HttpError, NoCollection, PkarrName};
 
 /// A store the gateway cannot have without the `cache` feature.
 #[derive(Clone)]
@@ -58,7 +58,10 @@ impl Local {
         match self {}
     }
 
-    pub(crate) async fn records(&self, _: &[u8; 32]) -> (Option<MutableItem>, Option<MutableItem>) {
+    pub(crate) async fn records(
+        &self,
+        _: &PkarrName,
+    ) -> (Option<MutableItem>, Option<MutableItem>) {
         match *self {}
     }
 
@@ -80,5 +83,5 @@ impl Gateway {
     pub(crate) async fn stop_saves(&self) {}
 
     /// Does nothing: there are no offline names.
-    pub(crate) fn follow(&self, _: &[u8; 32], _: MutableItem) {}
+    pub(crate) async fn follow_key(&self, _: &[u8; 32], _: &MutableItem) {}
 }
