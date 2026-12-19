@@ -67,7 +67,7 @@ mod site;
 /// The cache crate behind [`Gateway::with_cache`].
 #[cfg(feature = "cache")]
 pub use iroh_blobs_cache;
-pub use iroh_mainline_endpoint_discovery::{AppName, PkarrName};
+pub use iroh_mainline_endpoint_discovery::{AppName, InvalidAppName, InvalidPkarrName, PkarrName};
 #[cfg(feature = "cache")]
 pub use local::{STORE_GC_INTERVAL, open_cache};
 pub use providers::filter_verified_providers;
