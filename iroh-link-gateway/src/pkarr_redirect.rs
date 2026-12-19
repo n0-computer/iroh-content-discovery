@@ -323,8 +323,8 @@ pub(crate) async fn redirect(
 /// Each fetch metadata header of the request must allow it. A request without
 /// them counts.
 fn is_own_subresource(headers: &HeaderMap) -> bool {
-    // Browsers send fetch metadata, so other sites cannot read files the key
-    // no longer names. A document, such as a page of the current version,
+    // Browsers send fetch metadata, so other sites cannot read files the name
+    // no longer points at. A document, such as a page of the current version,
     // must not get old files. The Android app's WebView passes subresource
     // requests on without fetch metadata, and those must fall back.
     let site = headers.get("sec-fetch-site");

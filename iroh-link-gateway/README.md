@@ -236,7 +236,7 @@ request that meets all of these conditions:
 - It asks for a file. A directory of a previous content gives no listing and
   no redirect.
 - Its `Sec-Fetch-Site`, if it has one, is `same-origin`. Browsers always
-  send it, so other sites cannot read files the key no longer names.
+  send it, so other sites cannot read files the name no longer points at.
 - Its `Sec-Fetch-Dest`, if it has one, is `script`, `style`, `font`, `image`
   or `worker`, and it is no navigation. A page or a frame gets no old file,
   so a link to a path that only an old version has gives `404`.
@@ -244,14 +244,14 @@ request that meets all of these conditions:
   WebView, falls back.
 - In a browser, it comes in on the subdomain of the key or one of its apps,
   `<public-key>.pkarr.localhost` or `<app>-<public-key>.pkarr.localhost`.
-  Pages on the `/pkarr/<public-key>/` route are sandboxed, so their requests
-  are `cross-site`.
+  Pages on the `/pkarr/<public-key>/` and `/pkarr/<app>-<public-key>/` routes
+  are sandboxed, so their requests are `cross-site`.
 
 The gateway reads previous contents from memory or its store, so a miss does
 not wait for the network. If the latest previous content is not there, the
 gateway fetches it in the background, at most once every 2 minutes.
 `Gateway::shutdown` stops these fetches. A response from a previous content
-has the header `iroh-link-version: <hash>`. The key's `?debug` page lists the
+has the header `iroh-link-version: <hash>`. The name's `?debug` page lists the
 previous contents when the user opens it directly.
 
 ### Apps of a key

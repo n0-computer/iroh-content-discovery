@@ -127,8 +127,11 @@ async fn main() -> Result<()> {
     // The names as the gateway parses them from a URL: the key, and for an
     // app, the app before it in the same DNS label, `<app>-<key>`.
     let public_key = iroh::PublicKey::from_bytes(key.verifying_key().as_bytes()).anyerr()?;
-    let apps = args.apps.iter().map(|(app, target)| (Some(*app), target));
-    let names: Vec<(PkarrName, &String)> = [(None, &args.target)]
+    let apps = args
+        .apps
+        .iter()
+        .map(|(app, target)| (Some(*app), target.as_str()));
+    let names: Vec<(PkarrName, &str)> = [(None, args.target.as_str())]
         .into_iter()
         .chain(apps)
         .map(|(app, target)| {
@@ -151,7 +154,7 @@ async fn main() -> Result<()> {
 
     // The publisher holds one signed packet per key, and republishes it every
     // ten minutes. Mainline nodes drop a packet some hours after its last
-    // refresh, so the name outlives this process only by that time.
+    // refresh, so the names outlive this process only by that time.
     let publisher = PkarrPublisher::new(dht);
 
     // Each call sets the `HTTPS` record named `<key>`, or `<app>.<key>` for
@@ -189,7 +192,7 @@ async fn main() -> Result<()> {
         }
         println!("Republishing every ten minutes. Press Ctrl-C to stop.");
 
-        // From here on the publisher's task keeps the name alive.
+        // From here on the publisher's task keeps the names alive.
         std::future::pending().await
     };
 

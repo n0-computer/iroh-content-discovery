@@ -201,7 +201,7 @@ struct PkarrPage<'a> {
     /// The request's `Host` header when it came in on a Pkarr subdomain.
     host: Option<&'a str>,
     items: &'a [n0_mainline::MutableItem],
-    /// Contents this gateway served for the key before its current one, latest first.
+    /// Contents this gateway served for the name before its current one, latest first.
     previous: &'a [Hash],
 }
 
