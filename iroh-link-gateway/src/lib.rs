@@ -157,6 +157,9 @@ struct Inner {
     cache: Mutex<LruCache<Hash, Source>>,
     collections: Mutex<LruCache<Hash, CollectionSource>>,
     sizes: Mutex<LruCache<Hash, u64>>,
+    lookups: Mutex<pkarr_redirect::Lookups>,
+    /// Whether [`Gateway::shutdown`] ran. No lookup starts in the background after it.
+    is_shut_down: AtomicBool,
 }
 
 #[derive(Clone)]
@@ -187,7 +190,21 @@ impl Gateway {
             cache: Mutex::new(LruCache::new(SOURCE_SLOTS)),
             collections: Mutex::new(LruCache::new(SOURCE_SLOTS)),
             sizes: Mutex::new(LruCache::new(SIZE_SLOTS)),
+            lookups: Mutex::default(),
+            is_shut_down: AtomicBool::new(false),
         }))
+    }
+
+    /// Stops the Pkarr lookups in the background, and waits until they end.
+    ///
+    /// No lookup starts in the background afterwards. A running lookup keeps
+    /// the gateway in use for up to a minute, also after the app drops it.
+    pub async fn shutdown(&self) {
+        self.0.is_shut_down.store(true, Ordering::Relaxed);
+        let lookups = std::mem::take(&mut *self.0.lookups.lock().expect("poisoned"));
+        for lookup in lookups.into_values() {
+            lookup.stop().await;
+        }
     }
 
     /// Returns the routes for blobs and paths inside collections, plus CORS preflight.
@@ -202,7 +219,8 @@ impl Gateway {
     /// before Mainline. The gateway remembers them for the hash in memory, so
     /// requests without the query, like a page's subresources, use them too.
     ///
-    /// `/pkarr/{key}` resolves a signed HTTPS target and temporarily redirects.
+    /// `/pkarr/{key}` resolves a signed HTTPS target. It serves a
+    /// `{z32}.blake3.net` target inline, and redirects to any other.
     ///
     /// Requests to `http://{z32}.blake3.localhost/{path}` and
     /// `http://{z32}.pkarr.localhost/{path}` are handled like the matching
@@ -494,6 +512,15 @@ impl Gateway {
     }
 
     async fn collection(&self, hash: Hash) -> Result<CollectionSource, HttpError> {
+        if let Some(source) = self.cached_collection(hash) {
+            return Ok(source);
+        }
+        let connection = self.connection(hash).await?;
+        self.collection_on_connection(hash, connection).await
+    }
+
+    /// Returns the collection at `hash` if memory has it with an open connection.
+    fn cached_collection(&self, hash: Hash) -> Option<CollectionSource> {
         let cached = self
             .0
             .collections
@@ -501,14 +528,9 @@ impl Gateway {
             .expect("poisoned")
             .get(&hash)
             .cloned();
-        if let Some(source) = cached
-            && source.connection.close_reason().is_none()
-        {
-            debug!(%hash, "reusing cached collection");
-            return Ok(source);
-        }
-        let connection = self.connection(hash).await?;
-        self.collection_on_connection(hash, connection).await
+        let source = cached.filter(|source| source.connection.close_reason().is_none())?;
+        debug!(%hash, "reusing cached collection");
+        Some(source)
     }
 
     async fn collection_on_connection(
@@ -516,22 +538,19 @@ impl Gateway {
         hash: Hash,
         connection: Connection,
     ) -> Result<CollectionSource, HttpError> {
-        let cached = self
-            .0
-            .collections
-            .lock()
-            .expect("poisoned")
-            .get(&hash)
-            .cloned();
-        if let Some(source) = cached
-            && source.connection.close_reason().is_none()
-        {
-            return Ok(source);
-        }
-        debug!(%hash, "reading collection");
-        let collection = read_collection(&connection, hash)
+        self.read_collection_on(hash, connection.clone())
             .await
-            .map_err(|error| classify_collection_error(&connection, hash, error))?;
+            .map_err(|error| classify_collection_error(&connection, hash, error))
+    }
+
+    /// Reads the collection at `hash` over `connection`, and keeps it in memory.
+    async fn read_collection_on(
+        &self,
+        hash: Hash,
+        connection: Connection,
+    ) -> Result<CollectionSource, ReadCollectionError> {
+        debug!(%hash, "reading collection");
+        let collection = read_collection(&connection, hash).await?;
         debug!(%hash, entries = collection.iter().count(), "collection ready");
         let source = CollectionSource {
             connection,
@@ -1015,6 +1034,13 @@ fn parse_path_hash(encoded: &str) -> Result<Hash, HttpError> {
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid z-base-32 BLAKE3 hash"))
 }
 
+/// The query, method and headers of an HTTP request for content.
+pub(crate) struct RequestParts {
+    pub(crate) query: Option<String>,
+    pub(crate) method: Method,
+    pub(crate) headers: HeaderMap,
+}
+
 async fn blob(
     State(gateway): State<Gateway>,
     Path(encoded): Path<String>,
@@ -1027,7 +1053,12 @@ async fn blob(
     // A subdomain's root is `/`, which the rewrite routes here without a slash.
     let slash = subdomain.is_some();
     let root = Root::new(encoded, subdomain);
-    serve_root(&gateway, root, hash, slash, query, method, headers).await
+    let request = RequestParts {
+        query,
+        method,
+        headers,
+    };
+    serve_root(&gateway, root, hash, slash, request).await
 }
 
 /// Serves the root of `hash`: a blob, or the top directory if it is a collection.
@@ -1036,13 +1067,12 @@ async fn blob(
 /// must before an `index.html` with relative links can be served from it.
 pub(crate) async fn serve_root(
     gateway: &Gateway,
-    root: Root,
+    mut root: Root,
     hash: Hash,
     slash: bool,
-    query: Option<String>,
-    method: Method,
-    headers: HeaderMap,
+    request: RequestParts,
 ) -> Result<Response, HttpError> {
+    let query = &request.query;
     gateway.0.hints.add_from_query(hash, query.as_deref())?;
     if has_flag(query.as_deref(), "debug") {
         return Ok(debug_page::providers(gateway, hash).await);
@@ -1055,38 +1085,25 @@ pub(crate) async fn serve_root(
         let collection = tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash))
             .await
             .map_err(HttpError::timeout)??;
-        return collection_entry(gateway, &root, collection, url_path, query, method, headers)
-            .await;
+        return collection_entry(gateway, &root, collection, url_path, &request).await;
     }
     let source = tokio::time::timeout(LOOKUP_TIMEOUT, gateway.source(hash))
         .await
         .map_err(HttpError::timeout)??;
     // `?download` saves a collection root as the hash sequence it is.
-    if !download
-        && source.size >= 32
-        && source.size.is_multiple_of(32)
-        && source.size <= MAX_COLLECTION_ROOT_BYTES
-        && let Ok(Ok(collection)) = tokio::time::timeout(
-            COLLECTION_PROBE_TIMEOUT,
-            gateway.collection_on_connection(hash, source.connection.clone()),
-        )
-        .await
-    {
-        return collection_entry(gateway, &root, collection, url_path, query, method, headers)
-            .await;
+    if !download && could_be_hash_seq(source.size) {
+        match probe_collection(gateway, hash, source.connection.clone()).await {
+            Ok(collection) => {
+                return collection_entry(gateway, &root, collection, url_path, &request).await;
+            }
+            Err(NoCollection::Raw) => {}
+            // The browser must not keep a possible collection as bytes.
+            Err(NoCollection::Unknown) => root.caching = Caching::Revalidate,
+        }
     }
     let encoded = z32::encode(hash.as_bytes());
     let download = download.then(|| encoded.clone());
-    serve_blob(
-        source,
-        hash,
-        &encoded,
-        download,
-        root.caching,
-        method,
-        headers,
-    )
-    .await
+    serve_blob(source, hash, &encoded, download, root.caching, &request).await
 }
 
 async fn collection_root(
@@ -1118,7 +1135,12 @@ async fn collection_path(
 ) -> Result<Response, HttpError> {
     let hash = parse_path_hash(&encoded)?;
     let root = Root::new(encoded, subdomain);
-    serve_path(gateway, root, hash, path, query, method, headers).await
+    let request = RequestParts {
+        query,
+        method,
+        headers,
+    };
+    serve_path(gateway, root, hash, path, request).await
 }
 
 /// Serves `path` inside the collection rooted at `hash`.
@@ -1127,10 +1149,9 @@ pub(crate) async fn serve_path(
     root: Root,
     hash: Hash,
     path: String,
-    query: Option<String>,
-    method: Method,
-    headers: HeaderMap,
+    request: RequestParts,
 ) -> Result<Response, HttpError> {
+    let query = &request.query;
     gateway.0.hints.add_from_query(hash, query.as_deref())?;
     // Providers are per root hash, so `?debug` shows the same page on any path.
     if has_flag(query.as_deref(), "debug") {
@@ -1140,7 +1161,48 @@ pub(crate) async fn serve_path(
         .await
         .map_err(HttpError::timeout)??;
     let path = format!("/{}", path.strip_prefix('/').unwrap_or(&path));
-    collection_entry(&gateway, &root, collection, &path, query, method, headers).await
+    collection_entry(&gateway, &root, collection, &path, &request).await
+}
+
+/// Returns the collection at `hash` if it is one, or else what is known about the root.
+///
+/// Without an answer over `connection` within [`COLLECTION_PROBE_TIMEOUT`],
+/// the root is [`NoCollection::Unknown`].
+async fn probe_collection(
+    gateway: &Gateway,
+    hash: Hash,
+    connection: Connection,
+) -> Result<CollectionSource, NoCollection> {
+    if let Some(source) = gateway.cached_collection(hash) {
+        return Ok(source);
+    }
+    let read = tokio::time::timeout(
+        COLLECTION_PROBE_TIMEOUT,
+        gateway.read_collection_on(hash, connection),
+    );
+    match read.await {
+        Ok(Ok(source)) => Ok(source),
+        Ok(Err(ReadCollectionError::NotCollection(_))) => Err(NoCollection::Raw),
+        Ok(Err(error)) => {
+            debug!(%hash, %error, "cannot tell whether the root is a collection");
+            Err(NoCollection::Unknown)
+        }
+        Err(_) => Err(NoCollection::Unknown),
+    }
+}
+
+/// Why no collection is at hand for a root.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoCollection {
+    /// The root is a raw blob.
+    Raw,
+    /// Nobody can tell yet: the root, or the name list it names, could not be read.
+    Unknown,
+}
+
+/// Returns whether a blob of `size` bytes can be a collection root.
+fn could_be_hash_seq(size: u64) -> bool {
+    size >= 32 && size.is_multiple_of(32) && size <= MAX_COLLECTION_ROOT_BYTES
 }
 
 /// Serves the file at `url_path` in a collection, or the directory there.
@@ -1153,10 +1215,9 @@ async fn collection_entry(
     root: &Root,
     source: CollectionSource,
     url_path: &str,
-    query: Option<String>,
-    method: Method,
-    headers: HeaderMap,
+    request: &RequestParts,
 ) -> Result<Response, HttpError> {
+    let query = &request.query;
     let CollectionSource {
         collection,
         connection,
@@ -1197,8 +1258,7 @@ async fn collection_entry(
             &z32::encode(hash.as_bytes()),
             download,
             root.caching,
-            method,
-            headers,
+            request,
         )
         .await;
     }
@@ -1214,7 +1274,7 @@ async fn collection_entry(
     {
         if !slash {
             let mut location = root.link(&dir);
-            if let Some(query) = &query {
+            if let Some(query) = query {
                 location.push('?');
                 location.push_str(query);
             }
@@ -1239,8 +1299,7 @@ async fn collection_entry(
             &z32::encode(hash.as_bytes()),
             download,
             root.caching,
-            method,
-            headers,
+            request,
         )
         .await;
     }
@@ -1443,9 +1502,11 @@ async fn serve_blob(
     encoded: &str,
     download: Option<String>,
     caching: Caching,
-    method: Method,
-    headers: HeaderMap,
+    request: &RequestParts,
 ) -> Result<Response, HttpError> {
+    let RequestParts {
+        method, headers, ..
+    } = request;
     let etag = format!("\"{encoded}\"");
     let builder = Response::builder()
         .header(header::CONTENT_TYPE, &source.mime)
@@ -1620,36 +1681,121 @@ async fn start(
 
 /// Returns the failure for a read of the collection `hash` that failed with `error`.
 ///
-/// A closed connection says nothing about the blob, so that failure passes
-/// by itself. Any other failure means the blob is no collection.
+/// A root read as no collection is a client error. Any other failure says
+/// nothing about the blob, so it passes by itself.
 fn classify_collection_error(
     connection: &Connection,
     hash: Hash,
-    error: n0_error::AnyError,
+    error: ReadCollectionError,
 ) -> HttpError {
-    debug!(%hash, ?error, "read collection failed");
-    if connection.close_reason().is_some() {
-        return HttpError::transient(
-            StatusCode::BAD_GATEWAY,
-            "the connection to the provider closed",
-            error_page::RETRY_SOON,
-        );
+    debug!(%hash, %error, "read collection failed");
+    if let ReadCollectionError::NotCollection(_) = error {
+        return HttpError::new(StatusCode::UNPROCESSABLE_ENTITY, "not a collection");
     }
-    HttpError::new(StatusCode::UNPROCESSABLE_ENTITY, "not a collection")
+    let message = if connection.close_reason().is_some() {
+        "the connection to the provider closed"
+    } else {
+        "cannot read the collection"
+    };
+    HttpError::transient(StatusCode::BAD_GATEWAY, message, error_page::RETRY_SOON)
 }
 
-async fn read_collection(connection: &Connection, hash: Hash) -> n0_error::Result<Collection> {
+/// Why a collection could not be read.
+#[derive(Debug)]
+enum ReadCollectionError {
+    /// The root was read, or its size seen, and it is no collection.
+    NotCollection(n0_error::AnyError),
+    /// The root or its name list could not be read, so it may be a collection.
+    Unreadable(n0_error::AnyError),
+}
+
+impl std::fmt::Display for ReadCollectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotCollection(error) | Self::Unreadable(error) => write!(f, "{error:#}"),
+        }
+    }
+}
+
+/// Reads the collection at `hash` over `connection`.
+///
+/// A root the provider sends is no collection if it does not parse, or if
+/// the read of its metadata fails on an open connection. Any other failure
+/// leaves the root unreadable.
+async fn read_collection(
+    connection: &Connection,
+    hash: Hash,
+) -> Result<Collection, ReadCollectionError> {
     let request = GetRequest::new(
         hash,
         ChunkRangesSeq::from_ranges([ChunkRanges::all(), ChunkRanges::all()]),
     );
-    let connected = fsm::start(connection.clone(), request, Default::default())
-        .next()
-        .await?;
-    let ConnectedNext::StartRoot(root) = connected.next().await? else {
-        bail_any!("expected collection root");
+    let read = async {
+        let connected = fsm::start(connection.clone(), request, Default::default())
+            .next()
+            .await?;
+        let ConnectedNext::StartRoot(root) = connected.next().await? else {
+            bail_any!("expected collection root");
+        };
+        let (content, size) = root.next().next().await?;
+        if size > MAX_COLLECTION_ROOT_BYTES || !size.is_multiple_of(32) {
+            return Ok(Err(root_size_error(size)));
+        }
+        read_blob_content(content, size, MAX_COLLECTION_ROOT_BYTES)
+            .await
+            .map(Ok)
     };
-    let (end, links) = read_collection_blob(root.next(), MAX_COLLECTION_ROOT_BYTES).await?;
+    let (end, links) = match read.await {
+        Ok(root) => root.map_err(ReadCollectionError::NotCollection)?,
+        // A provider without the metadata may reset the stream before the root
+        // arrives. If it then sends the root alone, the root is no collection.
+        Err(error) => {
+            return Err(match read_blob_root(connection, hash).await {
+                Ok(()) => ReadCollectionError::NotCollection(error),
+                Err(root_error @ ReadCollectionError::NotCollection(_)) => root_error,
+                Err(ReadCollectionError::Unreadable(_)) => ReadCollectionError::Unreadable(error),
+            });
+        }
+    };
+    // After the connection closed, a failed read does not show that the root is no collection.
+    parse_collection(end, links).await.map_err(|error| {
+        if connection.close_reason().is_some() {
+            ReadCollectionError::Unreadable(error)
+        } else {
+            ReadCollectionError::NotCollection(error)
+        }
+    })
+}
+
+/// Returns the error for a root of `size` bytes that is no collection root.
+fn root_size_error(size: u64) -> n0_error::AnyError {
+    anyerr!(
+        "collection root is {size} bytes, no hash sequence within its {MAX_COLLECTION_ROOT_BYTES} byte limit"
+    )
+}
+
+/// Reads the blob `hash`, and fails as no collection if it is above a root's size limit.
+async fn read_blob_root(connection: &Connection, hash: Hash) -> Result<(), ReadCollectionError> {
+    let read = async {
+        let (content, size) = start(connection, hash, ChunkRanges::all()).await?;
+        if size > MAX_COLLECTION_ROOT_BYTES {
+            return Ok(Err(root_size_error(size)));
+        }
+        let (end, _) = read_blob_content(content, size, MAX_COLLECTION_ROOT_BYTES).await?;
+        let EndBlobNext::Closing(closing) = end.next() else {
+            bail_any!("unexpected child blob");
+        };
+        closing.next().await?;
+        Ok(Ok(()))
+    };
+    match read.await {
+        Ok(result) => result.map_err(ReadCollectionError::NotCollection),
+        Err(error) => Err(ReadCollectionError::Unreadable(error)),
+    }
+}
+
+/// Reads the rest of a collection whose root, `links`, has been read.
+async fn parse_collection(end: AtEndBlob, links: Vec<u8>) -> n0_error::Result<Collection> {
     let mut links = HashSeq::new(links.into()).ok_or_else(|| anyerr!("invalid hash sequence"))?;
     let meta_hash = links
         .pop_front()
@@ -1681,13 +1827,22 @@ async fn read_collection_blob(
     header: AtBlobHeader,
     limit: u64,
 ) -> n0_error::Result<(AtEndBlob, Vec<u8>)> {
-    let (mut content, size) = header.next().await?;
+    let (content, size) = header.next().await?;
     // The size header is untrusted: use it only to reject oversized responses,
     // and enforce the limit again while collecting Bao-verified bytes.
     ensure_any!(
         size <= limit,
         "collection component is {size} bytes, above its {limit} byte limit"
     );
+    read_blob_content(content, size, limit).await
+}
+
+/// Collects the Bao-verified bytes of a blob of `size`, at most `limit`.
+async fn read_blob_content(
+    mut content: AtBlobContent,
+    size: u64,
+    limit: u64,
+) -> n0_error::Result<(AtEndBlob, Vec<u8>)> {
     let mut bytes = Vec::new();
     loop {
         match content.next().await {
@@ -1820,7 +1975,13 @@ fn stream_content(
 #[cfg(test)]
 mod tests {
     use iroh::endpoint::presets;
-    use iroh_blobs::{BlobsProtocol, store::mem::MemStore};
+    use iroh_blobs::{
+        BlobsProtocol,
+        provider::events::{EventMask, EventSender, ProviderMessage, ThrottleMode},
+        store::mem::MemStore,
+    };
+    use iroh_mainline_endpoint_discovery::{AddrIndex, UdpClient};
+    use n0_mainline::Dht;
 
     use super::*;
 
@@ -1945,10 +2106,16 @@ mod tests {
         assert!(started.elapsed() < PROVIDER_BACKOFF);
     }
 
+    #[test]
+    fn hash_sequence_sizes() {
+        assert!(!could_be_hash_seq(0));
+        assert!(!could_be_hash_seq(33));
+        assert!(could_be_hash_seq(64));
+        assert!(!could_be_hash_seq(MAX_COLLECTION_ROOT_BYTES + 32));
+    }
+
     #[tokio::test]
     async fn a_remembered_timeout_is_a_gateway_timeout() {
-        use iroh_mainline_endpoint_discovery::{AddrIndex, UdpClient};
-        use n0_mainline::Dht;
         use provider_cache::Miss;
 
         let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
@@ -1963,7 +2130,9 @@ mod tests {
         endpoint.close().await;
     }
 
-    async fn setup_provider() -> (MemStore, iroh::protocol::Router, Endpoint, Connection) {
+    async fn setup_provider(
+        events: Option<EventSender>,
+    ) -> (MemStore, iroh::protocol::Router, Endpoint, Connection) {
         let store = MemStore::new();
         let provider = Endpoint::builder(presets::Minimal)
             .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
@@ -1972,7 +2141,7 @@ mod tests {
             .await
             .unwrap();
         let router = iroh::protocol::Router::builder(provider.clone())
-            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, None))
+            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, events))
             .spawn();
         let client = Endpoint::builder(presets::Minimal).bind().await.unwrap();
         let connection = client
@@ -1985,7 +2154,7 @@ mod tests {
     #[tokio::test]
     async fn collection_limits_cover_root_and_names() {
         tokio::time::timeout(Duration::from_secs(30), async {
-            let (store, router, client, connection) = setup_provider().await;
+            let (store, router, client, connection) = setup_provider(None).await;
             let child = Hash::new(b"file content need not be downloaded");
 
             // Empty collections and a name list exactly at its budget work.
@@ -2025,6 +2194,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("byte limit"), "{error:#}");
+            assert!(matches!(error, ReadCollectionError::NotCollection(_)));
 
             // A forged name count is rejected before allocating its strings.
             let meta = store
@@ -2052,9 +2222,26 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("byte limit"), "{error:#}");
+            assert!(matches!(error, ReadCollectionError::NotCollection(_)));
             let failure = classify_collection_error(&connection, oversized_root.hash, error);
             assert_eq!(failure.status, StatusCode::UNPROCESSABLE_ENTITY);
             assert_eq!(failure.retry, None);
+
+            // A raw blob of a hash sequence's size is no collection.
+            let raw = store.blobs().add_bytes(vec![7; 64]).await.unwrap();
+            let error = read_collection(&connection, raw.hash).await.unwrap_err();
+            assert!(
+                matches!(error, ReadCollectionError::NotCollection(_)),
+                "{error}"
+            );
+            // A root the provider cannot send is not taken for a raw blob.
+            let error = read_collection(&connection, Hash::new(b"not provided"))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(error, ReadCollectionError::Unreadable(_)),
+                "{error}"
+            );
 
             client.close().await;
             router.shutdown().await.unwrap();
@@ -2065,7 +2252,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_collection_read_on_a_closed_connection_is_retried() {
-        let (store, router, client, connection) = setup_provider().await;
+        let (store, router, client, connection) = setup_provider(None).await;
         let tag = Collection::default().store(&store).await.unwrap();
         connection.close(0u32.into(), b"gone");
         let error = read_collection(&connection, tag.hash()).await.unwrap_err();
@@ -2074,6 +2261,66 @@ mod tests {
         assert_eq!(failure.retry, Some(error_page::RETRY_SOON));
         client.close().await;
         router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_probe_tells_a_raw_blob_from_an_unreadable_root() {
+        let (store, router, client, connection) = setup_provider(None).await;
+        let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
+        let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
+        let gateway = Gateway::new(client.clone(), Resolver::new(dht, index));
+        let raw = store.blobs().add_bytes(vec![7; 64]).await.unwrap();
+        let probe = probe_collection(&gateway, raw.hash, connection.clone()).await;
+        assert_eq!(probe.err(), Some(NoCollection::Raw));
+        let missing = Hash::new(b"not provided");
+        let probe = probe_collection(&gateway, missing, connection).await;
+        assert_eq!(probe.err(), Some(NoCollection::Unknown));
+        client.close().await;
+        router.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_connection_closed_after_the_root_leaves_the_collection_unreadable() {
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let (events, mut messages) = EventSender::channel(
+                8,
+                EventMask {
+                    throttle: ThrottleMode::Intercept,
+                    ..EventMask::DEFAULT
+                },
+            );
+            let (store, router, client, connection) = setup_provider(Some(events)).await;
+            let collection = Collection::from_iter([("a", Hash::new(b"a"))]);
+            let tag = collection.store(&store).await.unwrap();
+            let hash = tag.hash();
+            let read = tokio::spawn({
+                let connection = connection.clone();
+                async move { read_collection(&connection, hash).await }
+            });
+            // The provider asks before it sends more than the root.
+            let _throttle = loop {
+                match messages.recv().await.unwrap() {
+                    ProviderMessage::Throttle(throttle) => break throttle,
+                    _ => continue,
+                }
+            };
+            while connection.stats().frame_rx.stream == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            connection.close(0u32.into(), b"gone");
+            let error = read.await.unwrap().unwrap_err();
+            assert!(
+                matches!(error, ReadCollectionError::Unreadable(_)),
+                "{error}"
+            );
+            let failure = classify_collection_error(&connection, hash, error);
+            assert_eq!(failure.status, StatusCode::BAD_GATEWAY);
+            assert_eq!(failure.retry, Some(error_page::RETRY_SOON));
+            client.close().await;
+            router.shutdown().await.unwrap();
+        })
+        .await
+        .expect("closed connection test timed out");
     }
 
     #[test]
