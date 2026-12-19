@@ -189,7 +189,7 @@ pub(crate) async fn pkarr(
             snapshots.show(format!("{body}{}", status("Done."))).await;
         },
     );
-    // The contents served before tell which pages the user opened.
+    // The list of previous contents shows which pages the user opened.
     response.extensions_mut().insert(Private);
     response
 }

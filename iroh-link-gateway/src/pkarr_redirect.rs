@@ -308,7 +308,7 @@ pub(crate) async fn redirect(
         .into_response())
 }
 
-/// Returns whether a page of the key loads the request as a script, style, font, image or worker.
+/// Returns whether a page of the key loads the request as one of the [`SUBRESOURCES`].
 ///
 /// A request without fetch metadata does not count.
 fn is_own_subresource(headers: &HeaderMap) -> bool {

@@ -267,7 +267,7 @@ async fn other_sites_get_the_current_version_only() {
 }
 
 #[tokio::test]
-async fn a_document_or_a_request_without_fetch_metadata_gets_the_miss() {
+async fn a_document_or_a_request_without_fetch_metadata_gets_a_404() {
     within(60, async {
         let name = Name::new().await;
         let one = name
