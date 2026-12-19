@@ -19,14 +19,14 @@ pub(crate) const NOT_CONNECTED: HttpError = HttpError {
     kind: ErrorKind::General,
 };
 
-/// What Mainline knows about a target, after one lookup or after all retries.
+/// What Mainline and the Pkarr relays know about a target, after one lookup or after all retries.
 #[derive(Debug)]
 pub(crate) enum Outcome<T> {
     /// The lookup found what it looked for.
     Found(T),
-    /// Nodes answered, but none had it.
+    /// Nodes or relays answered, but none had it.
     NotFound,
-    /// No node answered.
+    /// No node or relay answered.
     NotConnected,
 }
 

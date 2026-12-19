@@ -55,6 +55,8 @@ mod error_page;
 mod hints;
 mod mainline;
 mod pkarr_redirect;
+mod pkarr_relay;
+pub use pkarr_relay::PkarrRelays;
 mod provider_cache;
 mod providers;
 mod ranges;
@@ -147,6 +149,8 @@ pub struct Gateway(Arc<Inner>);
 struct Inner {
     endpoint: Endpoint,
     resolver: Resolver,
+    /// HTTP relays asked together with Mainline for Pkarr packets.
+    pkarr_relays: Mutex<Option<PkarrRelays>>,
     classifier: MimeClassifier,
     pkarr: Mutex<pkarr_redirect::Cache>,
     /// Recently verified providers and recently failed lookups, per hash.
@@ -180,6 +184,7 @@ impl Gateway {
         Self(Arc::new(Inner {
             endpoint,
             resolver,
+            pkarr_relays: Mutex::default(),
             classifier: MimeClassifier::new(),
             pkarr: Mutex::new(pkarr_redirect::Cache::default()),
             providers: Arc::default(),
@@ -188,6 +193,15 @@ impl Gateway {
             collections: Mutex::new(LruCache::new(SOURCE_SLOTS)),
             sizes: Mutex::new(LruCache::new(SIZE_SLOTS)),
         }))
+    }
+
+    /// Sets or replaces the HTTP relays asked for Pkarr packets, or turns them off with `None`.
+    ///
+    /// Relays help where Mainline is out of reach, as on a network that
+    /// blocks UDP. Each relay learns every key this gateway looks up and does
+    /// not have in its cache. The relays apply to every clone of the gateway.
+    pub fn set_pkarr_relays(&self, relays: Option<PkarrRelays>) {
+        *self.0.pkarr_relays.lock().expect("poisoned") = relays;
     }
 
     /// Returns the routes for blobs and paths inside collections, plus CORS preflight.

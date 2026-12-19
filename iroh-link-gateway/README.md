@@ -194,6 +194,17 @@ an empty lookup twice, after 1 and 2 seconds. Then it answers `503` "not
 connected to the network yet" if no node answered any of the lookups, and
 `404` otherwise.
 
+`--pkarr-relay URL` (`IROH_PKARR_RELAYS`, comma separated) names HTTP Pkarr
+relays, for example `https://relay.pkarr.org`. The gateway asks them at the same
+time as Mainline, and the newest packet wins. Once Mainline or a relay has found
+a packet, the other relays get only 300 ms more to answer. A relay packet waits
+for the first Mainline lookup to end, and then skips the retries. A packet from
+a relay must verify like one from Mainline, and it also replaces the `502` of a
+stopped Mainline node. If a relay answers that it has no packet, the gateway
+answers `404` instead of `503`, even when no Mainline node answered. Relay
+failures log at most one warning per minute, across all relays. No relay is
+asked by default, since a relay learns each key that the gateway looks up.
+
 Invalid keys return `400`, missing packets `404`, no answer from Mainline `503`,
 packets without a supported HTTPS target `422`, invalid packets or a stopped
 Mainline node `502`, and lookup timeouts `504`. Only failures that pass by
@@ -327,9 +338,10 @@ Query flags:
   content: every peer Mainline returns for the root hash (IP and port), the
   endpoint the address index has for it or why there is none, and how long a
   probe of that endpoint took or why it failed. On a Pkarr URL it shows every
-  answer for the key, the newest record in the zone format the iroh-share GUI
-  uses, and a link to the debug page of the content it points to. It bypasses all caches
-  and takes up to about half a minute. Providers that links named for the hash
+  answer Mainline returns for the key, the newest record in the zone format
+  the iroh-share GUI uses, and a link to the debug page of the content it
+  points to. It does not ask the Pkarr relays. It bypasses all caches and
+  takes up to about half a minute. Providers that links named for the hash
   are listed and probed first.
 
 The gateway discovers the provider
