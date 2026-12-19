@@ -46,6 +46,9 @@ const MAX_CACHE_TTL: Duration = Duration::from_secs(30);
 /// lookup would cost seconds, so we take the newest answer within this window.
 const NEWEST_GRACE: Duration = Duration::from_millis(300);
 
+/// How long a lookup may take before a stored record answers a request.
+const KEPT_RECORD_WAIT: Duration = Duration::from_secs(3);
+
 /// Mainline lookups of a key while they end without an answer.
 const QUERY_ATTEMPTS: u32 = 3;
 
@@ -67,13 +70,19 @@ impl Default for Cache {
 }
 
 impl Cache {
+    /// Forgets the record of `key`.
+    pub(crate) fn remove(&mut self, key: &[u8; 32]) {
+        self.0.pop(key);
+    }
+
     fn get(&mut self, key: &[u8; 32], now: Instant) -> Option<n0_mainline::MutableItem> {
         if self.0.peek(key).is_some_and(|(expires, _)| *expires <= now) {
-            self.0.pop(key);
+            self.remove(key);
         }
         self.0.get(key).map(|(_, item)| item.clone())
     }
 
+    /// Caches `item` unless an unexpired packet with a higher sequence number is cached.
     fn insert(
         &mut self,
         key: [u8; 32],
@@ -81,6 +90,15 @@ impl Cache {
         packet: &Packet<'_>,
         now: Instant,
     ) {
+        // Lookups of a key can end in any order, and one that reached only
+        // stale nodes ends with an older packet.
+        if self
+            .0
+            .peek(&key)
+            .is_some_and(|(expires, cached)| *expires > now && cached.seq() > item.seq())
+        {
+            return;
+        }
         // Using the minimum answer TTL is conservative when a packet contains
         // multiple records. Zero TTL explicitly disables caching.
         let ttl = Duration::from_secs(
@@ -137,6 +155,11 @@ pub(crate) async fn redirect(
     } else {
         find_record(&gateway, key).await?
     };
+    debug!(
+        key = encoded,
+        elapsed_ms = started.elapsed().as_millis(),
+        "Pkarr record ready"
+    );
     let packet = Packet::parse(item.value()).map_err(|error| {
         warn!(%error, "invalid Pkarr DNS packet");
         HttpError::new(StatusCode::BAD_GATEWAY, "invalid Pkarr DNS packet")
@@ -219,13 +242,58 @@ impl BackgroundLookup {
     }
 }
 
-/// Looks up the newest record of `key`, with one search for all its requests.
+/// Looks up the newest record of `key`, or after [`KEPT_RECORD_WAIT`] uses a stored one.
 ///
-/// The lookup goes on in the background after the request ends, so a later
-/// request finds its result in the packet cache.
+/// The stored record is the newest whose content is complete, else the
+/// newest. The lookup goes on in the background after the request ends, so
+/// a later request finds its result in the packet cache.
 async fn find_record(gateway: &Gateway, key: [u8; 32]) -> Result<MutableItem, HttpError> {
-    let Some(mut result) = join_or_start_lookup(gateway, key) else {
-        return resolve_and_cache(gateway, key).await;
+    let (newest, offline) = match &gateway.0.local {
+        Some(local) => local.records(&key).await,
+        None => (None, None),
+    };
+    let lookup = wait_for_lookup(gateway, key, offline.as_ref().map(MutableItem::seq));
+    let mut records: Vec<_> = [newest, offline].into_iter().flatten().collect();
+    records.sort_by_key(|item| std::cmp::Reverse(item.seq()));
+    let Some(mut stored) = records.first().cloned() else {
+        return lookup.await;
+    };
+    let reason = match tokio::time::timeout(KEPT_RECORD_WAIT, lookup).await {
+        Ok(Ok(item)) => return Ok(item),
+        Ok(Err(error)) => error.message,
+        Err(_) => "Pkarr lookup is slow".into(),
+    };
+    if let Some(local) = &gateway.0.local {
+        for item in &records {
+            if let Some(root) = record_content(item)
+                && local.complete(root).await
+            {
+                stored = item.clone();
+                break;
+            }
+        }
+    }
+    debug!(
+        key = %z32::encode(&key),
+        %reason,
+        sequence = stored.seq(),
+        "using a stored Pkarr record"
+    );
+    cache_record(gateway, key, &stored);
+    Ok(stored)
+}
+
+/// Waits for the lookup of `key`, with one search for all its requests and saves.
+///
+/// A record newer than `offline`, the sequence number of an offline name's
+/// record, starts an update of the name.
+pub(crate) async fn wait_for_lookup(
+    gateway: &Gateway,
+    key: [u8; 32],
+    offline: Option<i64>,
+) -> Result<MutableItem, HttpError> {
+    let Some(mut result) = join_or_start_lookup(gateway, key, offline) else {
+        return resolve_and_cache(gateway, key, offline).await;
     };
     let found = result
         .wait_for(Option::is_some)
@@ -246,6 +314,7 @@ async fn find_record(gateway: &Gateway, key: [u8; 32]) -> Result<MutableItem, Ht
 fn join_or_start_lookup(
     gateway: &Gateway,
     key: [u8; 32],
+    offline: Option<i64>,
 ) -> Option<watch::Receiver<Option<Result<MutableItem, HttpError>>>> {
     let mut lookups = gateway.0.lookups.lock().expect("poisoned");
     if let Some(running) = lookups.get(&key)
@@ -268,7 +337,7 @@ fn join_or_start_lookup(
     let task = n0_future::task::spawn({
         let gateway = gateway.clone();
         async move {
-            let result = resolve_and_cache(&gateway, key).await;
+            let result = resolve_and_cache(&gateway, key, offline).await;
             sender.send_replace(Some(result));
         }
     });
@@ -282,10 +351,17 @@ fn join_or_start_lookup(
     Some(receiver)
 }
 
-/// Looks `key` up with its retries, and caches the record for its TTL.
-async fn resolve_and_cache(gateway: &Gateway, key: [u8; 32]) -> Result<MutableItem, HttpError> {
+/// Looks `key` up with its retries, then stores and caches the record.
+///
+/// A record newer than `offline` starts an update of the offline name.
+async fn resolve_and_cache(
+    gateway: &Gateway,
+    key: [u8; 32],
+    offline: Option<i64>,
+) -> Result<MutableItem, HttpError> {
+    let resolver = gateway.resolver().await?;
     let started = Instant::now();
-    let item = tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
+    let found = tokio::time::timeout(LOOKUP_TIMEOUT, resolve(resolver.dht(), &key))
         .await
         .map_err(|_| {
             warn_every!(
@@ -300,6 +376,19 @@ async fn resolve_and_cache(gateway: &Gateway, key: [u8; 32]) -> Result<MutableIt
                 RETRY_SOON,
             )
         })??;
+    let item = match &gateway.0.local {
+        Some(local) => local.keep_record(&key, &found).await,
+        None => found,
+    };
+    if offline.is_some_and(|offline| item.seq() > offline) {
+        gateway.follow(&key, item.clone());
+    }
+    cache_record(gateway, key, &item);
+    Ok(item)
+}
+
+/// Caches `item` for its TTL, if its packet parses.
+fn cache_record(gateway: &Gateway, key: [u8; 32], item: &MutableItem) {
     if let Ok(packet) = Packet::parse(item.value()) {
         gateway.0.pkarr.lock().expect("poisoned").insert(
             key,
@@ -308,7 +397,14 @@ async fn resolve_and_cache(gateway: &Gateway, key: [u8; 32]) -> Result<MutableIt
             Instant::now(),
         );
     }
-    Ok(item)
+}
+
+/// Returns the content a Pkarr record points at, if it points at content.
+pub(crate) fn record_content(item: &MutableItem) -> Option<iroh_blobs::Hash> {
+    let packet = Packet::parse(item.value()).ok()?;
+    target(&packet, &z32::encode(item.key()))
+        .as_deref()
+        .and_then(content_hash)
 }
 
 /// Returns the hash when a target names content, as `<z32>.blake3.net`.
@@ -624,15 +720,15 @@ mod tests {
     async fn requests_for_a_key_share_its_lookup_up_to_a_limit() {
         let (gateway, endpoint) = setup_gateway().await;
         // The lookups cannot end before the test awaits.
-        let first = join_or_start_lookup(&gateway, [0; 32]).unwrap();
-        let again = join_or_start_lookup(&gateway, [0; 32]).unwrap();
+        let first = join_or_start_lookup(&gateway, [0; 32], None).unwrap();
+        let again = join_or_start_lookup(&gateway, [0; 32], None).unwrap();
         assert!(first.same_channel(&again));
         for index in 1..MAX_LOOKUPS {
             let key = [u8::try_from(index).unwrap(); 32];
-            assert!(join_or_start_lookup(&gateway, key).is_some());
+            assert!(join_or_start_lookup(&gateway, key, None).is_some());
         }
-        assert!(join_or_start_lookup(&gateway, [u8::MAX; 32]).is_none());
-        assert!(join_or_start_lookup(&gateway, [0; 32]).is_some());
+        assert!(join_or_start_lookup(&gateway, [u8::MAX; 32], None).is_none());
+        assert!(join_or_start_lookup(&gateway, [0; 32], None).is_some());
         assert_eq!(gateway.0.lookups.lock().unwrap().len(), MAX_LOOKUPS);
         endpoint.close().await;
     }
@@ -640,11 +736,11 @@ mod tests {
     #[tokio::test]
     async fn shutdown_stops_the_lookups_in_the_background() {
         let (gateway, endpoint) = setup_gateway().await;
-        let mut result = join_or_start_lookup(&gateway, [0; 32]).unwrap();
+        let mut result = join_or_start_lookup(&gateway, [0; 32], None).unwrap();
         gateway.shutdown().await;
         assert!(gateway.0.lookups.lock().unwrap().is_empty());
         assert!(result.wait_for(Option::is_some).await.is_err());
-        assert!(join_or_start_lookup(&gateway, [1; 32]).is_none());
+        assert!(join_or_start_lookup(&gateway, [1; 32], None).is_none());
         endpoint.close().await;
     }
 
@@ -714,6 +810,25 @@ mod tests {
         let mut cache = Cache::default();
         cache.insert(key, item, &Packet::parse(&bytes).unwrap(), now);
         assert!(cache.get(&key, now).is_none());
+    }
+
+    #[test]
+    fn cache_keeps_an_unexpired_packet_with_a_higher_sequence() {
+        let now = Instant::now();
+        let (current, bytes) = signed_packet_with_sequence(300, 200);
+        let (stale, _) = signed_packet_with_sequence(300, 100);
+        let (next, _) = signed_packet_with_sequence(300, 300);
+        let packet = Packet::parse(&bytes).unwrap();
+        let key = *current.key();
+        let mut cache = Cache::default();
+        cache.insert(key, current, &packet, now);
+        cache.insert(key, stale.clone(), &packet, now);
+        assert_eq!(cache.get(&key, now).map(|item| item.seq()), Some(200));
+        cache.insert(key, next, &packet, now);
+        assert_eq!(cache.get(&key, now).map(|item| item.seq()), Some(300));
+        let expired = now + MAX_CACHE_TTL;
+        cache.insert(key, stale, &packet, expired);
+        assert_eq!(cache.get(&key, expired).map(|item| item.seq()), Some(100));
     }
 
     #[test]

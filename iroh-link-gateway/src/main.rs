@@ -13,6 +13,8 @@ use clap::Parser;
 use data_encoding::HEXLOWER_PERMISSIVE;
 use iroh::endpoint::presets;
 use iroh_link_gateway::{Gateway, validate_listen_addr};
+#[cfg(feature = "cache")]
+use iroh_link_gateway::{STORE_GC_INTERVAL, iroh_blobs_cache::CacheConfig, open_cache};
 use iroh_mainline_endpoint_discovery::{
     AddrIndex, AddrIndexBuilder, Resolver, decode_signed_packet, encode_signed_packet,
 };
@@ -42,6 +44,19 @@ struct Args {
     /// Local Mainline UDP port; zero selects an available port.
     #[arg(long, default_value_t = 0)]
     dht_port: u16,
+    /// Directory of the store for verified content and Pkarr records.
+    ///
+    /// The gateway serves them from the store, also offline.
+    #[cfg(feature = "cache")]
+    #[arg(long)]
+    store: Option<PathBuf>,
+    /// Upper bound for cached content on disk, in MiB.
+    ///
+    /// The least recently used content goes first. Sites available offline do
+    /// not count against it.
+    #[cfg(feature = "cache")]
+    #[arg(long, default_value_t = 1024)]
+    store_max_mib: u64,
 }
 
 impl Args {
@@ -79,6 +94,10 @@ async fn main() -> Result<()> {
     let listener = tokio::net::TcpListener::bind(args.listen).await?;
     let endpoint = iroh::Endpoint::bind(presets::N0).await?;
     let dht = Dht::builder().port(args.dht_port).build()?;
+    #[cfg(feature = "cache")]
+    if let Some(dir) = args.store.clone() {
+        return serve_store(args, &dir, runtime, listener, endpoint, dht).await;
+    }
     if let Some(runtime) = &runtime {
         runtime.ready()?;
     }
@@ -121,6 +140,60 @@ async fn serve(
     endpoint: iroh::Endpoint,
     dht: Dht,
 ) -> Result<()> {
+    let retry = args.state_dir.is_some();
+    let gateway = Gateway::new(endpoint, resolver(&args, dht, retry).await?);
+    info!(listen = %listener.local_addr()?, "gateway ready");
+    Ok(gateway.serve(listener, std::future::pending()).await?)
+}
+
+/// Serves the store in `dir` until shutdown, and content beyond it once index servers are found.
+#[cfg(feature = "cache")]
+async fn serve_store(
+    args: Args,
+    dir: &Path,
+    runtime: Option<background::Runtime>,
+    listener: tokio::net::TcpListener,
+    endpoint: iroh::Endpoint,
+    dht: Dht,
+) -> Result<()> {
+    let max_bytes = args.store_max_mib.saturating_mul(1024 * 1024);
+    let cache = open_cache(dir, CacheConfig::new(max_bytes), STORE_GC_INTERVAL).await?;
+    if let Some(runtime) = &runtime {
+        runtime.ready()?;
+    }
+    // The store needs no network, so it is served while discovery runs.
+    let gateway = Gateway::with_cache(endpoint.clone(), None, cache.clone());
+    let serve = async {
+        info!(listen = %listener.local_addr()?, "gateway ready, serving the store");
+        let discovery = async {
+            gateway.set_resolver(resolver(&args, dht, true).await?);
+            info!("index servers found; looking up content and names now");
+            std::future::pending::<Result<()>>().await
+        };
+        tokio::select! {
+            result = gateway.serve(listener, std::future::pending()) => Ok(result?),
+            result = discovery => result,
+        }
+    };
+    let result = tokio::select! {
+        result = serve => result,
+        _ = shutdown(runtime.as_ref()) => Ok(()),
+    };
+    gateway.shutdown().await;
+    endpoint.close().await;
+    if let Err(error) = cache.shutdown().await {
+        warn!(%error, "cannot shut the cache down");
+    }
+    if let Err(error) = cache.store().shutdown().await {
+        warn!(%error, "cannot shut the store down");
+    }
+    result
+}
+
+/// Finds index servers and returns a resolver that uses them.
+///
+/// With `retry` it keeps trying, otherwise the first failure is returned.
+async fn resolver(args: &Args, dht: Dht, retry: bool) -> Result<Resolver> {
     let mut builder = args.index(dht.clone());
     if let Some(item) = args.state_dir.as_deref().and_then(load_index_list) {
         builder = builder.fallback_list(item);
@@ -129,7 +202,7 @@ async fn serve(
     let index = loop {
         match builder.clone().build().await {
             Ok(index) => break index,
-            Err(error) if args.state_dir.is_some() => {
+            Err(error) if retry => {
                 warn!(%error, "index discovery failed; retrying in 20 seconds");
                 tokio::time::sleep(Duration::from_secs(20)).await;
             }
@@ -142,10 +215,7 @@ async fn serve(
     {
         warn!(%error, "cannot store the signed index list");
     }
-    let resolver = Resolver::new(dht, index);
-    let gateway = Gateway::new(endpoint, resolver);
-    info!(listen = %listener.local_addr()?, "gateway ready");
-    Ok(gateway.serve(listener, std::future::pending()).await?)
+    Ok(Resolver::new(dht, index))
 }
 
 /// Signed index list from the last successful discovery, used when the

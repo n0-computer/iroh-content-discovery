@@ -12,6 +12,10 @@
 //!
 //! Both pages stream: they show what has been found so far while the lookups
 //! run, and end with the complete page.
+//!
+//! `/debug/cache`: the cache's usage, its counters, and the sites it holds
+//! blobs for. It lists what the user browsed, so it answers only requests
+//! that a browser did not send on behalf of a page.
 
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -23,7 +27,7 @@ use std::{
 
 use axum::{
     body::Body,
-    http::header,
+    http::{HeaderMap, StatusCode, header, uri::Authority},
     response::{IntoResponse, Response},
 };
 use bytes::Bytes;
@@ -37,7 +41,9 @@ use simple_dns::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::{Gateway, LISTING_CSS, html_escape, pkarr_redirect};
+use crate::{
+    Gateway, LISTING_CSS, format_age, html_escape, mainline::NOT_CONNECTED, pkarr_redirect,
+};
 
 /// How long to keep collecting answers from Mainline.
 const MAINLINE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -137,8 +143,8 @@ pub(crate) async fn pkarr(
             let mut items = Vec::new();
             let lookup = async {
                 let mut answers = gateway
-                    .0
-                    .resolver
+                    .resolver_now()
+                    .ok_or_else(|| NOT_CONNECTED.message.to_string())?
                     .dht()
                     .get_mutable(&key, None, None)
                     .await
@@ -314,8 +320,8 @@ async fn providers_section(
     let mut peers = BTreeSet::new();
     let lookup = async {
         let mut batches = gateway
-            .0
-            .resolver
+            .resolver_now()
+            .ok_or_else(|| NOT_CONNECTED.message.to_string())?
             .dht()
             .get_peers(infohash.into())
             .await
@@ -348,8 +354,14 @@ async fn providers_section(
                 peer
             })
             .map(|peer| {
-                let index = gateway.0.resolver.index().clone();
+                let index = gateway
+                    .resolver_now()
+                    .map(|resolver| resolver.index().clone());
                 async move {
+                    // The peers came through a resolver, so there is one.
+                    let Some(index) = index else {
+                        return Vec::new();
+                    };
                     let resolutions = match index.lookup_uncached(peer).await {
                         Ok(records) if records.is_empty() => vec![Resolution::NotInIndex],
                         Ok(records) => records.into_iter().map(Resolution::Record).collect(),
@@ -598,12 +610,33 @@ where
         .into_response()
 }
 
-fn format_age(seconds: u64) -> String {
-    match seconds {
-        0..60 => format!("{seconds} s"),
-        60..3600 => format!("{} min", seconds / 60),
-        _ => format!("{} h", seconds / 3600),
+/// Renders the cache page.
+///
+/// A request with an `Origin` header, or one that a browser marks as sent
+/// from a site, gets 403: pages the gateway serves could otherwise read
+/// which sites the user visited. Typing the URL sends neither. The response
+/// also has no CORS headers, so a page cannot read it if a client sends
+/// neither header.
+pub(crate) fn cache(gateway: &Gateway, headers: &HeaderMap) -> Response {
+    let from_page = headers.contains_key(header::ORIGIN)
+        || headers
+            .get("sec-fetch-site")
+            .is_some_and(|site| site.as_bytes() != b"none");
+    if from_page {
+        return (StatusCode::FORBIDDEN, "open this page directly").into_response();
     }
+    let Some(local) = &gateway.0.local else {
+        return (StatusCode::NOT_FOUND, "the gateway has no cache").into_response();
+    };
+    // A site opens on its own origin, on the port this page came on.
+    let port = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok()?.parse::<Authority>().ok()?.port_u16())
+        .map_or(String::new(), |port| format!(":{port}"));
+    let html = local.cache_tables(&port);
+    streamed_page("Cache", move |mut snapshots| async move {
+        snapshots.show(html).await;
+    })
 }
 
 /// Renders a DNS packet as the zone-style lines the iroh-share GUI edits.

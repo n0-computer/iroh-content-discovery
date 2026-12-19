@@ -948,6 +948,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fs4"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7e72ed92b67c146290f88e9c89d60ca163ea417a446f61ffd7b72df3e7f1dfd5"
+dependencies = [
+ "rustix",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1647,6 +1657,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "iroh-blobs-cache"
+version = "0.1.0"
+source = "git+https://github.com/n0-computer/iroh-blobs-cache?branch=main#a8413ee23a61fcb24226b5635c19f8b6106aa1b7"
+dependencies = [
+ "fs4",
+ "iroh-blobs",
+ "n0-error",
+ "n0-future",
+ "postcard",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "iroh-dns"
 version = "1.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1723,6 +1747,7 @@ dependencies = [
  "dirs",
  "iroh",
  "iroh-blobs",
+ "iroh-blobs-cache",
  "iroh-mainline-endpoint-discovery",
  "lru 0.19.0",
  "mime_classifier",
