@@ -211,12 +211,12 @@ impl Gateway {
         Self::build(endpoint, Some(resolver), None)
     }
 
-    /// Stops the background Pkarr lookups and saves for offline use, and waits until they end.
+    /// Stops the Pkarr lookups and fetches and the offline saves, and waits until they end.
     ///
-    /// Neither starts in the background afterwards. A running lookup keeps
-    /// the gateway in use for up to a minute, also after the app drops it.
-    /// With a cache, call it before shutting the cache down: a running save
-    /// keeps the gateway and its cache in use.
+    /// None starts in the background afterwards. A running lookup or fetch
+    /// keeps the gateway in use for up to a minute, also after the app drops
+    /// it. With a cache, call it before shutting the cache down: a running
+    /// save keeps the gateway and its cache in use.
     pub async fn shutdown(&self) {
         self.0.is_shut_down.store(true, Ordering::Relaxed);
         self.stop_saves().await;
@@ -224,6 +224,7 @@ impl Gateway {
         for lookup in lookups.into_values() {
             lookup.stop().await;
         }
+        pkarr_redirect::stop_fetches(self).await;
     }
 
     /// Returns the resolver, if there is one yet.
@@ -636,26 +637,32 @@ impl Gateway {
         hash: Hash,
         group: Option<&str>,
     ) -> Result<CollectionSource, NoCollection> {
+        let source = self.peek_collection(hash).await?;
+        self.touch_collection(hash, source.names, group).await;
+        Ok(source)
+    }
+
+    /// Returns the collection at `hash` if memory or the store has it, without recording a use.
+    ///
+    /// Otherwise returns what the store knows about the root.
+    async fn peek_collection(&self, hash: Hash) -> Result<CollectionSource, NoCollection> {
         let cached = self
             .0
             .collections
             .lock()
             .expect("poisoned")
-            .get(&hash)
+            .peek(&hash)
             .cloned();
         if let Some(source) = cached
             && usable(source.connection.as_ref())
         {
             debug!(%hash, "reusing cached collection");
-            if let Some(local) = &self.0.local {
-                local.touch_collection(hash, source.names, group).await;
-            }
             return Ok(source);
         }
         let Some(local) = &self.0.local else {
             return Err(NoCollection::Unknown);
         };
-        let (collection, names) = local.collection(hash, group).await?;
+        let (collection, names) = local.load_collection(hash).await?;
         debug!(%hash, "collection from the store");
         let source = CollectionSource {
             connection: None,
@@ -668,6 +675,14 @@ impl Gateway {
             .expect("poisoned")
             .put(hash, source.clone());
         Ok(source)
+    }
+
+    /// Records a use of the collection at `hash`, in memory and in the store.
+    async fn touch_collection(&self, hash: Hash, names: Hash, group: Option<&str>) {
+        self.0.collections.lock().expect("poisoned").promote(&hash);
+        if let Some(local) = &self.0.local {
+            local.touch_collection(hash, names, group).await;
+        }
     }
 
     /// Reads the collection at `hash` over `connection`, and stores it.
@@ -1305,7 +1320,9 @@ pub(crate) async fn serve_root(
             tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash, Some(&root.group)))
                 .await
                 .map_err(HttpError::timeout)??;
-        return collection_entry(gateway, &root, hash, collection, url_path, &request).await;
+        return collection_entry(gateway, &root, hash, collection, url_path, &request)
+            .await?
+            .ok_or(PATH_NOT_FOUND);
     }
     let source = tokio::time::timeout(LOOKUP_TIMEOUT, gateway.source(hash))
         .await
@@ -1315,7 +1332,8 @@ pub(crate) async fn serve_root(
         match probe_collection(gateway, hash, source.connection.clone(), &root.group).await {
             Ok(collection) => {
                 return collection_entry(gateway, &root, hash, collection, url_path, &request)
-                    .await;
+                    .await?
+                    .ok_or(PATH_NOT_FOUND);
             }
             Err(NoCollection::Raw) => {}
             // The browser must not keep a possible collection as bytes.
@@ -1360,29 +1378,45 @@ async fn collection_path(
         method,
         headers,
     };
-    serve_path(gateway, root, hash, path, request).await
+    serve_path(&gateway, &root, hash, &path, &request)
+        .await?
+        .ok_or(PATH_NOT_FOUND)
 }
 
-/// Serves `path` inside the collection rooted at `hash`.
+/// Serves `path` inside the collection rooted at `hash`, or returns `None` if nothing is there.
 pub(crate) async fn serve_path(
-    gateway: Gateway,
-    root: Root,
+    gateway: &Gateway,
+    root: &Root,
     hash: Hash,
-    path: String,
-    request: RequestParts,
-) -> Result<Response, HttpError> {
+    path: &str,
+    request: &RequestParts,
+) -> Result<Option<Response>, HttpError> {
     let query = &request.query;
     gateway.0.hints.add_from_query(hash, query.as_deref())?;
     // Providers are per root hash, so `?debug` shows the same page on any path.
     if has_flag(query.as_deref(), "debug") {
-        return Ok(debug_page::providers(&gateway, hash).await);
+        return Ok(Some(debug_page::providers(gateway, hash).await));
     }
     let collection =
         tokio::time::timeout(LOOKUP_TIMEOUT, gateway.collection(hash, Some(&root.group)))
             .await
             .map_err(HttpError::timeout)??;
-    let path = format!("/{}", path.strip_prefix('/').unwrap_or(&path));
-    collection_entry(&gateway, &root, hash, collection, &path, &request).await
+    let url_path = format!("/{}", path.strip_prefix('/').unwrap_or(path));
+    collection_entry(gateway, root, hash, collection, &url_path, request).await
+}
+
+/// Returns the file that [`collection_entry`] serves at `path`, if it serves one.
+fn collection_file(collection: &Collection, path: &str) -> Option<Hash> {
+    // A name can be both a file and the prefix of other names. The directory
+    // wins then, so its entries stay reachable.
+    let prefix = format!("{path}/");
+    if collection.iter().any(|(name, _)| name.starts_with(&prefix)) {
+        return None;
+    }
+    collection
+        .iter()
+        .find(|(name, _)| name == path)
+        .map(|(_, hash)| *hash)
 }
 
 /// Returns the collection at `hash` if it is one, or else what is known about the root.
@@ -1453,6 +1487,7 @@ fn names_hash(collection: &Collection) -> Option<Hash> {
 /// `url_path` is the requested URL path after the root's base: empty for the
 /// bare root, then `/`, `/dir`, `/dir/`, or `/dir/file`. A directory serves
 /// its `index.html` unless `?listing` asks for its listing, or it has none.
+/// Returns `None` if the collection has neither a file nor a directory there.
 async fn collection_entry(
     gateway: &Gateway,
     root: &Root,
@@ -1460,7 +1495,7 @@ async fn collection_entry(
     source: CollectionSource,
     url_path: &str,
     request: &RequestParts,
-) -> Result<Response, HttpError> {
+) -> Result<Option<Response>, HttpError> {
     let query = &request.query;
     let CollectionSource {
         collection,
@@ -1471,20 +1506,7 @@ async fn collection_entry(
     // ends with a slash.
     let slash = url_path.ends_with('/');
     let path = url_path.strip_prefix('/').unwrap_or(url_path).to_owned();
-    // A name can be both a file and the prefix of other names. Serve the
-    // directory then, with or without a trailing slash, so its entries stay
-    // reachable; the file keeps its own name only when nothing is below it.
-    let prefix = format!("{path}/");
-    let directory = collection.iter().any(|(name, _)| name.starts_with(&prefix));
-    let file = (!directory)
-        .then(|| {
-            collection
-                .iter()
-                .find(|(name, _)| *name == path)
-                .map(|(_, hash)| *hash)
-        })
-        .flatten();
-    if let Some(hash) = file {
+    if let Some(hash) = collection_file(&collection, &path) {
         let source = tokio::time::timeout(
             LOOKUP_TIMEOUT,
             gateway.file_source(connection, root_hash, hash, Some(&path)),
@@ -1497,14 +1519,18 @@ async fn collection_entry(
                 .map_or(path.as_str(), |(_, file)| file)
                 .to_owned()
         });
-        return serve_blob(gateway, root, root_hash, source, hash, download, request).await;
+        return serve_blob(gateway, root, root_hash, source, hash, download, request)
+            .await
+            .map(Some);
     }
     let dir = if path.is_empty() || path.ends_with('/') {
         path
     } else {
         format!("{path}/")
     };
-    let entries = Entries::new(&dir, &collection).ok_or(PATH_NOT_FOUND)?;
+    let Some(entries) = Entries::new(&dir, &collection) else {
+        return Ok(None);
+    };
     let listing_flag = has_flag(query.as_deref(), "listing");
     if !listing_flag
         && let Some(&(_, hash)) = entries.files.iter().find(|(name, _)| *name == INDEX_FILE)
@@ -1515,12 +1541,13 @@ async fn collection_entry(
                 location.push('?');
                 location.push_str(query);
             }
-            return Ok(Response::builder()
+            let redirect = Response::builder()
                 .status(root.caching.redirect_status())
                 .header(header::LOCATION, location)
                 .header(header::CACHE_CONTROL, root.caching.header())
                 .body(Body::empty())
-                .expect("valid response"));
+                .expect("valid response");
+            return Ok(Some(redirect));
         }
         let name = format!("{dir}{INDEX_FILE}");
         let source = tokio::time::timeout(
@@ -1530,7 +1557,9 @@ async fn collection_entry(
         .await
         .map_err(HttpError::timeout)??;
         let download = has_flag(query.as_deref(), "download").then(|| INDEX_FILE.to_owned());
-        return serve_blob(gateway, root, root_hash, source, hash, download, request).await;
+        return serve_blob(gateway, root, root_hash, source, hash, download, request)
+            .await
+            .map(Some);
     }
     let with_sizes = has_flag(query.as_deref(), "sizes");
     let sizes = if with_sizes {
@@ -1543,7 +1572,7 @@ async fn collection_entry(
     } else {
         None
     };
-    Ok(Response::builder()
+    let listing = Response::builder()
         .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
         // The collection is immutable, but its HTML presentation and size
         // availability can change between requests.
@@ -1556,7 +1585,8 @@ async fn collection_entry(
             sizes.as_ref(),
             listing_flag,
         )))
-        .expect("valid response"))
+        .expect("valid response");
+    Ok(Some(listing))
 }
 
 /// The subdirectories and files directly inside one directory of a collection.
