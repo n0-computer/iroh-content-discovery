@@ -310,17 +310,19 @@ pub(crate) async fn redirect(
 
 /// Returns whether a page of the key loads the request as one of the [`SUBRESOURCES`].
 ///
-/// A request without fetch metadata does not count.
+/// Each fetch metadata header of the request must allow it. A request without
+/// them counts.
 fn is_own_subresource(headers: &HeaderMap) -> bool {
-    // Other sites must not read files the key no longer names. A document,
-    // such as a page of the current version, must not get old files.
-    let is_same_origin = headers
-        .get("sec-fetch-site")
-        .is_some_and(|site| site == "same-origin");
-    let is_subresource = headers
-        .get("sec-fetch-dest")
-        .is_some_and(|dest| SUBRESOURCES.iter().any(|known| dest == known));
-    is_same_origin && is_subresource
+    // Browsers send fetch metadata, so other sites cannot read files the key
+    // no longer names. A document, such as a page of the current version,
+    // must not get old files. The Android app's WebView passes subresource
+    // requests on without fetch metadata, and those must fall back.
+    let site = headers.get("sec-fetch-site");
+    let dest = headers.get("sec-fetch-dest");
+    let mode = headers.get("sec-fetch-mode");
+    site.is_none_or(|site| site == "same-origin")
+        && dest.is_none_or(|dest| SUBRESOURCES.iter().any(|known| dest == known))
+        && mode.is_none_or(|mode| mode != "navigate")
 }
 
 /// Serves the file at `path` from the latest of the `previous` contents that has it.
@@ -1146,7 +1148,7 @@ mod tests {
     }
 
     #[test]
-    fn only_subresources_of_the_own_origin_fall_back() {
+    fn fetch_metadata_limits_the_fallback_to_own_subresources() {
         let headers = |pairs: &[(&'static str, &'static str)]| {
             let mut headers = HeaderMap::new();
             for (name, value) in pairs {
@@ -1160,14 +1162,23 @@ mod tests {
                 ("sec-fetch-site", "same-origin"),
             ])));
         }
-        assert!(!is_own_subresource(&headers(&[])));
-        assert!(!is_own_subresource(&headers(&[(
+        assert!(is_own_subresource(&headers(&[])));
+        assert!(is_own_subresource(&headers(&[(
             "sec-fetch-dest",
             "script"
         )])));
-        assert!(!is_own_subresource(&headers(&[(
+        assert!(is_own_subresource(&headers(&[(
             "sec-fetch-site",
             "same-origin"
+        )])));
+        // The Android app marks only the navigations of its WebView.
+        assert!(!is_own_subresource(&headers(&[
+            ("sec-fetch-mode", "navigate"),
+            ("sec-fetch-dest", "document"),
+        ])));
+        assert!(!is_own_subresource(&headers(&[(
+            "sec-fetch-mode",
+            "navigate"
         )])));
         for dest in ["document", "iframe", "empty"] {
             assert!(!is_own_subresource(&headers(&[

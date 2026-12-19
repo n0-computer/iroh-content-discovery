@@ -267,7 +267,7 @@ async fn other_sites_get_the_current_version_only() {
 }
 
 #[tokio::test]
-async fn a_document_or_a_request_without_fetch_metadata_gets_a_404() {
+async fn a_document_gets_a_404_and_a_request_without_fetch_metadata_falls_back() {
     within(60, async {
         let name = Name::new().await;
         let one = name
@@ -276,14 +276,12 @@ async fn a_document_or_a_request_without_fetch_metadata_gets_a_404() {
         let two = name.version(&[("index.html", Some("two"))]).await;
         name.serve_and_move(one, two).await;
 
-        for fetch in [
-            None,
-            Some(("document", "same-origin")),
-            Some(("iframe", "same-origin")),
-        ] {
-            let response = name.request("old.html", fetch).send().await.unwrap();
+        for fetch in [("document", "same-origin"), ("iframe", "same-origin")] {
+            let response = name.request("old.html", Some(fetch)).send().await.unwrap();
             assert_eq!(response.status(), StatusCode::NOT_FOUND, "{fetch:?}");
         }
+        let response = name.request("old.html", None).send().await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
         let response = name.file("old.html").send().await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         name.shutdown().await;

@@ -235,12 +235,13 @@ request that meets all of these conditions:
 
 - It asks for a file. A directory of a previous content gives no listing and
   no redirect.
-- Its `Sec-Fetch-Site` is `same-origin`. Other sites thus cannot read files
-  the key no longer names. A request without fetch metadata, as from `curl`,
-  gets no fallback.
-- Its `Sec-Fetch-Dest` is `script`, `style`, `font`, `image` or `worker`. A
-  page or a frame gets no old file, so a link to a path that only an old
-  version has gives `404`.
+- Its `Sec-Fetch-Site`, if it has one, is `same-origin`. Browsers always
+  send it, so other sites cannot read files the key no longer names.
+- Its `Sec-Fetch-Dest`, if it has one, is `script`, `style`, `font`, `image`
+  or `worker`, and it is no navigation. A page or a frame gets no old file,
+  so a link to a path that only an old version has gives `404`.
+- A request without fetch metadata, as from `curl` or the Android app's
+  WebView, falls back.
 - In a browser, it comes in on the key's subdomain,
   `<public-key>.pkarr.localhost`. Pages on the `/pkarr/<public-key>/` route
   are sandboxed, so their requests are `cross-site`.
