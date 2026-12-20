@@ -9,9 +9,10 @@ use std::{
 use axum::{
     Extension,
     extract::{OriginalUri, Request, State},
-    http::{Method, StatusCode, header},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use iroh_link_proxy::Site;
 use n0_future::StreamExt;
 use simple_dns::{
     CLASS, Packet,
@@ -28,7 +29,6 @@ use crate::{
 };
 
 /// Targets under this domain name content this gateway can serve itself.
-use iroh_link_proxy::Site;
 use iroh_mainline_endpoint_discovery::{BLAKE3_DOMAIN, is_hostname};
 use n0_mainline::{Dht, MutableItem};
 use throttled_tracing::warn_every;
@@ -100,8 +100,6 @@ pub(crate) async fn redirect(
     subdomain: Option<Extension<Subdomain>>,
     request: Request,
 ) -> Result<Response, HttpError> {
-    let method = request.method().clone();
-    let headers = request.headers().clone();
     // Keep the original escaping, including encoded slashes and query values.
     let rest = uri
         .path()
@@ -116,7 +114,7 @@ pub(crate) async fn redirect(
     if crate::has_flag(uri.query(), "debug") {
         let host = subdomain
             .as_ref()
-            .and_then(|_| headers.get(header::HOST)?.to_str().ok());
+            .and_then(|_| request.headers().get(header::HOST)?.to_str().ok());
         return Ok(crate::debug_page::pkarr(&gateway, &key, encoded, host).await);
     }
     let started = std::time::Instant::now();
@@ -171,6 +169,8 @@ pub(crate) async fn redirect(
         Some(_) => String::new(),
         None => format!("/pkarr/{encoded}"),
     };
+    // `/pkarr/{key}` has no slash, and a subdomain's root is always `/`.
+    let slash = subdomain.is_some() || rest.contains('/');
     // A site served over iroh takes precedence, so a publisher can keep an
     // HTTPS target for gateways that cannot forward.
     if let Some(site) = Site::from_packet(&packet, &key) {
@@ -178,7 +178,6 @@ pub(crate) async fn redirect(
             Some(query) => format!("{path}?{query}"),
             None => path,
         };
-        let slash = subdomain.is_some() || rest.contains('/');
         return sites::forward(&gateway, &site, &base, slash, &target, request).await;
     }
     let authority = target(&packet, encoded).ok_or_else(|| {
@@ -193,11 +192,18 @@ pub(crate) async fn redirect(
     // to the browser, so the key stays in the address bar and the bytes stay
     // verified.
     if let Some(hash) = content_hash(&authority) {
+        let (parts, _) = request.into_parts();
+        let (method, headers) = (parts.method, parts.headers);
         if method != Method::GET && method != Method::HEAD {
-            return Err(HttpError::new(
+            let mut response = HttpError::new(
                 StatusCode::METHOD_NOT_ALLOWED,
                 "content named by a Pkarr key can only be read",
-            ));
+            )
+            .into_response();
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+            return Ok(response);
         }
         // The key names content that changes, so responses must revalidate.
         let root = Root::at(encoded.to_owned(), base, Caching::Revalidate);
@@ -207,8 +213,6 @@ pub(crate) async fn redirect(
             .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "path is not valid UTF-8"))?
             .into_owned();
         return if path.is_empty() {
-            // `/pkarr/{key}` has no slash; a subdomain's root is always `/`.
-            let slash = subdomain.is_some() || rest.contains('/');
             serve_root(&gateway, root, hash, slash, query, method, headers).await
         } else {
             serve_path(gateway, root, hash, path, query, method, headers).await

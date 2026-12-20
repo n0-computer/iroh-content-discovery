@@ -1,5 +1,7 @@
 //! Forwards a local website over iroh and publishes it under a Pkarr key.
 
+#[cfg(unix)]
+use std::os::unix::fs::OpenOptionsExt;
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -57,10 +59,7 @@ fn load_secret(path: Option<&Path>) -> Result<[u8; 32]> {
     let mut options = OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+    options.mode(0o600);
     match options.open(path) {
         Ok(mut file) => {
             let secret: [u8; 32] = rand::random();
@@ -86,9 +85,7 @@ fn load_secret(path: Option<&Path>) -> Result<[u8; 32]> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
-        .init();
+    tracing_subscriber::fmt::init();
     let args = Args::parse();
     let origin = parse_origin(&args.origin)?;
     if let Err(error) = tokio::net::TcpStream::connect((origin.host.as_str(), origin.port)).await {
@@ -121,13 +118,13 @@ async fn main() -> Result<()> {
     println!("Endpoint: {}", endpoint.id());
     println!("Public key: {name}");
     if args.key_file.is_none() {
-        println!("Temporary identity; use --key-file to reuse a key across runs.");
+        println!("Temporary identity. Use --key-file to keep the name across runs.");
     }
     let publish = async {
         endpoint.online().await;
         publisher.publish_all().await?;
         println!("Published: https://{name}.{PKARR_DOMAIN}/");
-        println!("Local origin: http://{name}.pkarr.localhost:45475/");
+        println!("Local gateway: http://{name}.pkarr.localhost:45475/");
         println!("Republishing every ten minutes. Press Ctrl-C to stop.");
         std::future::pending::<Result<()>>().await
     };

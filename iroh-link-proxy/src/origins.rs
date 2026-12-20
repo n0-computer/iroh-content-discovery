@@ -15,6 +15,16 @@ use crate::site::pkarr_key_authority;
 /// A request for a site is forwarded to its origin. Requests for any other
 /// authority are refused with 403 Forbidden, so the endpoint cannot be used to
 /// reach the rest of its network.
+///
+/// # Examples
+///
+/// ```
+/// use iroh_link_proxy::{Authority, Origins, UpstreamProxy};
+///
+/// let origin = Authority::new("localhost".to_owned(), 3000);
+/// let proxy = UpstreamProxy::new(Origins::new([([7; 32], origin)]))?;
+/// # Ok::<_, n0_error::AnyError>(())
+/// ```
 #[derive(Debug, Clone, Default)]
 pub struct Origins(BTreeMap<Authority, Authority>);
 

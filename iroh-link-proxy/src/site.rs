@@ -27,8 +27,21 @@ const ALPN_KEY: u16 = 1;
 ///
 /// A Pkarr record publishes a site as
 /// `_http._tcp SVCB 1 <endpoint>. alpn=iroh-http-proxy/1 mandatory=alpn`, with
-/// the endpoint id in z-base-32. Requests reach the endpoint for the authority
-/// `<pkarr key>:80`, and the endpoint maps the key to its local origin.
+/// the endpoint id in z-base-32. Requests reach the endpoint as
+/// `http://<pkarr key>/<path>`, and the endpoint maps the key to its local
+/// origin.
+///
+/// # Examples
+///
+/// ```
+/// use iroh::SecretKey;
+/// use iroh_link_proxy::Site;
+///
+/// let site = Site::new([7; 32], SecretKey::generate().public());
+/// let packet = site.to_packet()?;
+/// assert_eq!(Site::from_packet(&packet, &[7; 32]), Some(site));
+/// # Ok::<_, iroh_link_proxy::SiteError>(())
+/// ```
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 #[display("{} at {endpoint}", z32::encode(pkarr_key))]
 pub struct Site {

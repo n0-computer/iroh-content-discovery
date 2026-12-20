@@ -14,6 +14,12 @@ use tokio::{
     net::{TcpListener, TcpStream},
 };
 
+const SITE: [u8; 32] = [1; 32];
+
+const UNREACHABLE: [u8; 32] = [2; 32];
+
+const UNKNOWN: [u8; 32] = [3; 32];
+
 async fn origin(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     let host = request
         .headers()
@@ -59,12 +65,6 @@ async fn spawn_origin() -> SocketAddr {
     addr
 }
 
-const SITE: [u8; 32] = [1; 32];
-
-const UNREACHABLE: [u8; 32] = [2; 32];
-
-const UNKNOWN: [u8; 32] = [3; 32];
-
 async fn setup_site() -> (Router, DownstreamProxy) {
     let origin = spawn_origin().await;
     let unreachable = TcpListener::bind("127.0.0.1:0")
@@ -96,8 +96,8 @@ async fn setup_site() -> (Router, DownstreamProxy) {
     (router, DownstreamProxy::new(endpoint, Default::default()))
 }
 
-fn site(router: &Router, key: [u8; 32]) -> Site {
-    Site::new(key, router.endpoint().id())
+fn site(router: &Router, pkarr_key: [u8; 32]) -> Site {
+    Site::new(pkarr_key, router.endpoint().id())
 }
 
 async fn text<B: http_body::Body>(response: Response<B>) -> String
@@ -144,12 +144,12 @@ async fn requests_reach_the_origin_of_the_site() {
 async fn sites_without_a_reachable_origin_are_refused() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (router, proxy) = setup_site().await;
-        for (key, status) in [
+        for (pkarr_key, status) in [
             (UNKNOWN, StatusCode::FORBIDDEN),
             (UNREACHABLE, StatusCode::BAD_GATEWAY),
         ] {
             let request = Request::get("/").body(Empty::<Bytes>::new()).unwrap();
-            let destination = site(&router, key).endpoint_authority();
+            let destination = site(&router, pkarr_key).endpoint_authority();
             let response = proxy.send_request(&destination, request).await.unwrap();
             assert_eq!(response.status(), status);
         }
