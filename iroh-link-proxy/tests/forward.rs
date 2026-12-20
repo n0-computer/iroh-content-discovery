@@ -1,0 +1,210 @@
+//! Requests forwarded to the local origins of sites through an iroh endpoint.
+
+use std::{convert::Infallible, net::SocketAddr, time::Duration};
+
+use bytes::Bytes;
+use http::{Request, Response, StatusCode, header};
+use http_body_util::{BodyExt, Empty, Full};
+use hyper::{body::Incoming, server::conn::http1, service::service_fn};
+use hyper_util::rt::TokioIo;
+use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
+use iroh_link_proxy::{ALPN, Authority, DownstreamProxy, Origins, Site, UpstreamProxy};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
+
+async fn origin(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
+    let host = request
+        .headers()
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
+        .to_owned();
+    let target = request.uri().to_string();
+    if request.headers().contains_key(header::UPGRADE) {
+        let upgrade = hyper::upgrade::on(request);
+        tokio::spawn(async move {
+            let mut io = TokioIo::new(upgrade.await.unwrap());
+            let mut buf = [0; 4];
+            io.read_exact(&mut buf).await.unwrap();
+            io.write_all(&buf).await.unwrap();
+        });
+        let response = Response::builder()
+            .status(StatusCode::SWITCHING_PROTOCOLS)
+            .header(header::CONNECTION, "upgrade")
+            .header(header::UPGRADE, "websocket")
+            .body(Full::default())
+            .unwrap();
+        return Ok(response);
+    }
+    let body = request.into_body().collect().await.unwrap().to_bytes();
+    let text = format!("{host} {target} {}", String::from_utf8_lossy(&body));
+    Ok(Response::new(Full::new(text.into())))
+}
+
+async fn spawn_origin() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        loop {
+            let (stream, _) = listener.accept().await.unwrap();
+            tokio::spawn(
+                http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service_fn(origin))
+                    .with_upgrades(),
+            );
+        }
+    });
+    addr
+}
+
+const SITE: [u8; 32] = [1; 32];
+
+const UNREACHABLE: [u8; 32] = [2; 32];
+
+const UNKNOWN: [u8; 32] = [3; 32];
+
+async fn setup_site() -> (Router, DownstreamProxy) {
+    let origin = spawn_origin().await;
+    let unreachable = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let upstream = Endpoint::builder(presets::Minimal)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let origins = Origins::new([
+        (SITE, Authority::new("127.0.0.1".to_owned(), origin.port())),
+        (
+            UNREACHABLE,
+            Authority::new("127.0.0.1".to_owned(), unreachable.port()),
+        ),
+    ]);
+    let router = Router::builder(upstream.clone())
+        .accept(ALPN, UpstreamProxy::new(origins).unwrap())
+        .spawn();
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .address_lookup(MemoryLookup::from_endpoint_info([upstream.addr()]))
+        .bind()
+        .await
+        .unwrap();
+    (router, DownstreamProxy::new(endpoint, Default::default()))
+}
+
+fn site(router: &Router, key: [u8; 32]) -> Site {
+    Site::new(key, router.endpoint().id())
+}
+
+async fn text<B: http_body::Body>(response: Response<B>) -> String
+where
+    B::Error: std::fmt::Debug,
+{
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    String::from_utf8(body.to_vec()).unwrap()
+}
+
+#[tokio::test]
+async fn requests_reach_the_origin_of_the_site() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (router, proxy) = setup_site().await;
+        let site = site(&router, SITE);
+        let host = z32::encode(&SITE);
+        for _ in 0..3 {
+            let request = Request::get("http://gateway.example/a?b=1")
+                .header(header::HOST, "key.pkarr.localhost")
+                .body(Empty::<Bytes>::new())
+                .unwrap();
+            let response = proxy
+                .send_request(&site.endpoint_authority(), request)
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(text(response).await, format!("{host} /a?b=1 "));
+        }
+        let request = Request::post("/form")
+            .body(Full::new(Bytes::from_static(b"posted")))
+            .unwrap();
+        let response = proxy
+            .send_request(&site.endpoint_authority(), request)
+            .await
+            .unwrap();
+        assert_eq!(text(response).await, format!("{host} /form posted"));
+        router.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn sites_without_a_reachable_origin_are_refused() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (router, proxy) = setup_site().await;
+        for (key, status) in [
+            (UNKNOWN, StatusCode::FORBIDDEN),
+            (UNREACHABLE, StatusCode::BAD_GATEWAY),
+        ] {
+            let request = Request::get("/").body(Empty::<Bytes>::new()).unwrap();
+            let destination = site(&router, key).endpoint_authority();
+            let response = proxy.send_request(&destination, request).await.unwrap();
+            assert_eq!(response.status(), status);
+        }
+        router.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn upgrades_are_joined_end_to_end() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (router, proxy) = setup_site().await;
+        let site = site(&router, SITE);
+        let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front_addr = front.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (stream, _) = front.accept().await.unwrap();
+            let service = service_fn(move |request: Request<Incoming>| {
+                let proxy = proxy.clone();
+                let site = site.clone();
+                async move {
+                    proxy
+                        .send_request(&site.endpoint_authority(), request)
+                        .await
+                }
+            });
+            http1::Builder::new()
+                .serve_connection(TokioIo::new(stream), service)
+                .with_upgrades()
+                .await
+                .unwrap();
+        });
+        let mut stream = TcpStream::connect(front_addr).await.unwrap();
+        stream
+            .write_all(
+                b"GET /ws HTTP/1.1\r\nHost: x\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n",
+            )
+            .await
+            .unwrap();
+        let mut head = Vec::new();
+        while !head.ends_with(b"\r\n\r\n") {
+            head.push(stream.read_u8().await.unwrap());
+        }
+        assert!(
+            head.starts_with(b"HTTP/1.1 101"),
+            "{}",
+            String::from_utf8_lossy(&head)
+        );
+        stream.write_all(b"ping").await.unwrap();
+        let mut echo = [0; 4];
+        stream.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"ping");
+        router.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}

@@ -1,0 +1,182 @@
+//! Websites named by Pkarr keys and forwarded over iroh.
+
+use std::{
+    net::SocketAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Router as HttpRouter,
+    http::{HeaderMap, Uri, header},
+    response::IntoResponse,
+    routing::{any, get},
+};
+use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
+use iroh_link_gateway::Gateway;
+use iroh_link_proxy::{ALPN, Authority, Origins, Site, UpstreamProxy};
+use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, UdpClient};
+use n0_mainline::{Dht, MutableItem, SigningKey};
+use reqwest::{Client, StatusCode};
+
+fn client_builder() -> reqwest::ClientBuilder {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Client::builder().redirect(reqwest::redirect::Policy::none())
+}
+
+async fn spawn_origin() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = HttpRouter::new()
+        .route(
+            "/moved",
+            get(|headers: HeaderMap| async move {
+                let host = headers[header::HOST].to_str().unwrap().to_owned();
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, format!("http://{host}/app/landed"))],
+                )
+            }),
+        )
+        .route(
+            "/cors",
+            get(|| async {
+                (
+                    [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "https://example.com")],
+                    "cors",
+                )
+            }),
+        )
+        .fallback(any(
+            |uri: Uri, headers: HeaderMap, body: String| async move {
+                let host = headers[header::HOST].to_str().unwrap().to_owned();
+                let forwarded = headers["x-forwarded-host"].to_str().unwrap().to_owned();
+                format!("{host} {forwarded} {uri} {body}").into_response()
+            },
+        ));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+#[tokio::test]
+async fn sites_are_forwarded_over_iroh() {
+    tokio::time::timeout(Duration::from_secs(60), run())
+        .await
+        .unwrap();
+}
+
+async fn run() {
+    let network = n0_mainline::Testnet::new(3).await.unwrap();
+    let node = || {
+        Dht::builder()
+            .bootstrap(&network.bootstrap)
+            .port(0)
+            .build()
+            .unwrap()
+    };
+    let origin = spawn_origin().await;
+    let upstream = Endpoint::builder(presets::Minimal)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let key = SigningKey::from_bytes(&[43; 32]);
+    let public_key = key.verifying_key().to_bytes();
+    let authority = Authority::new("127.0.0.1".to_owned(), origin.port());
+    let router = Router::builder(upstream.clone())
+        .accept(
+            ALPN,
+            UpstreamProxy::new(Origins::new([(public_key, authority)])).unwrap(),
+        )
+        .spawn();
+    let packet = Site::new(public_key, upstream.id()).to_packet().unwrap();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    let item = MutableItem::new(&key, &packet.build_bytes_vec().unwrap(), timestamp, None);
+    node().put_mutable(item, None).await.unwrap();
+
+    let dht = node();
+    let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .address_lookup(MemoryLookup::from_endpoint_info([upstream.addr()]))
+        .bind()
+        .await
+        .unwrap();
+    let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        gateway
+            .serve(listener, std::future::pending())
+            .await
+            .unwrap()
+    });
+
+    let name = z32::encode(&public_key);
+    let client = client_builder().build().unwrap();
+    let base = format!("http://{listen_addr}/pkarr/{name}");
+    let response = client.get(&base).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/pkarr/{name}/")
+    );
+
+    let response = client
+        .post(format!("{base}/a?b=1"))
+        .body("posted")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.text().await.unwrap(),
+        format!("{name} {listen_addr} /a?b=1 posted")
+    );
+
+    let response = client.get(format!("{base}/moved")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("/pkarr/{name}/app/landed")
+    );
+
+    let response = client
+        .get(format!("{base}/cors"))
+        .header(header::ORIGIN, "https://other.example")
+        .send()
+        .await
+        .unwrap();
+    let allowed: Vec<_> = response
+        .headers()
+        .get_all(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        .iter()
+        .collect();
+    assert_eq!(allowed, ["https://example.com"]);
+
+    let host = format!("{name}.pkarr.localhost");
+    let subdomain = client_builder()
+        .resolve(&host, listen_addr)
+        .build()
+        .unwrap();
+    let response = subdomain
+        .get(format!("http://{host}:{}/moved", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()[header::LOCATION], "/app/landed");
+    let response = subdomain
+        .get(format!("http://{host}:{}/", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        response.text().await.unwrap(),
+        format!("{name} {host}:{} / ", listen_addr.port())
+    );
+
+    router.shutdown().await.unwrap();
+    endpoint.close().await;
+}

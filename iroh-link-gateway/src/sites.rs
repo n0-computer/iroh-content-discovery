@@ -1,0 +1,128 @@
+//! Forwarding of requests to websites served over iroh.
+
+use axum::{
+    body::Body,
+    extract::Request,
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
+use iroh_link_proxy::Site;
+use throttled_tracing::warn_every;
+use tracing::debug;
+
+use crate::{Gateway, HttpError, error_page::RETRY_SOON, mainline::WARN_INTERVAL};
+
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
+
+/// CORS headers of a forwarded response, as the origin sent them.
+///
+/// The gateway's CORS layer overrides them, see [`restore_origin_cors`].
+#[derive(Debug, Clone)]
+pub(crate) struct OriginCors(HeaderMap);
+
+impl OriginCors {
+    fn from_headers(headers: &HeaderMap) -> Self {
+        let cors = headers
+            .iter()
+            .filter(|(name, _)| is_cors(name))
+            .map(|(name, value)| (name.clone(), value.clone()))
+            .collect();
+        Self(cors)
+    }
+}
+
+/// Forwards `request` to `site`, at `target` relative to the site's root.
+///
+/// `base` is the site's root on this gateway, empty on a subdomain. `slash`
+/// is set when the request path has a slash after the key.
+pub(crate) async fn forward(
+    gateway: &Gateway,
+    site: &Site,
+    base: &str,
+    slash: bool,
+    target: &str,
+    request: Request,
+) -> Result<Response, HttpError> {
+    if !slash {
+        // Relative links resolve against the last slash, so the root needs one.
+        let location = format!("{base}{target}");
+        let response = (
+            StatusCode::TEMPORARY_REDIRECT,
+            [
+                (header::LOCATION, location),
+                (header::CACHE_CONTROL, "no-store".to_owned()),
+            ],
+        );
+        return Ok(response.into_response());
+    }
+    let (mut parts, body) = request.into_parts();
+    parts.uri = target
+        .parse()
+        .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid request target"))?;
+    parts
+        .headers
+        .insert(X_FORWARDED_PROTO, HeaderValue::from_static("http"));
+    debug!(%site, target, "forwarding to a site over iroh");
+    let response = gateway
+        .0
+        .site_proxy
+        .send_request(&site.endpoint_authority(), Request::from_parts(parts, body))
+        .await
+        .map_err(|error| {
+            warn_every!(WARN_INTERVAL, %site, %error, "forwarding to a site failed");
+            let status = error.response_status().unwrap_or(StatusCode::BAD_GATEWAY);
+            let message = match status {
+                StatusCode::GATEWAY_TIMEOUT => {
+                    "the endpoint of this site did not answer in time".to_owned()
+                }
+                _ => format!("could not load the site over iroh: {error:#}"),
+            };
+            if status.is_server_error() {
+                HttpError::transient(status, message, RETRY_SOON)
+            } else {
+                HttpError::new(status, message)
+            }
+        })?;
+    let (mut parts, body) = response.into_parts();
+    let location = parts
+        .headers
+        .get(header::LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|location| site.local_location(location, base))
+        .and_then(|location| HeaderValue::try_from(location).ok());
+    if let Some(location) = location {
+        parts.headers.insert(header::LOCATION, location);
+    }
+    parts
+        .extensions
+        .insert(OriginCors::from_headers(&parts.headers));
+    Ok(Response::from_parts(parts, Body::new(body)))
+}
+
+/// Puts back the CORS headers of forwarded responses.
+///
+/// The gateway's CORS layer allows every origin to read content. A site
+/// decides that for itself.
+pub(crate) async fn restore_origin_cors(request: Request, next: Next) -> Response {
+    let mut response = next.run(request).await;
+    if let Some(OriginCors(cors)) = response.extensions_mut().remove::<OriginCors>() {
+        let headers = response.headers_mut();
+        let added: Vec<HeaderName> = headers
+            .keys()
+            .filter(|name| is_cors(name))
+            .cloned()
+            .collect();
+        for name in added {
+            headers.remove(name);
+        }
+        for (name, value) in &cors {
+            headers.append(name, value.clone());
+        }
+    }
+    response
+}
+
+fn is_cors(name: &HeaderName) -> bool {
+    name.as_str().starts_with("access-control-") || name == header::VARY
+}

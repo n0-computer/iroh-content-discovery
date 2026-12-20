@@ -8,8 +8,8 @@ use std::{
 
 use axum::{
     Extension,
-    extract::{OriginalUri, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    extract::{OriginalUri, Request, State},
+    http::{Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use n0_future::StreamExt;
@@ -24,10 +24,11 @@ use crate::{
     Caching, Gateway, HttpError, LOOKUP_TIMEOUT, Root, Subdomain,
     error_page::RETRY_SOON,
     mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
-    parse_hash, parse_z32_bytes, serve_path, serve_root,
+    parse_hash, parse_z32_bytes, serve_path, serve_root, sites,
 };
 
 /// Targets under this domain name content this gateway can serve itself.
+use iroh_link_proxy::Site;
 use iroh_mainline_endpoint_discovery::{BLAKE3_DOMAIN, is_hostname};
 use n0_mainline::{Dht, MutableItem};
 use throttled_tracing::warn_every;
@@ -97,9 +98,10 @@ pub(crate) async fn redirect(
     State(gateway): State<Gateway>,
     OriginalUri(uri): OriginalUri,
     subdomain: Option<Extension<Subdomain>>,
-    method: Method,
-    headers: HeaderMap,
+    request: Request,
 ) -> Result<Response, HttpError> {
+    let method = request.method().clone();
+    let headers = request.headers().clone();
     // Keep the original escaping, including encoded slashes and query values.
     let rest = uri
         .path()
@@ -165,21 +167,38 @@ pub(crate) async fn redirect(
             Instant::now(),
         );
     }
+    let base = match subdomain {
+        Some(_) => String::new(),
+        None => format!("/pkarr/{encoded}"),
+    };
+    // A site served over iroh takes precedence, so a publisher can keep an
+    // HTTPS target for gateways that cannot forward.
+    if let Some(site) = Site::from_packet(&packet, &key) {
+        let target = match uri.query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        };
+        let slash = subdomain.is_some() || rest.contains('/');
+        return sites::forward(&gateway, &site, &base, slash, &target, request).await;
+    }
     let authority = target(&packet, encoded).ok_or_else(|| {
         debug!(key = encoded, "Pkarr packet has no usable target");
         HttpError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "the Pkarr packet for this key has no usable target: no supported apex HTTPS record",
+            "the Pkarr packet for this key has no usable target: \
+             no supported apex HTTPS record or _http._tcp SVCB site record",
         )
     })?;
     // A content-addressed target is served here instead of being handed back
     // to the browser, so the key stays in the address bar and the bytes stay
     // verified.
     if let Some(hash) = content_hash(&authority) {
-        let base = match subdomain {
-            Some(_) => String::new(),
-            None => format!("/pkarr/{encoded}"),
-        };
+        if method != Method::GET && method != Method::HEAD {
+            return Err(HttpError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "content named by a Pkarr key can only be read",
+            ));
+        }
         // The key names content that changes, so responses must revalidate.
         let root = Root::at(encoded.to_owned(), base, Caching::Revalidate);
         let query = uri.query().map(str::to_owned);

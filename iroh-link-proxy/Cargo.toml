@@ -1,0 +1,42 @@
+[package]
+name = "iroh-link-proxy"
+description = "Serve websites over iroh and name them with Pkarr records"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+keywords = ["iroh", "p2p", "proxy", "http", "pkarr"]
+categories = ["network-programming"]
+
+[[example]]
+name = "forward"
+path = "examples/forward.rs"
+
+[dependencies]
+derive_more = { version = "2", features = ["display"] }
+http = "1"
+iroh.workspace = true
+iroh-proxy-utils = { git = "https://github.com/n0-computer/iroh-proxy-utils", branch = "feat/downstream-send-request" }
+n0-error.workspace = true
+simple-dns = "0.12"
+z32 = "1.3"
+
+[dev-dependencies]
+blake3.workspace = true
+bytes = "1"
+clap.workspace = true
+http-body = "1"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["server", "http1"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+iroh-mainline-endpoint-discovery = { version = "0.2.1", path = "../iroh-mainline-endpoint-discovery" }
+n0-mainline.workspace = true
+rand.workspace = true
+tokio = { workspace = true, features = ["full"] }
+tracing-subscriber.workspace = true
+
+[lints]
+workspace = true

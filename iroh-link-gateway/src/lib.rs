@@ -24,7 +24,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{Next, from_fn, map_request},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
 };
 use bao_tree::{ChunkNum, ChunkRanges, io::fsm::BaoContentItem};
 use bytes::Bytes;
@@ -58,6 +58,7 @@ mod pkarr_redirect;
 mod provider_cache;
 mod providers;
 mod ranges;
+mod sites;
 pub use providers::filter_verified_providers;
 use ranges::Selection;
 
@@ -149,6 +150,8 @@ struct Inner {
     resolver: Resolver,
     classifier: MimeClassifier,
     pkarr: Mutex<pkarr_redirect::Cache>,
+    /// Connections to the endpoints of sites served over iroh.
+    site_proxy: iroh_link_proxy::DownstreamProxy,
     /// Recently verified providers and recently failed lookups, per hash.
     providers: Arc<provider_cache::ProviderCache>,
     /// Providers that links named, per hash, asked before Mainline.
@@ -178,6 +181,7 @@ impl Gateway {
     /// The endpoint is used to dial resolved endpoint IDs.
     pub fn new(endpoint: Endpoint, resolver: Resolver) -> Self {
         Self(Arc::new(Inner {
+            site_proxy: iroh_link_proxy::DownstreamProxy::new(endpoint.clone(), Default::default()),
             endpoint,
             resolver,
             classifier: MimeClassifier::new(),
@@ -203,6 +207,8 @@ impl Gateway {
     /// requests without the query, like a page's subresources, use them too.
     ///
     /// `/pkarr/{key}` resolves a signed HTTPS target and temporarily redirects.
+    /// A key naming content serves it, and a key naming a site served over iroh
+    /// forwards every request to the site's endpoint.
     ///
     /// Requests to `http://{z32}.blake3.localhost/{path}` and
     /// `http://{z32}.pkarr.localhost/{path}` are handled like the matching
@@ -210,9 +216,9 @@ impl Gateway {
     /// paths themselves are sandboxed, since they all share one origin.
     pub fn router(&self) -> Router {
         let routes = Router::new()
-            .route("/pkarr/{key}", get(pkarr_redirect::redirect))
-            .route("/pkarr/{key}/", get(pkarr_redirect::redirect))
-            .route("/pkarr/{key}/{*path}", get(pkarr_redirect::redirect))
+            .route("/pkarr/{key}", any(pkarr_redirect::redirect))
+            .route("/pkarr/{key}/", any(pkarr_redirect::redirect))
+            .route("/pkarr/{key}/{*path}", any(pkarr_redirect::redirect))
             .route("/blake3/{hash}", get(blob))
             .route("/blake3/{hash}/", get(collection_root))
             .route("/blake3/{hash}/{*path}", get(collection_path))
@@ -239,6 +245,7 @@ impl Gateway {
                         header::ETAG,
                     ]),
             )
+            .layer(from_fn(sites::restore_origin_cors))
             .layer(axum::middleware::from_fn(log_request))
     }
 

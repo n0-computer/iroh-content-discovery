@@ -52,6 +52,7 @@ clap = { workspace = true, optional = true }
 data-encoding = { workspace = true, optional = true }
 iroh.workspace = true
 iroh-blobs.workspace = true
+iroh-link-proxy = { version = "0.2.1", path = "../iroh-link-proxy" }
 iroh-mainline-endpoint-discovery = { version = "0.2.1", path = "../iroh-mainline-endpoint-discovery" }
 lru = "0.19"
 mime_classifier = "0.0.1"
