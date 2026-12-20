@@ -166,15 +166,15 @@ pub(crate) async fn redirect(
     }
     // A site served over iroh takes precedence, so a publisher can keep an
     // HTTPS target for gateways that cannot forward.
-    #[cfg(feature = "sites")]
-    if let Some(site) = iroh_link_proxy::Site::from_packet(&packet, &key) {
+    #[cfg(feature = "proxy")]
+    if let Some(record) = iroh_link_proxy::ProxyRecord::from_packet(&packet, &key) {
         let target = match uri.query() {
             Some(query) => format!("{path}?{query}"),
             None => path,
         };
         return match subdomain {
-            Some(_) => crate::sites::forward(&gateway, &site, &target, request).await,
-            None => Ok(crate::sites::redirect_to_subdomain(
+            Some(_) => crate::proxy::forward(&gateway, &record, &target, request).await,
+            None => Ok(crate::proxy::redirect_to_subdomain(
                 encoded,
                 &target,
                 request.headers(),
@@ -192,7 +192,7 @@ pub(crate) async fn redirect(
         HttpError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
             "the Pkarr packet for this key has no usable target: \
-             no supported apex HTTPS record or _http._tcp SVCB site record",
+             no supported apex HTTPS record or _http._tcp SVCB proxy record",
         )
     })?;
     // A content-addressed target is served here instead of being handed back

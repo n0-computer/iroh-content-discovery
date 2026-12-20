@@ -13,7 +13,7 @@ use axum::{
 };
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
 use iroh_link_gateway::Gateway;
-use iroh_link_proxy::{ALPN, Authority, Origins, Site, UpstreamProxy};
+use iroh_link_proxy::{ALPN, Authority, Origins, ProxyRecord, UpstreamProxy};
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, UdpClient};
 use n0_mainline::{Dht, MutableItem, SigningKey};
 use reqwest::{Client, StatusCode};
@@ -50,7 +50,8 @@ async fn spawn_origin() -> SocketAddr {
             |uri: Uri, headers: HeaderMap, body: String| async move {
                 let host = headers[header::HOST].to_str().unwrap().to_owned();
                 let forwarded = headers["x-forwarded-host"].to_str().unwrap().to_owned();
-                format!("{host} {forwarded} {uri} {body}").into_response()
+                let proto = headers["x-forwarded-proto"].to_str().unwrap().to_owned();
+                format!("{host} {forwarded} {proto} {uri} {body}").into_response()
             },
         ));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -89,7 +90,9 @@ async fn run() {
             UpstreamProxy::new(Origins::new([(public_key, authority)])).unwrap(),
         )
         .spawn();
-    let packet = Site::new(public_key, upstream.id()).to_packet().unwrap();
+    let packet = ProxyRecord::new(public_key, upstream.id())
+        .to_packet()
+        .unwrap();
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -117,7 +120,8 @@ async fn run() {
     let name = z32::encode(&public_key);
     let port = listen_addr.port();
     let host = format!("{name}.pkarr.localhost");
-    let origin = format!("http://{host}:{port}");
+    let site_url = format!("http://{host}:{port}");
+    let public = format!("{origin} {name}.pkarr.net https");
     let client = client_builder()
         .resolve(&host, listen_addr)
         .build()
@@ -131,12 +135,12 @@ async fn run() {
         assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
         assert_eq!(
             response.headers()[header::LOCATION],
-            format!("{origin}{location}")
+            format!("{site_url}{location}")
         );
     }
 
     let response = client
-        .post(format!("{origin}/a?b=1"))
+        .post(format!("{site_url}/a?b=1"))
         .body("posted")
         .send()
         .await
@@ -144,15 +148,19 @@ async fn run() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.text().await.unwrap(),
-        format!("{name} {host}:{port} /a?b=1 posted")
+        format!("{public} /a?b=1 posted")
     );
 
-    let response = client.get(format!("{origin}/moved")).send().await.unwrap();
+    let response = client
+        .get(format!("{site_url}/moved"))
+        .send()
+        .await
+        .unwrap();
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], "/app/landed");
 
     let response = client
-        .get(format!("{origin}/cors"))
+        .get(format!("{site_url}/cors"))
         .header(header::ORIGIN, "https://other.example")
         .send()
         .await
@@ -164,11 +172,8 @@ async fn run() {
         .collect();
     assert_eq!(allowed, ["https://example.com"]);
 
-    let response = client.get(format!("{origin}/")).send().await.unwrap();
-    assert_eq!(
-        response.text().await.unwrap(),
-        format!("{name} {host}:{port} / ")
-    );
+    let response = client.get(format!("{site_url}/")).send().await.unwrap();
+    assert_eq!(response.text().await.unwrap(), format!("{public} / "));
 
     router.shutdown().await.unwrap();
     endpoint.close().await;

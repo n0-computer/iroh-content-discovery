@@ -6,7 +6,7 @@
 mod error;
 #[cfg(feature = "upstream")]
 mod origins;
-mod site;
+mod record;
 
 #[cfg(feature = "downstream")]
 pub use iroh_proxy_utils::downstream::{DownstreamProxy, EndpointAuthority, ProxyError};
@@ -15,5 +15,5 @@ pub use iroh_proxy_utils::upstream::UpstreamProxy;
 pub use iroh_proxy_utils::{ALPN, Authority};
 
 #[cfg(feature = "upstream")]
-pub use self::origins::Origins;
-pub use self::{error::SiteError, site::Site};
+pub use self::origins::{OriginHost, Origins};
+pub use self::{error::ProxyRecordError, record::ProxyRecord};

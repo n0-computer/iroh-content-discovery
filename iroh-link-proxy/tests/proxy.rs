@@ -8,7 +8,9 @@ use http_body_util::{BodyExt, Empty, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
-use iroh_link_proxy::{ALPN, Authority, DownstreamProxy, Origins, Site, UpstreamProxy};
+use iroh_link_proxy::{
+    ALPN, Authority, DownstreamProxy, OriginHost, Origins, ProxyRecord, UpstreamProxy,
+};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{TcpListener, TcpStream},
@@ -65,7 +67,7 @@ async fn spawn_origin() -> SocketAddr {
     addr
 }
 
-async fn setup_site() -> (Router, DownstreamProxy) {
+async fn setup_site(host: OriginHost) -> (Router, DownstreamProxy, SocketAddr) {
     let origin = spawn_origin().await;
     let unreachable = TcpListener::bind("127.0.0.1:0")
         .await
@@ -84,7 +86,8 @@ async fn setup_site() -> (Router, DownstreamProxy) {
             UNREACHABLE,
             Authority::new("127.0.0.1".to_owned(), unreachable.port()),
         ),
-    ]);
+    ])
+    .with_host(host);
     let router = Router::builder(upstream.clone())
         .accept(ALPN, UpstreamProxy::new(origins).unwrap())
         .spawn();
@@ -93,11 +96,15 @@ async fn setup_site() -> (Router, DownstreamProxy) {
         .bind()
         .await
         .unwrap();
-    (router, DownstreamProxy::new(endpoint, Default::default()))
+    (
+        router,
+        DownstreamProxy::new(endpoint, Default::default()),
+        origin,
+    )
 }
 
-fn site(router: &Router, pkarr_key: [u8; 32]) -> Site {
-    Site::new(pkarr_key, router.endpoint().id())
+fn record(router: &Router, pkarr_key: [u8; 32]) -> ProxyRecord {
+    ProxyRecord::new(pkarr_key, router.endpoint().id())
 }
 
 async fn text<B: http_body::Body>(response: Response<B>) -> String
@@ -111,29 +118,45 @@ where
 #[tokio::test]
 async fn requests_reach_the_origin_of_the_site() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let (router, proxy) = setup_site().await;
-        let site = site(&router, SITE);
-        let host = z32::encode(&SITE);
+        let (router, proxy, origin) = setup_site(OriginHost::Origin).await;
+        let record = record(&router, SITE);
         for _ in 0..3 {
             let request = Request::get("http://gateway.example/a?b=1")
                 .header(header::HOST, "key.pkarr.localhost")
                 .body(Empty::<Bytes>::new())
                 .unwrap();
             let response = proxy
-                .send_request(&site.endpoint_authority(), request)
+                .send_request(&record.endpoint_authority(), request)
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK);
-            assert_eq!(text(response).await, format!("{host} /a?b=1 "));
+            assert_eq!(text(response).await, format!("{origin} /a?b=1 "));
         }
         let request = Request::post("/form")
             .body(Full::new(Bytes::from_static(b"posted")))
             .unwrap();
         let response = proxy
-            .send_request(&site.endpoint_authority(), request)
+            .send_request(&record.endpoint_authority(), request)
             .await
             .unwrap();
-        assert_eq!(text(response).await, format!("{host} /form posted"));
+        assert_eq!(text(response).await, format!("{origin} /form posted"));
+        router.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn origins_can_receive_the_public_host() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (router, proxy, _) = setup_site(OriginHost::Public).await;
+        let record = record(&router, SITE);
+        let request = Request::get("/").body(Empty::<Bytes>::new()).unwrap();
+        let response = proxy
+            .send_request(&record.endpoint_authority(), request)
+            .await
+            .unwrap();
+        assert_eq!(text(response).await, format!("{} / ", record.public_host()));
         router.shutdown().await.unwrap();
     })
     .await
@@ -143,13 +166,13 @@ async fn requests_reach_the_origin_of_the_site() {
 #[tokio::test]
 async fn sites_without_a_reachable_origin_are_refused() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let (router, proxy) = setup_site().await;
+        let (router, proxy, _) = setup_site(OriginHost::Origin).await;
         for (pkarr_key, status) in [
             (UNKNOWN, StatusCode::FORBIDDEN),
             (UNREACHABLE, StatusCode::BAD_GATEWAY),
         ] {
             let request = Request::get("/").body(Empty::<Bytes>::new()).unwrap();
-            let destination = site(&router, pkarr_key).endpoint_authority();
+            let destination = record(&router, pkarr_key).endpoint_authority();
             let response = proxy.send_request(&destination, request).await.unwrap();
             assert_eq!(response.status(), status);
         }
@@ -162,18 +185,18 @@ async fn sites_without_a_reachable_origin_are_refused() {
 #[tokio::test]
 async fn upgrades_are_joined_end_to_end() {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let (router, proxy) = setup_site().await;
-        let site = site(&router, SITE);
+        let (router, proxy, _) = setup_site(OriginHost::Origin).await;
+        let record = record(&router, SITE);
         let front = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let front_addr = front.local_addr().unwrap();
         tokio::spawn(async move {
             let (stream, _) = front.accept().await.unwrap();
             let service = service_fn(move |request: Request<Incoming>| {
                 let proxy = proxy.clone();
-                let site = site.clone();
+                let record = record.clone();
                 async move {
                     proxy
-                        .send_request(&site.endpoint_authority(), request)
+                        .send_request(&record.endpoint_authority(), request)
                         .await
                 }
             });

@@ -1,4 +1,4 @@
-//! Forwards a local website over iroh and publishes it under a Pkarr key.
+//! Publishes a local website over iroh under a Pkarr key.
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
@@ -11,24 +11,27 @@ use std::{
 use clap::Parser;
 use http::{Uri, uri::Scheme};
 use iroh::{Endpoint, SecretKey, endpoint::presets, protocol::Router};
-use iroh_link_proxy::{ALPN, Authority, Origins, Site, UpstreamProxy};
+use iroh_link_proxy::{ALPN, Authority, OriginHost, Origins, ProxyRecord, UpstreamProxy};
 use iroh_mainline_endpoint_discovery::{PKARR_DOMAIN, PkarrPublisher, pkarr_name};
 use n0_error::{Result, StackResultExt, StdResultExt, anyerr};
 use n0_mainline::{Dht, SigningKey};
 
 /// Context for deriving the endpoint's key from the Pkarr key.
-const ENDPOINT_KEY_CONTEXT: &str = "iroh-link-proxy forward example 2026-12-19 endpoint key";
+const ENDPOINT_KEY_CONTEXT: &str = "iroh-link-proxy publish example 2026-12-19 endpoint key";
 
 #[derive(Parser)]
-#[command(about = "Forward a local website over iroh and publish it on pkarr.net until Ctrl-C")]
+#[command(about = "Publish a local website over iroh on pkarr.net until Ctrl-C")]
 struct Args {
-    /// Website to forward: a port, host:port, or http://host:port.
+    /// Website to publish: a port, host:port, or http://host:port.
     origin: String,
     /// Secret-key file to read or create, to keep the same public-key URL.
     ///
     /// Without this option, a temporary identity is generated for this run.
     #[arg(long)]
     key_file: Option<PathBuf>,
+    /// Sends the site's public name, `<key>.pkarr.net`, as `Host`.
+    #[arg(long)]
+    public_host: bool,
 }
 
 /// Parses `3000`, `localhost:3000` or `http://localhost:3000` into an origin.
@@ -101,20 +104,25 @@ async fn main() -> Result<()> {
         .bind()
         .await?;
     let public_key = key.verifying_key().to_bytes();
-    let proxy = UpstreamProxy::new(Origins::new([(public_key, origin.clone())]))?;
+    let host = match args.public_host {
+        true => OriginHost::Public,
+        false => OriginHost::Origin,
+    };
+    let origins = Origins::new([(public_key, origin.clone())]).with_host(host);
+    let proxy = UpstreamProxy::new(origins)?;
     let router = Router::builder(endpoint.clone())
         .accept(ALPN, proxy)
         .spawn();
-    let site = Site::new(public_key, endpoint.id());
+    let record = ProxyRecord::new(public_key, endpoint.id());
 
     let dht = Dht::builder()
         .port(0)
         .build()
         .std_context("failed to bind the Mainline socket")?;
     let publisher = PkarrPublisher::new(dht);
-    publisher.set_raw(&key, &site.to_packet()?)?;
+    publisher.set_raw(&key, &record.to_packet()?)?;
     let name = pkarr_name(&public_key);
-    println!("Forwarding http://{origin}/");
+    println!("Publishing http://{origin}/");
     println!("Endpoint: {}", endpoint.id());
     println!("Public key: {name}");
     if args.key_file.is_none() {

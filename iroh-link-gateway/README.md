@@ -220,22 +220,23 @@ localhost; the extension also routes
 A Pkarr key can also name a website served over iroh, with a
 `_http._tcp SVCB 1 <endpoint>. alpn=iroh-http-proxy/1` record. See
 [`iroh-link-proxy`](../iroh-link-proxy/README.md) for the format and for an
-example that forwards a local site. The gateway forwards every request for the
+example that publishes a local site. The gateway forwards every request for the
 key, with any method, to the endpoint, which maps the key to its local origin.
-WebSocket and other upgrades are joined end to end. A site record takes
+WebSocket and other upgrades are joined end to end. A proxy record takes
 precedence over an `HTTPS` record under the same key. Sites are served only on
 their key's subdomain, so `/pkarr/<key>/path` redirects (`307`) to
 `http://<key>.pkarr.localhost:<port>/path`.
 
-The origin sees the key as `Host`, plus `X-Forwarded-Host` and
-`X-Forwarded-Proto` for the gateway's. Redirects to `http://<key>/` URLs are
+The gateway sends `X-Forwarded-Host: <key>.pkarr.net` and
+`X-Forwarded-Proto: https`, the site's public URL, and keeps its own address
+to itself. Redirects to `http://<key>/` URLs are
 rewritten to paths on the key's subdomain. Responses keep the origin's CORS
 headers in place of the gateway's, but preflight requests are still answered
 by the gateway. A key the endpoint does not serve returns `403`, and an
 unreachable endpoint or origin `502` or `504`.
 
-Site forwarding is the `sites` feature, on by default. A gateway built without
-it skips site records and follows the `HTTPS` record, as older gateways do.
+Forwarding is the `proxy` feature, on by default. A gateway built without it
+skips proxy records and follows the `HTTPS` record, as older gateways do.
 
 ## Discovery
 

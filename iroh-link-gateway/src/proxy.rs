@@ -7,7 +7,7 @@ use axum::{
     middleware::Next,
     response::{IntoResponse, Response},
 };
-use iroh_link_proxy::Site;
+use iroh_link_proxy::ProxyRecord;
 use throttled_tracing::warn_every;
 use tracing::debug;
 
@@ -53,10 +53,10 @@ pub(crate) fn redirect_to_subdomain(encoded: &str, target: &str, headers: &Heade
     response.into_response()
 }
 
-/// Forwards `request` to `site`, at `target` relative to the site's root.
+/// Forwards `request` to the site of `record`, at `target` relative to the site's root.
 pub(crate) async fn forward(
     gateway: &Gateway,
-    site: &Site,
+    record: &ProxyRecord,
     target: &str,
     request: Request,
 ) -> Result<Response, HttpError> {
@@ -64,17 +64,25 @@ pub(crate) async fn forward(
     parts.uri = target
         .parse()
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid request target"))?;
+    // The proxy moves `Host` to `X-Forwarded-Host`, so the origin sees the
+    // site's public URL and not this gateway's address.
+    let host = HeaderValue::try_from(record.public_host())
+        .map_err(|_| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "invalid site name"))?;
+    parts.headers.insert(header::HOST, host);
     parts
         .headers
-        .insert(X_FORWARDED_PROTO, HeaderValue::from_static("http"));
-    debug!(%site, target, "forwarding to a site over iroh");
+        .insert(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
+    debug!(%record, target, "forwarding to a site over iroh");
     let response = gateway
         .0
-        .site_proxy
-        .send_request(&site.endpoint_authority(), Request::from_parts(parts, body))
+        .proxy
+        .send_request(
+            &record.endpoint_authority(),
+            Request::from_parts(parts, body),
+        )
         .await
         .map_err(|error| {
-            warn_every!(WARN_INTERVAL, %site, %error, "forwarding to a site failed");
+            warn_every!(WARN_INTERVAL, %record, %error, "forwarding to a site failed");
             let status = error.response_status().unwrap_or(StatusCode::BAD_GATEWAY);
             let message = match status {
                 StatusCode::GATEWAY_TIMEOUT => {
@@ -93,7 +101,7 @@ pub(crate) async fn forward(
         .headers
         .get(header::LOCATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|location| site.local_location(location))
+        .and_then(|location| record.rewrite_location(location))
         .and_then(|location| HeaderValue::try_from(location).ok());
     if let Some(location) = location {
         parts.headers.insert(header::LOCATION, location);

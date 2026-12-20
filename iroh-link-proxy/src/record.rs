@@ -1,4 +1,4 @@
-//! Sites served over iroh, and their Pkarr records.
+//! Pkarr records naming websites served over iroh.
 
 use http::{Uri, uri::Scheme};
 use iroh::EndpointId;
@@ -9,7 +9,7 @@ use simple_dns::{
     rdata::{RData, SVCB, SVCParam},
 };
 
-use crate::SiteError;
+use crate::ProxyRecordError;
 
 /// Labels of a site's record below its Pkarr zone.
 const SERVICE: &str = "_http._tcp";
@@ -23,7 +23,10 @@ const TTL: u32 = 300;
 /// Key of the SVCB `alpn` parameter, from RFC 9460.
 const ALPN_KEY: u16 = 1;
 
-/// A website served over iroh: its Pkarr public key and the endpoint serving it.
+/// Domain below which a Pkarr key names its site on the web.
+const PUBLIC_DOMAIN: &str = "pkarr.net";
+
+/// The Pkarr public key of a website and the endpoint serving it over iroh.
 ///
 /// A Pkarr record publishes a site as
 /// `_http._tcp SVCB 1 <endpoint>. alpn=iroh-http-proxy/1 mandatory=alpn`, with
@@ -35,21 +38,21 @@ const ALPN_KEY: u16 = 1;
 ///
 /// ```
 /// use iroh::SecretKey;
-/// use iroh_link_proxy::Site;
+/// use iroh_link_proxy::ProxyRecord;
 ///
-/// let site = Site::new([7; 32], SecretKey::generate().public());
-/// let packet = site.to_packet()?;
-/// assert_eq!(Site::from_packet(&packet, &[7; 32]), Some(site));
-/// # Ok::<_, iroh_link_proxy::SiteError>(())
+/// let record = ProxyRecord::new([7; 32], SecretKey::generate().public());
+/// let packet = record.to_packet()?;
+/// assert_eq!(ProxyRecord::from_packet(&packet, &[7; 32]), Some(record));
+/// # Ok::<_, iroh_link_proxy::ProxyRecordError>(())
 /// ```
 #[derive(Debug, Clone, PartialEq, Eq, derive_more::Display)]
 #[display("{} at {endpoint}", z32::encode(pkarr_key))]
-pub struct Site {
+pub struct ProxyRecord {
     pkarr_key: [u8; 32],
     endpoint: EndpointId,
 }
 
-impl Site {
+impl ProxyRecord {
     /// Creates the site named by the Pkarr public key `pkarr_key`, served by `endpoint`.
     pub fn new(pkarr_key: [u8; 32], endpoint: EndpointId) -> Self {
         Self {
@@ -73,6 +76,11 @@ impl Site {
         pkarr_key_authority(&self.pkarr_key)
     }
 
+    /// Returns the site's public name, `<pkarr key>.pkarr.net`.
+    pub fn public_host(&self) -> String {
+        public_host(&self.pkarr_key)
+    }
+
     /// Returns the site's endpoint with the site's authority.
     #[cfg(feature = "downstream")]
     pub fn endpoint_authority(&self) -> iroh_proxy_utils::downstream::EndpointAuthority {
@@ -82,7 +90,7 @@ impl Site {
     /// Maps a `Location` from the site to a path on the site's origin at the client.
     ///
     /// Returns `None` for a location outside the site, to be left as it is.
-    pub fn local_location(&self, location: &str) -> Option<String> {
+    pub fn rewrite_location(&self, location: &str) -> Option<String> {
         let (location, fragment) = match location.split_once('#') {
             Some((location, fragment)) => (location, Some(fragment)),
             None => (location, None),
@@ -117,16 +125,17 @@ impl Site {
     /// # Errors
     ///
     /// Fails if the record cannot be encoded.
-    pub fn to_packet(&self) -> Result<Packet<'static>, SiteError> {
+    pub fn to_packet(&self) -> Result<Packet<'static>, ProxyRecordError> {
         let owner = format!("{SERVICE}.{}", z32::encode(&self.pkarr_key));
         let owner = Name::new(&owner)
-            .map_err(|source| e!(SiteError::Record, source))?
+            .map_err(|source| e!(ProxyRecordError::Record, source))?
             .into_owned();
         let target = self.endpoint.to_z32();
         let target = Name::new(&target)
-            .map_err(|source| e!(SiteError::Record, source))?
+            .map_err(|source| e!(ProxyRecordError::Record, source))?
             .into_owned();
-        let alpn = CharacterString::new(ALPN).map_err(|source| e!(SiteError::Record, source))?;
+        let alpn =
+            CharacterString::new(ALPN).map_err(|source| e!(ProxyRecordError::Record, source))?;
         let mut svcb = SVCB::new(1, target);
         svcb.set_mandatory([ALPN_KEY].into_iter());
         svcb.set_alpn(&[alpn]);
@@ -173,6 +182,11 @@ pub(crate) fn pkarr_key_authority(pkarr_key: &[u8; 32]) -> Authority {
     Authority::new(z32::encode(pkarr_key), PORT)
 }
 
+/// Returns the public name of the site of `pkarr_key`.
+pub(crate) fn public_host(pkarr_key: &[u8; 32]) -> String {
+    format!("{}.{PUBLIC_DOMAIN}", z32::encode(pkarr_key))
+}
+
 /// Returns whether `svcb` lists the proxy ALPN.
 fn offers_proxy(svcb: &SVCB<'_>) -> bool {
     svcb.iter_params().any(|param| match param {
@@ -187,34 +201,37 @@ fn offers_proxy(svcb: &SVCB<'_>) -> bool {
 mod tests {
     use super::*;
 
-    fn site() -> Site {
-        Site::new([9; 32], iroh::SecretKey::from_bytes(&[3; 32]).public())
+    fn record() -> ProxyRecord {
+        ProxyRecord::new([9; 32], iroh::SecretKey::from_bytes(&[3; 32]).public())
     }
 
     #[test]
     fn packets_roundtrip() {
-        let site = site();
-        let bytes = site.to_packet().unwrap().build_bytes_vec().unwrap();
+        let record = record();
+        let bytes = record.to_packet().unwrap().build_bytes_vec().unwrap();
         let packet = Packet::parse(&bytes).unwrap();
-        assert_eq!(Site::from_packet(&packet, site.pkarr_key()), Some(site));
-        assert_eq!(Site::from_packet(&packet, &[8; 32]), None);
+        assert_eq!(
+            ProxyRecord::from_packet(&packet, record.pkarr_key()),
+            Some(record)
+        );
+        assert_eq!(ProxyRecord::from_packet(&packet, &[8; 32]), None);
     }
 
     #[test]
     fn records_without_the_proxy_alpn_are_ignored() {
-        let site = site();
-        let mut packet = site.to_packet().unwrap();
+        let record = record();
+        let mut packet = record.to_packet().unwrap();
         let RData::SVCB(svcb) = &mut packet.answers[0].rdata else {
             unreachable!()
         };
         svcb.set_alpn(&[CharacterString::new(b"h2").unwrap()]);
-        assert_eq!(Site::from_packet(&packet, site.pkarr_key()), None);
+        assert_eq!(ProxyRecord::from_packet(&packet, record.pkarr_key()), None);
     }
 
     #[test]
-    fn locations_map_into_the_site() {
-        let site = site();
-        let host = z32::encode(site.pkarr_key());
+    fn locations_are_rewritten_into_the_site() {
+        let record = record();
+        let host = z32::encode(record.pkarr_key());
         for (location, expected) in [
             (format!("http://{host}/a"), Some("/a")),
             (format!("http://{host}:80"), Some("/")),
@@ -232,7 +249,7 @@ mod tests {
             ("relative".to_owned(), None),
         ] {
             assert_eq!(
-                site.local_location(&location).as_deref(),
+                record.rewrite_location(&location).as_deref(),
                 expected,
                 "{location}"
             );

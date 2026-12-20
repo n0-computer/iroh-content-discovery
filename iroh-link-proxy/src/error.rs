@@ -1,9 +1,9 @@
-//! Errors of site records.
+//! Errors of proxy records.
 
-/// Failure to encode a site's record.
+/// Failure to encode a proxy record.
 #[n0_error::stack_error(derive, add_meta)]
 #[non_exhaustive]
-pub enum SiteError {
+pub enum ProxyRecordError {
     /// The record does not fit in a DNS packet.
     #[error("cannot encode the record")]
     Record {

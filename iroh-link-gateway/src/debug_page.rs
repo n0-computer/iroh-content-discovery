@@ -29,7 +29,7 @@ use axum::{
 use bytes::Bytes;
 use iroh::{Endpoint, EndpointId};
 use iroh_blobs::Hash;
-use iroh_link_proxy::Site;
+use iroh_link_proxy::ProxyRecord;
 use iroh_mainline_endpoint_discovery::{AddrIndexError, SignedRecord, infohash_from_blake3};
 use n0_future::{BufferedStreamExt, StreamExt, stream};
 use simple_dns::{
@@ -236,13 +236,13 @@ impl PkarrPage<'_> {
                     )),
                 }
                 let packet = Packet::parse(item.value()).ok();
-                if let Some(site) = packet
+                if let Some(record) = packet
                     .as_ref()
-                    .and_then(|packet| Site::from_packet(packet, key))
+                    .and_then(|packet| ProxyRecord::from_packet(packet, key))
                 {
                     body.push_str(&format!(
                         "<p>A site served over iroh by endpoint <code>{}</code>.</p>\n",
-                        site.endpoint(),
+                        record.endpoint(),
                     ));
                 }
                 content = packet

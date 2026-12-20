@@ -57,9 +57,9 @@ mod mainline;
 mod pkarr_redirect;
 mod provider_cache;
 mod providers;
+#[cfg(feature = "proxy")]
+mod proxy;
 mod ranges;
-#[cfg(feature = "sites")]
-mod sites;
 pub use providers::filter_verified_providers;
 use ranges::Selection;
 
@@ -152,8 +152,8 @@ struct Inner {
     classifier: MimeClassifier,
     pkarr: Mutex<pkarr_redirect::Cache>,
     /// Connections to the endpoints of sites served over iroh.
-    #[cfg(feature = "sites")]
-    site_proxy: iroh_link_proxy::DownstreamProxy,
+    #[cfg(feature = "proxy")]
+    proxy: iroh_link_proxy::DownstreamProxy,
     /// Recently verified providers and recently failed lookups, per hash.
     providers: Arc<provider_cache::ProviderCache>,
     /// Providers that links named, per hash, asked before Mainline.
@@ -183,8 +183,8 @@ impl Gateway {
     /// The endpoint is used to dial resolved endpoint IDs.
     pub fn new(endpoint: Endpoint, resolver: Resolver) -> Self {
         Self(Arc::new(Inner {
-            #[cfg(feature = "sites")]
-            site_proxy: iroh_link_proxy::DownstreamProxy::new(endpoint.clone(), Default::default()),
+            #[cfg(feature = "proxy")]
+            proxy: iroh_link_proxy::DownstreamProxy::new(endpoint.clone(), Default::default()),
             endpoint,
             resolver,
             classifier: MimeClassifier::new(),
@@ -249,8 +249,8 @@ impl Gateway {
                     ]),
             );
         // Outside the CORS layer, so a site's own CORS headers win.
-        #[cfg(feature = "sites")]
-        let router = router.layer(from_fn(sites::restore_origin_cors));
+        #[cfg(feature = "proxy")]
+        let router = router.layer(from_fn(proxy::restore_origin_cors));
         router.layer(axum::middleware::from_fn(log_request))
     }
 

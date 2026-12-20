@@ -11,13 +11,13 @@ readme = "README.md"
 default-run = "iroh-link-gateway"
 
 [features]
-default = ["cli", "sites"]
+default = ["cli", "proxy"]
 # The command line gateway. Library consumers can switch it off with
 # `default-features = false`.
 cli = ["dep:clap", "dep:data-encoding", "dep:tracing-subscriber", "dep:dirs", "dep:serde_json", "dep:plist", "dep:windows-sys"]
-# Forwarding to websites served over iroh, named by Pkarr site records.
-# Without it, the gateway skips site records like an older gateway.
-sites = ["iroh-link-proxy/downstream"]
+# Forwarding to websites served over iroh, named by Pkarr proxy records.
+# Without it, the gateway skips proxy records like an older gateway.
+proxy = ["iroh-link-proxy/downstream"]
 
 [[bin]]
 name = "iroh-link-gateway"
@@ -34,8 +34,8 @@ name = "background"
 required-features = ["cli"]
 
 [[test]]
-name = "sites"
-required-features = ["sites"]
+name = "proxy"
+required-features = ["proxy"]
 
 [[example]]
 name = "demo"
