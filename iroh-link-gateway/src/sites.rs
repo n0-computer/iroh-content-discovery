@@ -11,7 +11,7 @@ use iroh_link_proxy::Site;
 use throttled_tracing::warn_every;
 use tracing::debug;
 
-use crate::{Gateway, HttpError, error_page::RETRY_SOON, mainline::WARN_INTERVAL};
+use crate::{Gateway, HttpError, PKARR_SUFFIX, error_page::RETRY_SOON, mainline::WARN_INTERVAL};
 
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
@@ -32,30 +32,34 @@ impl OriginCors {
     }
 }
 
-/// Forwards `request` to `site`, at `target` relative to the site's root.
+/// Redirects a request for a site by path to the site's subdomain.
 ///
-/// `base` is the site's root on this gateway, empty on a subdomain. `slash`
-/// is set when the request path has a slash after the key.
+/// A site needs an origin of its own, for its storage and its absolute links.
+pub(crate) fn redirect_to_subdomain(encoded: &str, target: &str, headers: &HeaderMap) -> Response {
+    let port = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok()?.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .map_or(String::new(), |port| format!(":{port}"));
+    let label = encoded.to_ascii_lowercase();
+    let location = format!("http://{label}{PKARR_SUFFIX}{port}{target}");
+    let response = (
+        StatusCode::TEMPORARY_REDIRECT,
+        [
+            (header::LOCATION, location),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+    );
+    response.into_response()
+}
+
+/// Forwards `request` to `site`, at `target` relative to the site's root.
 pub(crate) async fn forward(
     gateway: &Gateway,
     site: &Site,
-    base: &str,
-    slash: bool,
     target: &str,
     request: Request,
 ) -> Result<Response, HttpError> {
-    if !slash {
-        // Relative links resolve against the last slash, so the root needs one.
-        let location = format!("{base}{target}");
-        let response = (
-            StatusCode::TEMPORARY_REDIRECT,
-            [
-                (header::LOCATION, location),
-                (header::CACHE_CONTROL, "no-store".to_owned()),
-            ],
-        );
-        return Ok(response.into_response());
-    }
     let (mut parts, body) = request.into_parts();
     parts.uri = target
         .parse()
@@ -89,7 +93,7 @@ pub(crate) async fn forward(
         .headers
         .get(header::LOCATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|location| site.local_location(location, base))
+        .and_then(|location| site.local_location(location))
         .and_then(|location| HeaderValue::try_from(location).ok());
     if let Some(location) = location {
         parts.headers.insert(header::LOCATION, location);

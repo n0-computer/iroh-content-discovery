@@ -115,17 +115,28 @@ async fn run() {
     });
 
     let name = z32::encode(&public_key);
-    let client = client_builder().build().unwrap();
-    let base = format!("http://{listen_addr}/pkarr/{name}");
-    let response = client.get(&base).send().await.unwrap();
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
-    assert_eq!(
-        response.headers()[header::LOCATION],
-        format!("/pkarr/{name}/")
-    );
+    let port = listen_addr.port();
+    let host = format!("{name}.pkarr.localhost");
+    let origin = format!("http://{host}:{port}");
+    let client = client_builder()
+        .resolve(&host, listen_addr)
+        .build()
+        .unwrap();
+    for (path, location) in [("", "/"), ("/a?b=1", "/a?b=1")] {
+        let response = client
+            .post(format!("http://{listen_addr}/pkarr/{name}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("{origin}{location}")
+        );
+    }
 
     let response = client
-        .post(format!("{base}/a?b=1"))
+        .post(format!("{origin}/a?b=1"))
         .body("posted")
         .send()
         .await
@@ -133,18 +144,15 @@ async fn run() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
         response.text().await.unwrap(),
-        format!("{name} {listen_addr} /a?b=1 posted")
+        format!("{name} {host}:{port} /a?b=1 posted")
     );
 
-    let response = client.get(format!("{base}/moved")).send().await.unwrap();
+    let response = client.get(format!("{origin}/moved")).send().await.unwrap();
     assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(
-        response.headers()[header::LOCATION],
-        format!("/pkarr/{name}/app/landed")
-    );
+    assert_eq!(response.headers()[header::LOCATION], "/app/landed");
 
     let response = client
-        .get(format!("{base}/cors"))
+        .get(format!("{origin}/cors"))
         .header(header::ORIGIN, "https://other.example")
         .send()
         .await
@@ -156,25 +164,10 @@ async fn run() {
         .collect();
     assert_eq!(allowed, ["https://example.com"]);
 
-    let host = format!("{name}.pkarr.localhost");
-    let subdomain = client_builder()
-        .resolve(&host, listen_addr)
-        .build()
-        .unwrap();
-    let response = subdomain
-        .get(format!("http://{host}:{}/moved", listen_addr.port()))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.headers()[header::LOCATION], "/app/landed");
-    let response = subdomain
-        .get(format!("http://{host}:{}/", listen_addr.port()))
-        .send()
-        .await
-        .unwrap();
+    let response = client.get(format!("{origin}/")).send().await.unwrap();
     assert_eq!(
         response.text().await.unwrap(),
-        format!("{name} {host}:{} / ", listen_addr.port())
+        format!("{name} {host}:{port} / ")
     );
 
     router.shutdown().await.unwrap();

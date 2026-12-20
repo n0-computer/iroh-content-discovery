@@ -55,6 +55,15 @@ such as Vite, needs the key in its allowed hosts.
 `DownstreamProxy`, `UpstreamProxy` and their errors are re-exported from
 `iroh-proxy-utils`, so the gateway and publishers use one version.
 
+Two features select the side, and both are on by default:
+
+- `downstream` sends requests to sites, with `DownstreamProxy`. The gateway
+  uses only this one.
+- `upstream` serves sites from local origins, with `UpstreamProxy` and
+  `Origins`. It brings `reqwest` with rustls for the requests to origins.
+
+`Site` and its record encoding need neither.
+
 [iroh]: https://github.com/n0-computer/iroh
 [proxy-utils]: https://github.com/n0-computer/iroh-proxy-utils
 [extension]: ../iroh-link-extension/README.md

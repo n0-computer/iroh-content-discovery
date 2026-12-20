@@ -12,7 +12,6 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use iroh_link_proxy::Site;
 use n0_future::StreamExt;
 use simple_dns::{
     CLASS, Packet,
@@ -25,7 +24,7 @@ use crate::{
     Caching, Gateway, HttpError, LOOKUP_TIMEOUT, Root, Subdomain,
     error_page::RETRY_SOON,
     mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
-    parse_hash, parse_z32_bytes, serve_path, serve_root, sites,
+    parse_hash, parse_z32_bytes, serve_path, serve_root,
 };
 
 /// Targets under this domain name content this gateway can serve itself.
@@ -165,21 +164,29 @@ pub(crate) async fn redirect(
             Instant::now(),
         );
     }
+    // A site served over iroh takes precedence, so a publisher can keep an
+    // HTTPS target for gateways that cannot forward.
+    #[cfg(feature = "sites")]
+    if let Some(site) = iroh_link_proxy::Site::from_packet(&packet, &key) {
+        let target = match uri.query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        };
+        return match subdomain {
+            Some(_) => crate::sites::forward(&gateway, &site, &target, request).await,
+            None => Ok(crate::sites::redirect_to_subdomain(
+                encoded,
+                &target,
+                request.headers(),
+            )),
+        };
+    }
     let base = match subdomain {
         Some(_) => String::new(),
         None => format!("/pkarr/{encoded}"),
     };
     // `/pkarr/{key}` has no slash, and a subdomain's root is always `/`.
     let slash = subdomain.is_some() || rest.contains('/');
-    // A site served over iroh takes precedence, so a publisher can keep an
-    // HTTPS target for gateways that cannot forward.
-    if let Some(site) = Site::from_packet(&packet, &key) {
-        let target = match uri.query() {
-            Some(query) => format!("{path}?{query}"),
-            None => path,
-        };
-        return sites::forward(&gateway, &site, &base, slash, &target, request).await;
-    }
     let authority = target(&packet, encoded).ok_or_else(|| {
         debug!(key = encoded, "Pkarr packet has no usable target");
         HttpError::new(

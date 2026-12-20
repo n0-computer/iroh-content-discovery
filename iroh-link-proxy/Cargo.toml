@@ -11,15 +11,27 @@ readme = "README.md"
 keywords = ["iroh", "p2p", "proxy", "http", "pkarr"]
 categories = ["network-programming"]
 
+[features]
+default = ["downstream", "upstream"]
+# Sending requests to sites, with `DownstreamProxy`.
+downstream = ["iroh-proxy-utils/downstream"]
+# Serving sites from local origins, with `UpstreamProxy` and `Origins`.
+upstream = ["iroh-proxy-utils/upstream"]
+
 [[example]]
 name = "forward"
 path = "examples/forward.rs"
+required-features = ["upstream"]
+
+[[test]]
+name = "forward"
+required-features = ["downstream", "upstream"]
 
 [dependencies]
 derive_more = { version = "2", features = ["display"] }
 http = "1"
 iroh.workspace = true
-iroh-proxy-utils = { git = "https://github.com/n0-computer/iroh-proxy-utils", branch = "feat/downstream-send-request" }
+iroh-proxy-utils = { git = "https://github.com/n0-computer/iroh-proxy-utils", branch = "feat/downstream-send-request", default-features = false }
 n0-error.workspace = true
 simple-dns = "0.12"
 z32 = "1.3"

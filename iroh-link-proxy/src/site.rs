@@ -2,7 +2,7 @@
 
 use http::{Uri, uri::Scheme};
 use iroh::EndpointId;
-use iroh_proxy_utils::{ALPN, Authority, downstream::EndpointAuthority};
+use iroh_proxy_utils::{ALPN, Authority};
 use n0_error::e;
 use simple_dns::{
     CLASS, CharacterString, Name, Packet, ResourceRecord,
@@ -74,15 +74,15 @@ impl Site {
     }
 
     /// Returns the site's endpoint with the site's authority.
-    pub fn endpoint_authority(&self) -> EndpointAuthority {
-        EndpointAuthority::new(self.endpoint, self.authority())
+    #[cfg(feature = "downstream")]
+    pub fn endpoint_authority(&self) -> iroh_proxy_utils::downstream::EndpointAuthority {
+        iroh_proxy_utils::downstream::EndpointAuthority::new(self.endpoint, self.authority())
     }
 
-    /// Maps a `Location` from the site onto `base`, the site's root at the client.
+    /// Maps a `Location` from the site to a path on the site's origin at the client.
     ///
-    /// `base` is empty when the site has an origin of its own. Returns `None`
-    /// for a location outside the site, to be left as it is.
-    pub fn local_location(&self, location: &str, base: &str) -> Option<String> {
+    /// Returns `None` for a location outside the site, to be left as it is.
+    pub fn local_location(&self, location: &str) -> Option<String> {
         let (location, fragment) = match location.split_once('#') {
             Some((location, fragment)) => (location, Some(fragment)),
             None => (location, None),
@@ -100,7 +100,7 @@ impl Site {
         } else if !location.starts_with('/') || location.starts_with("//") {
             return None;
         }
-        let mut local = format!("{base}{}", uri.path());
+        let mut local = uri.path().to_owned();
         if let Some(query) = uri.query() {
             local.push('?');
             local.push_str(query);
@@ -215,25 +215,24 @@ mod tests {
     fn locations_map_into_the_site() {
         let site = site();
         let host = z32::encode(site.pkarr_key());
-        for (location, base, expected) in [
-            (format!("http://{host}/a"), "", Some("/a")),
-            (format!("http://{host}:80"), "/pkarr/k", Some("/pkarr/k/")),
-            (format!("http://{host}?x"), "", Some("/?x")),
-            ("/a?b".to_owned(), "/pkarr/k", Some("/pkarr/k/a?b")),
-            (format!("http://{host}:8080/a"), "", None),
-            (format!("http://{host}x/a"), "", None),
-            (format!("https://{host}/a"), "", None),
+        for (location, expected) in [
+            (format!("http://{host}/a"), Some("/a")),
+            (format!("http://{host}:80"), Some("/")),
+            (format!("http://{host}?x"), Some("/?x")),
+            ("/a?b".to_owned(), Some("/a?b")),
+            (format!("http://{host}:8080/a"), None),
+            (format!("http://{host}x/a"), None),
+            (format!("https://{host}/a"), None),
             (
                 format!("http://{}/a#top", host.to_uppercase()),
-                "",
                 Some("/a#top"),
             ),
-            ("//example.com/a".to_owned(), "", None),
-            ("https://example.com/".to_owned(), "", None),
-            ("relative".to_owned(), "", None),
+            ("//example.com/a".to_owned(), None),
+            ("https://example.com/".to_owned(), None),
+            ("relative".to_owned(), None),
         ] {
             assert_eq!(
-                site.local_location(&location, base).as_deref(),
+                site.local_location(&location).as_deref(),
                 expected,
                 "{location}"
             );

@@ -58,6 +58,7 @@ mod pkarr_redirect;
 mod provider_cache;
 mod providers;
 mod ranges;
+#[cfg(feature = "sites")]
 mod sites;
 pub use providers::filter_verified_providers;
 use ranges::Selection;
@@ -151,6 +152,7 @@ struct Inner {
     classifier: MimeClassifier,
     pkarr: Mutex<pkarr_redirect::Cache>,
     /// Connections to the endpoints of sites served over iroh.
+    #[cfg(feature = "sites")]
     site_proxy: iroh_link_proxy::DownstreamProxy,
     /// Recently verified providers and recently failed lookups, per hash.
     providers: Arc<provider_cache::ProviderCache>,
@@ -181,6 +183,7 @@ impl Gateway {
     /// The endpoint is used to dial resolved endpoint IDs.
     pub fn new(endpoint: Endpoint, resolver: Resolver) -> Self {
         Self(Arc::new(Inner {
+            #[cfg(feature = "sites")]
             site_proxy: iroh_link_proxy::DownstreamProxy::new(endpoint.clone(), Default::default()),
             endpoint,
             resolver,
@@ -225,7 +228,7 @@ impl Gateway {
             .with_state(self.clone());
         // The rewrite has to happen before routing, so it wraps the routes as
         // the fallback of an otherwise empty router.
-        Router::new()
+        let router = Router::new()
             .fallback_service(routes)
             // Inside the rewrite, so it sees which requests came by subdomain.
             .layer(from_fn(sandbox_path_routes))
@@ -244,9 +247,11 @@ impl Gateway {
                         header::CONTENT_LENGTH,
                         header::ETAG,
                     ]),
-            )
-            .layer(from_fn(sites::restore_origin_cors))
-            .layer(axum::middleware::from_fn(log_request))
+            );
+        // Outside the CORS layer, so a site's own CORS headers win.
+        #[cfg(feature = "sites")]
+        let router = router.layer(from_fn(sites::restore_origin_cors));
+        router.layer(axum::middleware::from_fn(log_request))
     }
 
     /// Serves plaintext HTTP on a loopback socket until `shutdown` resolves.
@@ -819,11 +824,12 @@ enum ErrorKind {
 #[derive(Debug, Clone, Copy)]
 struct Subdomain;
 
+/// Host suffix of the subdomains named by Pkarr keys.
+const PKARR_SUFFIX: &str = ".pkarr.localhost";
+
 /// Subdomain suffixes and the route each one is served by.
-const SUBDOMAIN_ROUTES: [(&str, &str); 2] = [
-    (".blake3.localhost", "blake3"),
-    (".pkarr.localhost", "pkarr"),
-];
+const SUBDOMAIN_ROUTES: [(&str, &str); 2] =
+    [(".blake3.localhost", "blake3"), (PKARR_SUFFIX, "pkarr")];
 
 /// Rewrites a per-hash subdomain to the path that serves it.
 ///

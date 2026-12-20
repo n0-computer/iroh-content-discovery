@@ -11,10 +11,13 @@ readme = "README.md"
 default-run = "iroh-link-gateway"
 
 [features]
-default = ["cli"]
+default = ["cli", "sites"]
 # The command line gateway. Library consumers can switch it off with
 # `default-features = false`.
 cli = ["dep:clap", "dep:data-encoding", "dep:tracing-subscriber", "dep:dirs", "dep:serde_json", "dep:plist", "dep:windows-sys"]
+# Forwarding to websites served over iroh, named by Pkarr site records.
+# Without it, the gateway skips site records like an older gateway.
+sites = ["iroh-link-proxy/downstream"]
 
 [[bin]]
 name = "iroh-link-gateway"
@@ -29,6 +32,10 @@ required-features = ["cli"]
 [[test]]
 name = "background"
 required-features = ["cli"]
+
+[[test]]
+name = "sites"
+required-features = ["sites"]
 
 [[example]]
 name = "demo"
@@ -52,7 +59,7 @@ clap = { workspace = true, optional = true }
 data-encoding = { workspace = true, optional = true }
 iroh.workspace = true
 iroh-blobs.workspace = true
-iroh-link-proxy = { version = "0.2.1", path = "../iroh-link-proxy" }
+iroh-link-proxy = { version = "0.2.1", path = "../iroh-link-proxy", default-features = false }
 iroh-mainline-endpoint-discovery = { version = "0.2.1", path = "../iroh-mainline-endpoint-discovery" }
 lru = "0.19"
 mime_classifier = "0.0.1"
@@ -78,6 +85,7 @@ plist = { version = "1", optional = true }
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
+iroh-link-proxy = { version = "0.2.1", path = "../iroh-link-proxy", features = ["upstream"] }
 tempfile = "3"
 udp-addr-index = { version = "0.2.1", path = "../udp-addr-index" }
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }
