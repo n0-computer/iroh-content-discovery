@@ -78,6 +78,8 @@ pub(crate) async fn forward(
         let public_origin = format!("https://{public_host}");
         rewrite_own_origin(&mut parts.headers, &own_origin, &public_origin);
     }
+    // Without `Host`, the proxy sends no `X-Forwarded-Host` carrying this gateway's host.
+    parts.headers.remove(header::HOST);
     let (endpoint, authority) = (site.endpoint_id, &site.authority);
     debug!(%endpoint, %authority, target, "forwarding to a site over iroh");
     let response = gateway
