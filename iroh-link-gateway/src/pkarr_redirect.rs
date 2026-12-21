@@ -110,11 +110,9 @@ pub(crate) async fn redirect(
             (key, format!("/{path}"))
         });
     let key = parse_key(encoded)?;
-    if crate::has_flag(uri.query(), "debug") {
-        let host = subdomain
-            .as_ref()
-            .and_then(|_| request.headers().get(header::HOST)?.to_str().ok());
-        return Ok(crate::debug_page::pkarr(&gateway, &key, encoded, host).await);
+    // On a subdomain the query belongs to the site.
+    if subdomain.is_none() && crate::has_flag(uri.query(), "debug") {
+        return Ok(crate::debug_page::pkarr(&gateway, &key, encoded).await);
     }
     let started = std::time::Instant::now();
     debug!(key = encoded, "resolving Pkarr record");

@@ -115,19 +115,10 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
 }
 
 /// Renders the Pkarr page for `key`, linking to its content target's debug page.
-///
-/// `host` is the request's `Host` header when it came in on a Pkarr
-/// subdomain, used to link to the content's debug page on the same port.
-pub(crate) async fn pkarr(
-    gateway: &Gateway,
-    key: &[u8; 32],
-    encoded: &str,
-    host: Option<&str>,
-) -> Response {
+pub(crate) async fn pkarr(gateway: &Gateway, key: &[u8; 32], encoded: &str) -> Response {
     let gateway = gateway.clone();
     let key = *key;
     let encoded = encoded.to_owned();
-    let host = host.map(str::to_owned);
     streamed_page(
         &format!("Pkarr {encoded}"),
         move |mut snapshots| async move {
@@ -151,7 +142,6 @@ pub(crate) async fn pkarr(
                             let page = PkarrPage {
                                 key: &key,
                                 encoded: &encoded,
-                                host: host.as_deref(),
                                 items: &items,
                             };
                             page.render(None, started.elapsed())
@@ -164,7 +154,6 @@ pub(crate) async fn pkarr(
             let page = PkarrPage {
                 key: &key,
                 encoded: &encoded,
-                host: host.as_deref(),
                 items: &items,
             };
             let body = page.render(note.as_deref(), started.elapsed());
@@ -177,8 +166,6 @@ pub(crate) async fn pkarr(
 struct PkarrPage<'a> {
     key: &'a [u8; 32],
     encoded: &'a str,
-    /// The request's `Host` header when it came in on a Pkarr subdomain.
-    host: Option<&'a str>,
     items: &'a [n0_mainline::MutableItem],
 }
 
@@ -188,7 +175,6 @@ impl PkarrPage<'_> {
         let Self {
             key,
             encoded,
-            host,
             items,
         } = *self;
         let mut body = format!(
@@ -252,17 +238,7 @@ impl PkarrPage<'_> {
         }
         if let Some(hash) = content {
             let hash = z32::encode(hash.as_bytes());
-            // A subdomain request links to the content's own origin on the same
-            // port; a path request stays on this origin.
-            let link = match host {
-                Some(host) => {
-                    let port = host
-                        .rsplit_once(':')
-                        .map_or(String::new(), |(_, port)| format!(":{port}"));
-                    format!("http://{hash}.blake3.localhost{port}/?debug")
-                }
-                None => format!("/blake3/{hash}/?debug"),
-            };
+            let link = format!("/blake3/{hash}/?debug");
             body.push_str(&format!(
                 "<p><a href=\"{}\">Providers of {hash}</a></p>\n",
                 html_escape(&link)

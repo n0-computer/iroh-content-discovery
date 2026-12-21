@@ -209,6 +209,13 @@ async fn run() {
     let response = client.get(format!("{site_url}/")).send().await.unwrap();
     assert_eq!(response.text().await.unwrap(), format!("{public} / "));
 
+    let response = client
+        .get(format!("{site_url}/?debug"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), format!("{public} /?debug "));
+
     router.shutdown().await.unwrap();
     endpoint.close().await;
 }

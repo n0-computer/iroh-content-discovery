@@ -349,11 +349,12 @@ Query flags:
 - `?debug` on any URL of a hash shows a diagnostic page instead of the
   content: every peer Mainline returns for the root hash (IP and port), the
   endpoint the address index has for it or why there is none, and how long a
-  probe of that endpoint took or why it failed. On a Pkarr URL it shows every
-  answer for the key, the newest record in the zone format the iroh-share GUI
-  uses, and a link to the debug page of the content it points to. It bypasses all caches
-  and takes up to about half a minute. Providers that links named for the hash
-  are listed and probed first.
+  probe of that endpoint took or why it failed. On a `/pkarr/<key>/` URL it
+  shows every answer for the key, the newest record in the zone format the
+  iroh-share GUI uses, and a link to the debug page of the content it points
+  to. On a `<key>.pkarr.localhost` subdomain the flag goes to the site. It
+  bypasses all caches and takes up to about half a minute. Providers that
+  links named for the hash are listed and probed first.
 
 The gateway discovers the provider
 using the **root hash** and fetches files from that same provider, so child
