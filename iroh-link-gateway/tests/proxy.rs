@@ -8,7 +8,7 @@ use std::{
 use axum::{
     Router as HttpRouter,
     http::{HeaderMap, Uri, header},
-    response::IntoResponse,
+    response::{AppendHeaders, IntoResponse},
     routing::{any, get},
 };
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
@@ -34,6 +34,18 @@ async fn spawn_origin() -> SocketAddr {
                 (
                     StatusCode::FOUND,
                     [(header::LOCATION, format!("http://{host}/app/landed"))],
+                )
+            }),
+        )
+        .route(
+            "/cookie",
+            get(|| async {
+                (
+                    AppendHeaders([
+                        (header::SET_COOKIE, "a=1; Domain=pkarr.localhost; Path=/"),
+                        (header::SET_COOKIE, "domain=2; Secure; domain = localhost"),
+                    ]),
+                    "cookie",
                 )
             }),
         )
@@ -205,6 +217,18 @@ async fn run() {
             .unwrap();
         assert_eq!(response.text().await.unwrap(), expected);
     }
+
+    let response = client
+        .get(format!("{site_url}/cookie"))
+        .send()
+        .await
+        .unwrap();
+    let cookies: Vec<_> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .collect();
+    assert_eq!(cookies, ["a=1; Path=/", "domain=2; Secure"]);
 
     let response = client.get(format!("{site_url}/")).send().await.unwrap();
     assert_eq!(response.text().await.unwrap(), format!("{public} / "));

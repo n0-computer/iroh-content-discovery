@@ -115,6 +115,7 @@ pub(crate) async fn forward(
     if let Some(location) = location {
         parts.headers.insert(header::LOCATION, location);
     }
+    remove_cookie_domains(&mut parts.headers);
     parts
         .extensions
         .insert(OriginCors::from_headers(&parts.headers));
@@ -141,6 +142,38 @@ fn rewrite_own_origin(headers: &mut HeaderMap, gateway: &str, public: &str) {
         if let Some(rewritten) = rewritten {
             headers.insert(name, rewritten);
         }
+    }
+}
+
+/// Removes the `Domain` attribute of each `Set-Cookie`, so cookies stay on the site's subdomain.
+///
+/// A cookie for `pkarr.localhost` or `localhost` would reach every other site
+/// and the visitor's own local servers.
+fn remove_cookie_domains(headers: &mut HeaderMap) {
+    let cookies: Vec<HeaderValue> = headers
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|value| {
+            let Ok(cookie) = value.to_str() else {
+                return value.clone();
+            };
+            let kept: Vec<&str> = cookie
+                .split(';')
+                .enumerate()
+                .filter(|(index, attribute)| {
+                    let name = attribute
+                        .split_once('=')
+                        .map_or(*attribute, |(name, _)| name);
+                    *index == 0 || !name.trim().eq_ignore_ascii_case("domain")
+                })
+                .map(|(_, attribute)| attribute)
+                .collect();
+            HeaderValue::try_from(kept.join(";")).unwrap_or_else(|_| value.clone())
+        })
+        .collect();
+    headers.remove(header::SET_COOKIE);
+    for cookie in cookies {
+        headers.append(header::SET_COOKIE, cookie);
     }
 }
 
