@@ -101,15 +101,15 @@ Artifacts are written to `iroh-link-extension/dist/`:
 
 The extension release workflow publishes these packages and checksums on
 `extension-v*` tags, independently of the gateway's `gateway-v*` releases.
-The tag must match `manifest.json`: version `0.2.1` uses `extension-v0.2.1`.
+The tag must match `manifest.json`: version `0.3.0` uses `extension-v0.3.0`.
 After bumping the extension version and merging the changes, publish with:
 
 ```sh
-git tag extension-v0.2.1
-git push origin extension-v0.2.1
+git tag extension-v0.3.0
+git push origin extension-v0.3.0
 ```
 
-Use the version being released in place of `0.2.1`. Pull requests and manual
+Use the version being released in place of `0.3.0`. Pull requests and manual
 workflow runs build a `browser-extensions` artifact without publishing a release.
 Extension releases do not replace the gateway release at `/releases/latest`.
 
