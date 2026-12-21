@@ -27,11 +27,8 @@ pub enum OriginHost {
 
 /// The local origins of the sites an endpoint serves, by Pkarr public key or endpoint id.
 ///
-/// A request for a site is forwarded to its origin, with
-/// `X-Forwarded-Host: <pkarr key>.pkarr.net` and `X-Forwarded-Proto: https`
-/// for a Pkarr site. Requests for any other authority, and CONNECT tunnels,
-/// are refused with 403 Forbidden, so the endpoint cannot be used to reach the
-/// rest of its network.
+/// Requests for any other authority, and CONNECT tunnels, are refused with 403
+/// Forbidden, so the endpoint cannot reach the rest of its network.
 ///
 /// # Examples
 ///

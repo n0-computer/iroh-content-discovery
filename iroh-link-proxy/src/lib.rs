@@ -1,7 +1,4 @@
 //! Websites served over iroh, named by SVCB records in Pkarr packets.
-//!
-//! The `downstream` feature sends requests to sites and `upstream` serves
-//! them from local origins. Both are on by default.
 
 mod error;
 #[cfg(feature = "upstream")]

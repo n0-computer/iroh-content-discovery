@@ -30,9 +30,7 @@ pub(crate) const PUBLIC_DOMAIN: &str = "pkarr.net";
 ///
 /// A Pkarr record publishes a site as
 /// `_http._tcp SVCB 1 <endpoint>. alpn=iroh-http-proxy/1 mandatory=alpn`, with
-/// the endpoint id in z-base-32. Requests reach the endpoint as
-/// `http://<pkarr key>/<path>`, and the endpoint maps the key to its local
-/// origin.
+/// the endpoint id in z-base-32.
 ///
 /// # Examples
 ///
