@@ -43,6 +43,18 @@ async fn spawn_origin() -> SocketAddr {
             }),
         )
         .route(
+            "/origin",
+            get(|headers: HeaderMap| async move {
+                let header = |name| {
+                    headers
+                        .get(name)
+                        .map_or("-", |value| value.to_str().unwrap())
+                        .to_owned()
+                };
+                format!("{} {}", header(header::ORIGIN), header(header::REFERER))
+            }),
+        )
+        .route(
             "/cors",
             get(|| async { (SITE_CORS, "cors") }).options(|| async { SITE_CORS }),
         )
@@ -189,6 +201,28 @@ async fn run() {
         assert_eq!(cors, SITE_CORS);
     }
 
+    for (origin, referer, expected) in [
+        (
+            site_url.clone(),
+            format!("{site_url}/page?x"),
+            format!("https://{name}.pkarr.net https://{name}.pkarr.net/page?x"),
+        ),
+        (
+            "null".to_owned(),
+            format!("{site_url}x/page"),
+            format!("null {site_url}x/page"),
+        ),
+    ] {
+        let response = client
+            .get(format!("{site_url}/origin"))
+            .header(header::ORIGIN, origin)
+            .header(header::REFERER, referer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), expected);
+    }
+
     let response = client.get(format!("{site_url}/")).send().await.unwrap();
     assert_eq!(response.text().await.unwrap(), format!("{public} / "));
 
@@ -261,6 +295,14 @@ async fn run_endpoint_sites() {
             response.text().await.unwrap(),
             format!("{origin} - - /a?b=1 posted")
         );
+        let site_url = format!("http://{host}:{port}");
+        let response = client
+            .get(format!("{site_url}/origin"))
+            .header(header::ORIGIN, &site_url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), format!("{site_url} -"));
     }
 
     router.shutdown().await.unwrap();

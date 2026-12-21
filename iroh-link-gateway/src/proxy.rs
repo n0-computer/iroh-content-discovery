@@ -93,6 +93,16 @@ pub(crate) async fn forward(
     parts.uri = target
         .parse()
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid request target"))?;
+    // An endpoint site has no public name, so it sees the gateway's origin.
+    let own_origin = parts
+        .headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok())
+        .map(|host| format!("http://{host}"));
+    if let (Some(own_origin), Some(public_host)) = (own_origin, public_host) {
+        let public_origin = format!("https://{public_host}");
+        rewrite_own_origin(&mut parts.headers, &own_origin, &public_origin);
+    }
     // The proxy moves `Host` to `X-Forwarded-Host`, so it carries the site's
     // public name, if any, and never this gateway's address.
     parts.headers.remove(header::HOST);
@@ -138,4 +148,27 @@ pub(crate) async fn forward(
     }
     parts.extensions.insert(SiteResponse);
     Ok(Response::from_parts(parts, Body::new(body)))
+}
+
+/// Rewrites an `Origin` or `Referer` on `own` to the same URL on `public`.
+///
+/// Sites check these against their public origin, as a CSRF defense.
+fn rewrite_own_origin(headers: &mut HeaderMap, own: &str, public: &str) {
+    for name in [header::ORIGIN, header::REFERER] {
+        let rewritten = headers
+            .get(&name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                let rest = value
+                    .get(..own.len())
+                    .filter(|prefix| prefix.eq_ignore_ascii_case(own))
+                    .and(value.get(own.len()..))?;
+                let is_whole = rest.is_empty() || rest.starts_with(['/', '?', '#']);
+                is_whole.then(|| format!("{public}{rest}"))
+            })
+            .and_then(|value| HeaderValue::try_from(value).ok());
+        if let Some(rewritten) = rewritten {
+            headers.insert(name, rewritten);
+        }
+    }
 }
