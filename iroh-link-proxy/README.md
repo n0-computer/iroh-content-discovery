@@ -54,6 +54,27 @@ site. Pass `--public-host` to send `<key>.pkarr.net` instead, for an app that
 builds absolute URLs from `Host`. A development server checking its host, such
 as Vite, then needs that name in its allowed hosts.
 
+## Frameworks and development servers
+
+The origin sees the public URL in `Origin` and `X-Forwarded-Host`. Some
+frameworks refuse it until it is trusted:
+
+- Django: `https://<key>.pkarr.net` in `CSRF_TRUSTED_ORIGINS`, and
+  `.pkarr.net` in `ALLOWED_HOSTS` with `--public-host`.
+- Rails: `.pkarr.net` in `config.hosts`.
+- Grafana: `<key>.pkarr.net` in `csrf_trusted_origins`.
+
+Never publish a development server with a debugger or debug toolbar enabled.
+Every visitor connects from the publisher's own machine, so tools shown only
+to local users show to everyone. django-debug-toolbar does so when
+`INTERNAL_IPS` holds `127.0.0.1`. Werkzeug's debugger trusts the `localhost`
+Host sent by default, leaving its PIN as the only barrier.
+
+Visitors carry the reverse risk. The gateway serves every site under
+`pkarr.localhost`. Vite's default CORS and the default dev origins of Next.js
+16.3 and later trust any `*.localhost` origin. A published site can then read
+such a server running on the visitor's machine.
+
 [iroh]: https://github.com/n0-computer/iroh
 [proxy-utils]: https://github.com/n0-computer/iroh-proxy-utils
 [extension]: ../iroh-link-extension/README.md
