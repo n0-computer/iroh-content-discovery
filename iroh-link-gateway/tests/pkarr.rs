@@ -155,16 +155,26 @@ async fn run() {
     }
     // The per-key origin resolves the same record as the path route.
     let encoded_key = z32::encode(key.verifying_key().as_bytes());
+    let host = format!("pkarr-{encoded_key}.localhost");
+    let dotted = format!("{encoded_key}.pkarr.localhost");
     let origin_client = client_builder()
         .redirect(reqwest::redirect::Policy::none())
-        .resolve(&format!("{encoded_key}.pkarr.localhost"), listen_addr)
+        .resolve(&host, listen_addr)
+        .resolve(&dotted, listen_addr)
         .build()
         .unwrap();
     let response = origin_client
-        .get(format!(
-            "http://{encoded_key}.pkarr.localhost:{}/a/b?x=1",
-            listen_addr.port()
-        ))
+        .get(format!("http://{dotted}:{}/a/b?x=1", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        response.headers()["location"],
+        format!("http://{host}:{}/a/b?x=1", listen_addr.port())
+    );
+    let response = origin_client
+        .get(format!("http://{host}:{}/a/b?x=1", listen_addr.port()))
         .send()
         .await
         .unwrap();
@@ -183,10 +193,7 @@ async fn run() {
     assert_eq!(response.headers()["cache-control"], "public, no-cache");
     assert_eq!(response.bytes().await.unwrap().as_ref(), text);
     let response = origin_client
-        .get(format!(
-            "http://{encoded_key}.pkarr.localhost:{}/",
-            listen_addr.port()
-        ))
+        .get(format!("http://{host}:{}/", listen_addr.port()))
         .send()
         .await
         .unwrap();
@@ -214,10 +221,7 @@ async fn run() {
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.bytes().await.unwrap().as_ref(), text);
     let response = origin_client
-        .get(format!(
-            "http://{encoded_key}.pkarr.localhost:{}/",
-            listen_addr.port()
-        ))
+        .get(format!("http://{host}:{}/", listen_addr.port()))
         .send()
         .await
         .unwrap();

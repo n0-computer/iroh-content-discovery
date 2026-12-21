@@ -665,12 +665,14 @@ async fn run() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // `{z32}.blake3.localhost` serves the same content with its own origin.
+    // `blake3-{z32}.localhost` serves the same content with its own origin.
     let video_hash = z32::encode(video_tag.hash.as_bytes());
-    let subdomain = |hash: &str| format!("{hash}.blake3.localhost");
+    let subdomain = |hash: &str| format!("blake3-{hash}.localhost");
+    let dotted = format!("{video_hash}.blake3.localhost");
     let client = client_builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))
+        .resolve(&dotted, listen_addr)
         .resolve(&subdomain(&collection_hash), listen_addr)
         .resolve(&subdomain(&video_hash), listen_addr)
         .resolve(&subdomain(&website_hash), listen_addr)
@@ -756,6 +758,16 @@ async fn run() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()["content-type"], "video/mp4");
+    let res = client
+        .get(format!("http://{dotted}:{}/a?b", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        res.headers()["location"],
+        format!("{}/a?b", origin(&video_hash))
+    );
     // Other hosts are not rewritten.
     let res = client
         .get(format!("http://other.localhost:{}/", listen_addr.port()))

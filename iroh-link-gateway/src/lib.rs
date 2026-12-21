@@ -21,8 +21,8 @@ use axum::{
     Extension, Router,
     body::Body,
     extract::{Path, RawQuery, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
-    middleware::{Next, from_fn, map_request},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -53,11 +53,13 @@ use tracing::{Instrument, debug, debug_span, warn};
 mod debug_page;
 mod error_page;
 mod hints;
+mod host;
 mod mainline;
 mod pkarr_redirect;
 mod provider_cache;
 mod providers;
 mod ranges;
+use host::Subdomain;
 pub use providers::filter_verified_providers;
 use ranges::Selection;
 
@@ -204,10 +206,12 @@ impl Gateway {
     ///
     /// `/pkarr/{key}` resolves a signed HTTPS target and temporarily redirects.
     ///
-    /// Requests to `http://{z32}.blake3.localhost/{path}` and
-    /// `http://{z32}.pkarr.localhost/{path}` are handled like the matching
-    /// path, giving each hash and key its own browser origin. Responses to the
-    /// paths themselves are sandboxed, since they all share one origin.
+    /// Requests to `http://blake3-{z32}.localhost/{path}` and
+    /// `http://pkarr-{z32}.localhost/{path}` are handled like the matching
+    /// path, giving each hash and key its own browser site. The dotted forms
+    /// `{z32}.blake3.localhost` and `{z32}.pkarr.localhost` redirect there
+    /// permanently. Responses to the paths themselves are sandboxed, since
+    /// they all share one origin.
     pub fn router(&self) -> Router {
         let routes = Router::new()
             .route("/pkarr/{key}", get(pkarr_redirect::redirect))
@@ -226,7 +230,7 @@ impl Gateway {
             // Error pages sit outside the sandbox, since it would stop their
             // reload script.
             .layer(from_fn(error_page::render_failures))
-            .layer(map_request(rewrite_subdomain))
+            .layer(from_fn(host::rewrite))
             .layer(
                 CorsLayer::new()
                     .allow_origin(Any)
@@ -806,64 +810,6 @@ enum ErrorKind {
     MissingPath,
     /// No provider of the content is reachable right now.
     Unavailable,
-}
-
-/// Marks a request that named its hash or key as a subdomain of `localhost`.
-#[derive(Debug, Clone, Copy)]
-struct Subdomain;
-
-/// Subdomain suffixes and the route each one is served by.
-const SUBDOMAIN_ROUTES: [(&str, &str); 2] = [
-    (".blake3.localhost", "blake3"),
-    (".pkarr.localhost", "pkarr"),
-];
-
-/// Rewrites a per-hash subdomain to the path that serves it.
-///
-/// `{z32}.blake3.localhost` becomes `/blake3/{z32}`, and `{z32}.pkarr.localhost`
-/// becomes `/pkarr/{z32}`.
-async fn rewrite_subdomain(mut request: Request) -> Request {
-    let host = request.uri().host().map(str::to_owned).or_else(|| {
-        let host = request.headers().get(header::HOST)?.to_str().ok()?;
-        Some(
-            host.rsplit_once(':')
-                .map_or(host, |(host, _)| host)
-                .to_owned(),
-        )
-    });
-    // Host names are case-insensitive, so compare in lower case. The label is
-    // then canonical z-base-32, which is lower case by definition.
-    let host = host.map(|host| host.to_ascii_lowercase());
-    let Some((label, route)) = host.as_deref().and_then(|host| {
-        SUBDOMAIN_ROUTES.iter().find_map(|(suffix, route)| {
-            let label = host.strip_suffix(suffix)?;
-            // Hashes and keys are both 32 bytes in z-base-32.
-            parse_z32_bytes(label).ok().map(|_| (label, route))
-        })
-    }) else {
-        return request;
-    };
-    let path_and_query = request
-        .uri()
-        .path_and_query()
-        .map_or("/", |value| value.as_str());
-    // `/` maps to the bare route, which also detects collections.
-    let rest = path_and_query.strip_prefix('/').unwrap_or(path_and_query);
-    let rewritten = if rest.is_empty() || rest.starts_with('?') {
-        format!("/{route}/{label}{rest}")
-    } else {
-        format!("/{route}/{label}/{rest}")
-    };
-    if let Ok(uri) = rewritten.parse::<Uri>() {
-        // The outer router records the original URI before this runs, so
-        // handlers reading it see the path they were routed by.
-        request
-            .extensions_mut()
-            .insert(axum::extract::OriginalUri(uri.clone()));
-        *request.uri_mut() = uri;
-        request.extensions_mut().insert(Subdomain);
-    }
-    request
 }
 
 /// Policy for responses to requests that did not come by subdomain.

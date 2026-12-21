@@ -37,7 +37,11 @@ use simple_dns::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::{Gateway, LISTING_CSS, html_escape, pkarr_redirect};
+use crate::{
+    Gateway, LISTING_CSS,
+    host::{self, Kind},
+    html_escape, pkarr_redirect,
+};
 
 /// How long to keep collecting answers from Mainline.
 const MAINLINE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -244,13 +248,9 @@ impl PkarrPage<'_> {
             let hash = z32::encode(hash.as_bytes());
             // A subdomain request links to the content's own origin on the same
             // port; a path request stays on this origin.
-            let link = match host {
-                Some(host) => {
-                    let port = host
-                        .rsplit_once(':')
-                        .map_or(String::new(), |(_, port)| format!(":{port}"));
-                    format!("http://{hash}.blake3.localhost{port}/?debug")
-                }
+            let port = host.and_then(host::port);
+            let link = match host.and_then(|_| host::origin(Kind::Blake3, &hash, port)) {
+                Some(origin) => format!("{origin}/?debug"),
                 None => format!("/blake3/{hash}/?debug"),
             };
             body.push_str(&format!(
