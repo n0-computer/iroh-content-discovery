@@ -164,7 +164,7 @@ impl ProxyRecord {
                 let RData::SVCB(svcb) = &record.rdata else {
                     return None;
                 };
-                if svcb.priority == 0 || !offers_proxy(svcb) {
+                if svcb.priority == 0 || !offers_proxy(svcb) || !has_only_alpn_mandatory(svcb) {
                     return None;
                 }
                 let target = svcb.target.to_string();
@@ -189,6 +189,14 @@ fn offers_proxy(svcb: &SVCB<'_>) -> bool {
             .iter()
             .any(|id| String::try_from(id.clone()).is_ok_and(|id| id.as_bytes() == ALPN)),
         _ => false,
+    })
+}
+
+/// Returns whether `alpn` is the only key `svcb` makes mandatory, per RFC 9460 Section 8.
+fn has_only_alpn_mandatory(svcb: &SVCB<'_>) -> bool {
+    svcb.iter_params().all(|param| match param {
+        SVCParam::Mandatory(keys) => keys.iter().all(|key| *key == ALPN_KEY),
+        _ => true,
     })
 }
 
@@ -220,6 +228,17 @@ mod tests {
             unreachable!()
         };
         svcb.set_alpn(&[CharacterString::new(b"h2").unwrap()]);
+        assert_eq!(ProxyRecord::from_packet(&packet, record.pkarr_key()), None);
+    }
+
+    #[test]
+    fn records_with_unknown_mandatory_keys_are_ignored() {
+        let record = record();
+        let mut packet = record.to_packet().unwrap();
+        let RData::SVCB(svcb) = &mut packet.answers[0].rdata else {
+            unreachable!()
+        };
+        svcb.set_mandatory([ALPN_KEY, 3].into_iter());
         assert_eq!(ProxyRecord::from_packet(&packet, record.pkarr_key()), None);
     }
 
