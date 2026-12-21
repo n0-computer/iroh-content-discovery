@@ -24,8 +24,6 @@ struct Args {
     /// Website to publish: a port or host:port.
     origin: String,
     /// Secret-key file to read or create, to keep the same public-key URL.
-    ///
-    /// Without this option, a temporary identity is generated for this run.
     #[arg(long)]
     key_file: Option<PathBuf>,
     /// Sends the site's public name, `<key>.pkarr.net`, as `Host`.
@@ -45,16 +43,12 @@ fn parse_origin(value: &str) -> Result<Authority> {
 }
 
 /// Reads the secret in `path`, creating it first if it does not exist.
-fn load_secret(path: Option<&Path>) -> Result<[u8; 32]> {
-    let Some(path) = path else {
-        return Ok(rand::random());
-    };
-    if !path.exists() {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        options.mode(0o600);
-        let mut file = options.open(path).anyerr()?;
+fn load_secret(path: &Path) -> Result<[u8; 32]> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    if let Ok(mut file) = options.open(path) {
         file.write_all(&rand::random::<[u8; 32]>()).anyerr()?;
     }
     let secret = std::fs::read(path).anyerr()?;
@@ -71,7 +65,10 @@ async fn main() -> Result<()> {
     if let Err(error) = tokio::net::TcpStream::connect((origin.host.as_str(), origin.port)).await {
         println!("Warning: {origin} is not reachable yet: {error}");
     }
-    let secret = load_secret(args.key_file.as_deref())?;
+    let secret = match &args.key_file {
+        Some(path) => load_secret(path)?,
+        None => rand::random(),
+    };
     let key = SigningKey::from_bytes(&secret);
     // The endpoint gets a key of its own, since iroh publishes its addresses
     // under its key. Deriving it keeps the endpoint id across restarts.
@@ -81,13 +78,10 @@ async fn main() -> Result<()> {
         .bind()
         .await?;
     let public_key = key.verifying_key().to_bytes();
-    let host = match args.public_host {
-        true => OriginHost::Public,
-        false => OriginHost::Origin,
-    };
-    let origins = match args.no_record {
-        true => Origins::default().with_endpoint_site(endpoint.id(), None, origin.clone()),
-        false => Origins::new([(public_key, origin.clone())]).with_host(host),
+    let origins = match (args.no_record, args.public_host) {
+        (true, _) => Origins::default().with_endpoint_site(endpoint.id(), None, origin.clone()),
+        (false, false) => Origins::new([(public_key, origin.clone())]),
+        (false, true) => Origins::new([(public_key, origin.clone())]).with_host(OriginHost::Public),
     };
     let proxy = UpstreamProxy::new(origins)?;
     let router = Router::builder(endpoint.clone())
@@ -113,16 +107,14 @@ async fn main() -> Result<()> {
     let publish = async {
         endpoint.online().await;
         if args.no_record {
-            println!(
-                "Local gateway: http://iroh-{}.localhost:45475/",
-                endpoint.id().to_z32()
-            );
-            return std::future::pending::<Result<()>>().await;
+            let id = endpoint.id().to_z32();
+            println!("Local gateway: http://iroh-{id}.localhost:45475/");
+        } else {
+            publisher.publish_all().await?;
+            println!("Published: https://{name}.{PKARR_DOMAIN}/");
+            println!("Local gateway: http://{name}.pkarr.localhost:45475/");
+            println!("Republishing every ten minutes. Press Ctrl-C to stop.");
         }
-        publisher.publish_all().await?;
-        println!("Published: https://{name}.{PKARR_DOMAIN}/");
-        println!("Local gateway: http://{name}.pkarr.localhost:45475/");
-        println!("Republishing every ten minutes. Press Ctrl-C to stop.");
         std::future::pending::<Result<()>>().await
     };
     let result = tokio::select! {
