@@ -3,7 +3,7 @@
 use std::{convert::Infallible, net::SocketAddr, time::Duration};
 
 use bytes::Bytes;
-use http::{Request, Response, StatusCode, header};
+use http::{Request, Response, StatusCode};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
@@ -18,13 +18,19 @@ const SITE: [u8; 32] = [1; 32];
 const UNKNOWN: [u8; 32] = [3; 32];
 
 async fn origin(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
-    let host = request
-        .headers()
-        .get(header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .unwrap_or_default()
-        .to_owned();
-    let text = format!("{host} {}", request.uri());
+    let header = |name: &str| {
+        request
+            .headers()
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or("-")
+    };
+    let forwarded = [
+        header("host"),
+        header("x-forwarded-host"),
+        header("x-forwarded-proto"),
+    ];
+    let text = format!("{} {}", forwarded.join(" "), request.uri());
     Ok(Response::new(Full::new(text.into())))
 }
 
@@ -82,17 +88,17 @@ async fn get(
 async fn origins_receive_the_host_of_their_policy() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (router, proxy, origin) = setup_site(OriginHost::Origin).await;
+        let public = ProxyRecord::new(SITE, router.endpoint().id()).public_host();
         assert_eq!(
             get(&proxy, &router, SITE).await.1,
-            format!("{origin} /a?b=1")
+            format!("{origin} {public} https /a?b=1")
         );
         router.shutdown().await.unwrap();
 
         let (router, proxy, _) = setup_site(OriginHost::Public).await;
-        let public = ProxyRecord::new(SITE, router.endpoint().id()).public_host();
         assert_eq!(
             get(&proxy, &router, SITE).await.1,
-            format!("{public} /a?b=1")
+            format!("{public} {public} https /a?b=1")
         );
         router.shutdown().await.unwrap();
     })

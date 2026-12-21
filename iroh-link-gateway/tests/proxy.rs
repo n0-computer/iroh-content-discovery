@@ -162,6 +162,7 @@ async fn run() {
 
     let response = client
         .post(format!("{site_url}/a?b=1"))
+        .header("x-forwarded-host", "other.example")
         .body("posted")
         .send()
         .await
@@ -286,6 +287,7 @@ async fn run_endpoint_sites() {
             .unwrap();
         let response = client
             .post(format!("http://{host}:{port}/a?b=1"))
+            .header("x-forwarded-proto", "https")
             .body("posted")
             .send()
             .await

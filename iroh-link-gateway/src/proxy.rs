@@ -4,7 +4,7 @@ use axum::{
     Extension,
     body::Body,
     extract::{OriginalUri, Request, State},
-    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use iroh::EndpointId;
@@ -15,8 +15,6 @@ use tracing::debug;
 use crate::{
     Gateway, HttpError, PKARR_SUFFIX, Subdomain, error_page::RETRY_SOON, mainline::WARN_INTERVAL,
 };
-
-const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
 /// Marks a response as a site's own, so the gateway leaves its CORS to the site.
 #[derive(Debug, Clone, Copy)]
@@ -103,17 +101,8 @@ pub(crate) async fn forward(
         let public_origin = format!("https://{public_host}");
         rewrite_own_origin(&mut parts.headers, &own_origin, &public_origin);
     }
-    // The proxy moves `Host` to `X-Forwarded-Host`, so it carries the site's
-    // public name, if any, and never this gateway's address.
+    // Without `Host`, the proxy sends no `X-Forwarded-Host` naming this gateway.
     parts.headers.remove(header::HOST);
-    if let Some(public_host) = public_host {
-        let host = HeaderValue::try_from(public_host)
-            .map_err(|_| HttpError::new(StatusCode::INTERNAL_SERVER_ERROR, "invalid site name"))?;
-        parts.headers.insert(header::HOST, host);
-        parts
-            .headers
-            .insert(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
-    }
     let (endpoint, authority) = (site.endpoint_id, &site.authority);
     debug!(%endpoint, %authority, target, "forwarding to a site over iroh");
     let response = gateway

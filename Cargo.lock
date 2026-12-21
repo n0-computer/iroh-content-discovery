@@ -739,7 +739,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -1917,7 +1917,7 @@ dependencies = [
 [[package]]
 name = "iroh-proxy-utils"
 version = "0.3.0"
-source = "git+https://github.com/n0-computer/iroh-proxy-utils?branch=fix%2Fupstream-hardening#a195b6dc3c1f9afb51ddf2cb47b12799d91a8291"
+source = "git+https://github.com/n0-computer/iroh-proxy-utils?branch=feat%2Fforwarded-headers#a220380bf04b25bb970f0c178b682ce8864b5658"
 dependencies = [
  "bytes",
  "derive_more",

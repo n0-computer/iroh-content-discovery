@@ -18,8 +18,10 @@ _http._tcp  SVCB  1 <endpoint>. alpn=iroh-http-proxy/1 mandatory=alpn
 ```
 
 `<endpoint>` is the iroh endpoint id in z-base-32. The record holds no origin.
-The gateway sends each request to the endpoint as `http://<key>/<path>`, with
-`X-Forwarded-Host: <key>.pkarr.net` and `X-Forwarded-Proto: https`. The
+The gateway sends each request to the endpoint as `http://<key>/<path>`. The
+endpoint replaces the request's forwarded headers with
+`X-Forwarded-Host: <key>.pkarr.net`, `X-Forwarded-Proto: https`, and a
+pseudonym of the gateway's endpoint in `X-Forwarded-For` and `Forwarded`. The
 endpoint keeps a private map from keys to local origins, so one endpoint can
 serve many sites, and refuses CONNECT tunnels and any key it does not know with
 `403`. A site is always served from the origin's root.
@@ -59,7 +61,8 @@ as Vite, then needs that name in its allowed hosts.
 - `Origins` maps the keys an `UpstreamProxy` serves to their local origins.
   `OriginHost` picks the `Host` the origins receive.
   `Origins::with_endpoint_site` adds `[<site>.]<endpoint id>`, which has no
-  public name, so its origin always receives its own `Host`.
+  public name, so its origin always receives its own `Host` and no
+  `X-Forwarded-Host` or `X-Forwarded-Proto`.
 
 `DownstreamProxy`, `UpstreamProxy` and their errors are re-exported from
 `iroh-proxy-utils`, so the gateway and publishers use one version.

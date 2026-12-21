@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use http::HeaderValue;
+use http::{HeaderName, HeaderValue};
 use iroh::EndpointId;
 use iroh_proxy_utils::{
     Authority, HttpProxyRequest, HttpProxyRequestKind,
@@ -10,6 +10,10 @@ use iroh_proxy_utils::{
 };
 
 use crate::record::{PUBLIC_DOMAIN, site_authority};
+
+const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
+
+const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
 /// The `Host` an origin receives with each request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -23,9 +27,11 @@ pub enum OriginHost {
 
 /// The local origins of the sites an endpoint serves, by Pkarr public key or endpoint id.
 ///
-/// A request for a site is forwarded to its origin. Requests for any other
-/// authority, and CONNECT tunnels, are refused with 403 Forbidden, so the
-/// endpoint cannot be used to reach the rest of its network.
+/// A request for a site is forwarded to its origin, with
+/// `X-Forwarded-Host: <pkarr key>.pkarr.net` and `X-Forwarded-Proto: https`
+/// for a Pkarr site. Requests for any other authority, and CONNECT tunnels,
+/// are refused with 403 Forbidden, so the endpoint cannot be used to reach the
+/// rest of its network.
 ///
 /// # Examples
 ///
@@ -48,7 +54,11 @@ impl Origins {
     pub fn new(sites: impl IntoIterator<Item = ([u8; 32], Authority)>) -> Self {
         let sites = sites
             .into_iter()
-            .map(|(key, origin)| (site_authority(&key, None), Origin::new(origin)))
+            .map(|(key, origin)| {
+                let site = site_authority(&key, None);
+                let origin = public_origin(&site, origin, OriginHost::default());
+                (site, origin)
+            })
             .collect();
         Self {
             sites,
@@ -74,14 +84,25 @@ impl Origins {
     /// Sets the `Host` the origins receive.
     pub fn with_host(mut self, host: OriginHost) -> Self {
         for (site, origin) in &mut self.sites {
-            let authority = origin.authority().clone();
-            let public = HeaderValue::try_from(format!("{}.{PUBLIC_DOMAIN}", site.host));
-            *origin = match (host, public) {
-                (OriginHost::Public, Ok(public)) => Origin::new(authority).with_host(public),
-                _ => Origin::new(authority),
-            };
+            *origin = public_origin(site, origin.authority().clone(), host);
         }
         self
+    }
+}
+
+/// Returns the origin of the Pkarr site `site` at `authority`, with its public URL.
+fn public_origin(site: &Authority, authority: Authority, host: OriginHost) -> Origin {
+    let origin = Origin::new(authority);
+    // A z-base-32 key is always a valid header value.
+    let Ok(public) = HeaderValue::try_from(format!("{}.{PUBLIC_DOMAIN}", site.host)) else {
+        return origin;
+    };
+    let origin = origin
+        .with_header(X_FORWARDED_HOST, public.clone())
+        .with_header(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
+    match host {
+        OriginHost::Public => origin.with_host(public),
+        OriginHost::Origin => origin,
     }
 }
 

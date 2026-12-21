@@ -227,9 +227,9 @@ precedence over an `HTTPS` record under the same key. Sites are served only on
 their key's subdomain, so `/pkarr/<key>/path` redirects (`307`) to
 `http://<key>.pkarr.localhost:<port>/path`.
 
-The gateway sends `X-Forwarded-Host: <key>.pkarr.net` and
-`X-Forwarded-Proto: https`, the site's public URL, and keeps its own address
-to itself. Redirects to `http://<key>/` URLs, and to `http` or `https` URLs on
+The gateway keeps its own address to itself. The site's endpoint sends the
+origin `X-Forwarded-Host: <key>.pkarr.net` and `X-Forwarded-Proto: https`, the
+site's public URL. Redirects to `http://<key>/` URLs, and to `http` or `https` URLs on
 `<key>.pkarr.net`, are rewritten to paths on the key's subdomain. An `Origin`
 or `Referer` on the subdomain reaches the site as `https://<key>.pkarr.net`,
 for its CSRF checks. Preflight requests reach the site, and the gateway adds
