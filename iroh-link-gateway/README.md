@@ -182,7 +182,7 @@ the record immediately; the DHT eventually expires it without republication.
 public key (canonical lowercase z-base-32) through the same Mainline node.
 On a cache miss, the gateway uses the first verified BEP44 item returned by
 Mainline; it does not wait for the full lookup to finish. `n0-mainline` verifies
-the signature, and `simple-dns` decodes the value's apex `HTTPS` records; no
+the signature, and `simple-dns` decodes the value's `HTTPS` records. No
 `pkarr` client or additional DHT implementation is used. It selects the supported
 target with the lowest priority. A target of the form `<hash>.blake3.net`
 names content this gateway can serve, so it is served inline, under the key's
@@ -229,6 +229,43 @@ changes, which a per-hash URL cannot. This route can be used directly on
 localhost; the extension also routes
 `https://<public-key>.pkarr.net/path?query` to
 `http://pkarr-<public-key>.localhost:<port>/path?query`.
+
+### Apps of a key
+
+One key can publish several apps besides its apex. Locally each app is a
+subdomain of its key's host, and publicly its link puts the app before the
+key in one DNS label:
+
+| | Apex | App `chat` |
+| --- | --- | --- |
+| Link | `https://<key>.pkarr.net/` | `https://chat-<key>.pkarr.net/` |
+| Local origin | `http://pkarr-<key>.localhost:45475/` | `http://chat.pkarr-<key>.localhost:45475/` |
+| Path | `/pkarr/<key>/` | `/pkarr/chat-<key>/` |
+| Record in the packet | `<key>` | `chat.<key>` |
+
+One label keeps the link under the `*.pkarr.net` certificate, which does not
+cover a deeper name such as `chat.<key>.pkarr.net`. A label has at most 63
+bytes and the key takes 52, so an app name has 1 to 10 lowercase letters and
+digits, in groups joined by single hyphens. z-base-32 has no `-`, so the key
+is always the last 52 characters. The local apps of a key share its site,
+and each has its own origin.
+
+All apps of a key share its one signed packet, so one lookup serves them all.
+A packet has at most 1000 bytes, enough for the apex and about nine apps
+that point at content. A record that does not fit makes `set_https` or
+`set_app` fail, and the packet stays as it was. A name without a record of
+its own answers `422`, with no fallback to the apex.
+
+Publish an app with `PkarrPublisher::set_app`, or with the example. It
+publishes the apex and each `--app <app>=<target>` in one packet:
+
+```sh
+cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --app chat=<hash>.blake3.net
+```
+
+One publisher process holds all names of a key. A second process that
+publishes the same key replaces the packet, with the names of the first one
+gone, at its next round.
 
 ## Discovery
 
