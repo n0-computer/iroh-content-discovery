@@ -24,7 +24,7 @@ const TTL: u32 = 300;
 const ALPN_KEY: u16 = 1;
 
 /// Domain below which a Pkarr key names its site on the web.
-const PUBLIC_DOMAIN: &str = "pkarr.net";
+pub(crate) const PUBLIC_DOMAIN: &str = "pkarr.net";
 
 /// The Pkarr public key of a website and the endpoint serving it over iroh.
 ///
@@ -78,7 +78,7 @@ impl ProxyRecord {
 
     /// Returns the site's public name, `<pkarr key>.pkarr.net`.
     pub fn public_host(&self) -> String {
-        public_host(&self.pkarr_key)
+        format!("{}.{PUBLIC_DOMAIN}", z32::encode(&self.pkarr_key))
     }
 
     /// Returns the site's endpoint with the site's authority.
@@ -180,11 +180,6 @@ impl ProxyRecord {
 /// Returns the authority naming the site of `pkarr_key` at its endpoint.
 pub(crate) fn pkarr_key_authority(pkarr_key: &[u8; 32]) -> Authority {
     Authority::new(z32::encode(pkarr_key), PORT)
-}
-
-/// Returns the public name of the site of `pkarr_key`.
-pub(crate) fn public_host(pkarr_key: &[u8; 32]) -> String {
-    format!("{}.{PUBLIC_DOMAIN}", z32::encode(pkarr_key))
 }
 
 /// Returns whether `svcb` lists the proxy ALPN.

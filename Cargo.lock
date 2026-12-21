@@ -1917,7 +1917,7 @@ dependencies = [
 [[package]]
 name = "iroh-proxy-utils"
 version = "0.3.0"
-source = "git+https://github.com/n0-computer/iroh-proxy-utils?branch=feat%2Forigin-host#07350b0174c986c84848709a37367088aa78b36b"
+source = "git+https://github.com/n0-computer/iroh-proxy-utils?branch=fix%2Fupstream-hardening#a195b6dc3c1f9afb51ddf2cb47b12799d91a8291"
 dependencies = [
  "bytes",
  "derive_more",

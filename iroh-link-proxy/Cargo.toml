@@ -31,7 +31,7 @@ required-features = ["downstream", "upstream"]
 derive_more = { version = "2", features = ["display"] }
 http = "1"
 iroh.workspace = true
-iroh-proxy-utils = { git = "https://github.com/n0-computer/iroh-proxy-utils", branch = "feat/origin-host", default-features = false }
+iroh-proxy-utils = { git = "https://github.com/n0-computer/iroh-proxy-utils", branch = "fix/upstream-hardening", default-features = false }
 n0-error.workspace = true
 simple-dns = "0.12"
 z32 = "1.3"

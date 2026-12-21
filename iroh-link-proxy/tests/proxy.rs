@@ -183,6 +183,21 @@ async fn sites_without_a_reachable_origin_are_refused() {
 }
 
 #[tokio::test]
+async fn tunnels_to_sites_are_refused() {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        let (router, proxy, _) = setup_site(OriginHost::Origin).await;
+        let destination = record(&router, SITE).endpoint_authority();
+        let Err(err) = proxy.create_tunnel(&destination).await else {
+            panic!("tunnel to a site was opened");
+        };
+        assert_eq!(err.response_status(), Some(StatusCode::FORBIDDEN));
+        router.shutdown().await.unwrap();
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
 async fn upgrades_are_joined_end_to_end() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (router, proxy, _) = setup_site(OriginHost::Origin).await;

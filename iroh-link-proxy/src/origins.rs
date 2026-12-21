@@ -5,11 +5,11 @@ use std::collections::BTreeMap;
 use http::HeaderValue;
 use iroh::EndpointId;
 use iroh_proxy_utils::{
-    Authority, HttpProxyRequest,
-    upstream::{OriginResolver, Rejection, Resolution},
+    Authority, HttpProxyRequest, HttpProxyRequestKind,
+    upstream::{Origin, OriginResolver, Rejection, Resolution},
 };
 
-use crate::record::{pkarr_key_authority, public_host};
+use crate::record::{PUBLIC_DOMAIN, pkarr_key_authority};
 
 /// The `Host` an origin receives with each request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -24,8 +24,8 @@ pub enum OriginHost {
 /// The local origins of the sites an endpoint serves, by Pkarr public key.
 ///
 /// A request for a site is forwarded to its origin. Requests for any other
-/// authority are refused with 403 Forbidden, so the endpoint cannot be used to
-/// reach the rest of its network.
+/// authority, and CONNECT tunnels, are refused with 403 Forbidden, so the
+/// endpoint cannot be used to reach the rest of its network.
 ///
 /// # Examples
 ///
@@ -39,15 +39,7 @@ pub enum OriginHost {
 /// ```
 #[derive(Debug, Clone, Default)]
 pub struct Origins {
-    sites: BTreeMap<Authority, SiteOrigin>,
-    host: OriginHost,
-}
-
-/// A single site's origin and public name.
-#[derive(Debug, Clone)]
-struct SiteOrigin {
-    origin: Authority,
-    public_host: String,
+    sites: BTreeMap<Authority, Origin>,
 }
 
 impl Origins {
@@ -55,23 +47,21 @@ impl Origins {
     pub fn new(sites: impl IntoIterator<Item = ([u8; 32], Authority)>) -> Self {
         let sites = sites
             .into_iter()
-            .map(|(pkarr_key, origin)| {
-                let site = SiteOrigin {
-                    origin,
-                    public_host: public_host(&pkarr_key),
-                };
-                (pkarr_key_authority(&pkarr_key), site)
-            })
+            .map(|(pkarr_key, origin)| (pkarr_key_authority(&pkarr_key), Origin::new(origin)))
             .collect();
-        Self {
-            sites,
-            host: OriginHost::default(),
-        }
+        Self { sites }
     }
 
     /// Sets the `Host` the origins receive.
     pub fn with_host(mut self, host: OriginHost) -> Self {
-        self.host = host;
+        for (site, origin) in &mut self.sites {
+            let authority = origin.authority().clone();
+            let public = HeaderValue::try_from(format!("{}.{PUBLIC_DOMAIN}", site.host));
+            *origin = match (host, public) {
+                (OriginHost::Public, Ok(public)) => Origin::new(authority).with_host(public),
+                _ => Origin::new(authority),
+            };
+        }
         self
     }
 }
@@ -82,18 +72,13 @@ impl OriginResolver for Origins {
         _remote_id: EndpointId,
         req: &'a HttpProxyRequest,
     ) -> Result<Resolution, Rejection> {
+        // A tunnel would pass by the `Host` and `Location` rewriting.
+        if matches!(req.kind, HttpProxyRequestKind::Tunnel { .. }) {
+            return Err(Rejection::Forbidden);
+        }
         let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
         let authority = Authority::new(authority.host.to_ascii_lowercase(), authority.port);
-        let site = self.sites.get(&authority).ok_or(Rejection::Forbidden)?;
-        let origin = site.origin.clone();
-        let resolution = match self.host {
-            OriginHost::Origin => Resolution::Forward(origin),
-            OriginHost::Public => {
-                let host = HeaderValue::try_from(site.public_host.as_str())
-                    .map_err(|_| Rejection::BadRequest)?;
-                Resolution::ForwardWithHost { origin, host }
-            }
-        };
-        Ok(resolution)
+        let origin = self.sites.get(&authority).ok_or(Rejection::Forbidden)?;
+        Ok(origin.clone().into())
     }
 }
