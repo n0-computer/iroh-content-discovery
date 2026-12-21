@@ -304,6 +304,27 @@ async fn run() {
         response.headers()["location"],
         "https://cached.example/other?x=1"
     );
+    // A no-cache navigation skips the cache, and its answer replaces the cached one.
+    let reload = |mode: Option<&'static str>| {
+        let request = client
+            .get(&cached_url)
+            .header(reqwest::header::CACHE_CONTROL, "max-age=0, No-Cache");
+        match mode {
+            Some(mode) => request.header("sec-fetch-mode", mode),
+            None => request,
+        }
+    };
+    for mode in ["no-cors", "cors"] {
+        let response = reload(Some(mode)).send().await.unwrap();
+        assert_eq!(response.headers()["location"], "https://cached.example/");
+    }
+    let response = reload(Some("navigate")).send().await.unwrap();
+    assert_eq!(response.headers()["location"], "https://changed.example/");
+    let response = client.get(&cached_url).send().await.unwrap();
+    assert_eq!(response.headers()["location"], "https://changed.example/");
+    publish_ttl(&publisher, &cached_key, "again.example", 300).await;
+    let response = reload(None).send().await.unwrap();
+    assert_eq!(response.headers()["location"], "https://again.example/");
 
     shutdown.send(()).unwrap();
     task.await.unwrap();

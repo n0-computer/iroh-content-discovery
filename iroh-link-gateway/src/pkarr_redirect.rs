@@ -68,6 +68,7 @@ impl Cache {
         self.0.get(key).map(|(_, item)| item.clone())
     }
 
+    /// Caches `item` unless an unexpired packet with a higher sequence number is cached.
     fn insert(
         &mut self,
         key: [u8; 32],
@@ -75,6 +76,15 @@ impl Cache {
         packet: &Packet<'_>,
         now: Instant,
     ) {
+        // A lookup that started before a reload can finish after it with an
+        // older packet.
+        if self
+            .0
+            .peek(&key)
+            .is_some_and(|(expires, cached)| *expires > now && cached.seq() > item.seq())
+        {
+            return;
+        }
         // Using the minimum answer TTL is conservative when a packet contains
         // multiple records. Zero TTL explicitly disables caching.
         let ttl = Duration::from_secs(
@@ -87,7 +97,9 @@ impl Cache {
                 .into(),
         )
         .min(MAX_CACHE_TTL);
-        if !ttl.is_zero() {
+        if ttl.is_zero() {
+            self.0.pop(&key);
+        } else {
             self.0.put(key, (now + ttl, item));
         }
     }
@@ -119,32 +131,48 @@ pub(crate) async fn redirect(
     }
     let started = std::time::Instant::now();
     debug!(key = encoded, "resolving Pkarr record");
+    // A hard reload sends `no-cache` on every subresource too, so only
+    // navigations skip the cache. Non-browsers send no `Sec-Fetch-Mode`.
+    let is_navigation = headers
+        .get("sec-fetch-mode")
+        .is_none_or(|mode| mode == "navigate");
+    let is_reload = is_navigation
+        && headers
+            .get_all(header::CACHE_CONTROL)
+            .iter()
+            .filter_map(|value| value.to_str().ok())
+            .flat_map(|value| value.split(','))
+            .any(|directive| directive.trim().eq_ignore_ascii_case("no-cache"));
     let cached = gateway
         .0
         .pkarr
         .lock()
         .expect("poisoned")
         .get(&key, Instant::now());
-    let cache_hit = cached.is_some();
-    let item = if let Some(item) = cached {
-        debug!(key = encoded, "Pkarr cache hit");
-        item
-    } else {
-        tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
-            .await
-            .map_err(|_| {
-                warn_every!(
-                    WARN_INTERVAL,
-                    key = encoded,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Pkarr lookup timed out"
-                );
-                HttpError::transient(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Pkarr lookup timed out",
-                    RETRY_SOON,
-                )
-            })??
+    let (item, cache_hit) = match cached {
+        Some(item) if !is_reload => {
+            debug!(key = encoded, "Pkarr cache hit");
+            (item, true)
+        }
+        cached => {
+            let lookup =
+                tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
+                    .await
+                    .unwrap_or_else(|_| {
+                        warn_every!(
+                            WARN_INTERVAL,
+                            key = encoded,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "Pkarr lookup timed out"
+                        );
+                        Err(HttpError::transient(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "Pkarr lookup timed out",
+                            RETRY_SOON,
+                        ))
+                    });
+            newest_packet(lookup, cached)?
+        }
     };
     let packet = Packet::parse(item.value()).map_err(|error| {
         warn!(%error, "invalid Pkarr DNS packet");
@@ -209,6 +237,26 @@ pub(crate) async fn redirect(
         ],
     )
         .into_response())
+}
+
+/// Returns the packet to serve and whether it is the cached one.
+fn newest_packet(
+    lookup: Result<n0_mainline::MutableItem, HttpError>,
+    cached: Option<n0_mainline::MutableItem>,
+) -> Result<(n0_mainline::MutableItem, bool), HttpError> {
+    // A reload's lookup can fail or miss the latest publish.
+    match (lookup, cached) {
+        (Ok(item), Some(cached)) if cached.seq() > item.seq() => Ok((cached, true)),
+        (Ok(item), _) => Ok((item, false)),
+        (Err(error), Some(cached)) => {
+            debug!(
+                reason = %error.message,
+                "Pkarr lookup failed, serving the cached packet"
+            );
+            Ok((cached, true))
+        }
+        (Err(error), None) => Err(error),
+    }
 }
 
 /// Returns the hash when a target names content, as `<z32>.blake3.net`.
@@ -548,6 +596,56 @@ mod tests {
         let mut cache = Cache::default();
         cache.insert(key, item, &Packet::parse(&bytes).unwrap(), now);
         assert!(cache.get(&key, now).is_none());
+        let (cached, bytes) = signed_packet_with_sequence(300, 1);
+        cache.insert(key, cached, &Packet::parse(&bytes).unwrap(), now);
+        let (item, bytes) = signed_packet_with_sequence(0, 2);
+        cache.insert(key, item, &Packet::parse(&bytes).unwrap(), now);
+        assert!(cache.get(&key, now).is_none());
+    }
+
+    #[test]
+    fn cache_keeps_an_unexpired_packet_with_a_higher_sequence() {
+        let now = Instant::now();
+        let (current, bytes) = signed_packet_with_sequence(300, 200);
+        let (stale, _) = signed_packet_with_sequence(300, 100);
+        let (next, _) = signed_packet_with_sequence(300, 300);
+        let packet = Packet::parse(&bytes).unwrap();
+        let key = *current.key();
+        let mut cache = Cache::default();
+        cache.insert(key, current, &packet, now);
+        cache.insert(key, stale.clone(), &packet, now);
+        assert_eq!(cache.get(&key, now).map(|item| item.seq()), Some(200));
+        cache.insert(key, next, &packet, now);
+        assert_eq!(cache.get(&key, now).map(|item| item.seq()), Some(300));
+        let expired = now + MAX_CACHE_TTL;
+        cache.insert(key, stale, &packet, expired);
+        assert_eq!(cache.get(&key, expired).map(|item| item.seq()), Some(100));
+    }
+
+    #[test]
+    fn a_failed_or_older_lookup_serves_the_cached_packet() {
+        let (cached, _) = signed_packet_with_sequence(300, 200);
+        let (stale, _) = signed_packet_with_sequence(300, 100);
+        let (next, _) = signed_packet_with_sequence(300, 300);
+        let failed = || {
+            Err(HttpError::new(
+                StatusCode::NOT_FOUND,
+                "no Pkarr packet found",
+            ))
+        };
+        let served = |lookup, cached| {
+            newest_packet(lookup, cached).map(|(item, is_cached)| (item.seq(), is_cached))
+        };
+        assert_eq!(
+            served(failed(), Some(cached.clone())).ok(),
+            Some((200, true))
+        );
+        assert!(served(failed(), None).is_err());
+        assert_eq!(
+            served(Ok(stale), Some(cached.clone())).ok(),
+            Some((200, true))
+        );
+        assert_eq!(served(Ok(next), Some(cached)).ok(), Some((300, false)));
     }
 
     #[test]
