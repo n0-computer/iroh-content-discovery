@@ -38,7 +38,7 @@ use simple_dns::{
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
-    Gateway, LISTING_CSS,
+    Gateway, LISTING_CSS, PkarrName,
     host::{self, Kind},
     html_escape, pkarr_redirect,
 };
@@ -117,69 +117,64 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
     html
 }
 
-/// Renders the Pkarr page for `key`, linking to its content target's debug page.
+/// Renders the Pkarr page for `name`, linking to its content target's debug page.
+///
+/// It shows the whole packet of the key, with the records of its apps.
 ///
 /// `host` is the request's `Host` header when it came in on a Pkarr
 /// subdomain, used to link to the content's debug page on the same port.
-pub(crate) async fn pkarr(
-    gateway: &Gateway,
-    key: &[u8; 32],
-    encoded: &str,
-    host: Option<&str>,
-) -> Response {
+pub(crate) async fn pkarr(gateway: &Gateway, name: &PkarrName, host: Option<&str>) -> Response {
     let gateway = gateway.clone();
-    let key = *key;
-    let encoded = encoded.to_owned();
+    let key = *name.key.as_bytes();
+    let record = name.record_name();
     let host = host.map(str::to_owned);
-    streamed_page(
-        &format!("Pkarr {encoded}"),
-        move |mut snapshots| async move {
-            let started = Instant::now();
-            snapshots
-                .show(status("Asking Mainline for the record…"))
-                .await;
-            let mut items = Vec::new();
-            let lookup = async {
-                let mut answers = gateway
-                    .0
-                    .resolver
-                    .dht()
-                    .get_mutable(&key, None, None)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                while let Some(item) = answers.next().await {
-                    items.push(item);
-                    snapshots
-                        .show({
-                            let page = PkarrPage {
-                                key: &key,
-                                encoded: &encoded,
-                                host: host.as_deref(),
-                                items: &items,
-                            };
-                            page.render(None, started.elapsed())
-                        })
-                        .await;
-                }
-                Ok::<_, String>(())
-            };
-            let note = mainline_note(tokio::time::timeout(MAINLINE_TIMEOUT, lookup).await);
-            let page = PkarrPage {
-                key: &key,
-                encoded: &encoded,
-                host: host.as_deref(),
-                items: &items,
-            };
-            let body = page.render(note.as_deref(), started.elapsed());
-            snapshots.show(format!("{body}{}", status("Done."))).await;
-        },
-    )
+    streamed_page(&format!("Pkarr {name}"), move |mut snapshots| async move {
+        let started = Instant::now();
+        snapshots
+            .show(status("Asking Mainline for the record…"))
+            .await;
+        let mut items = Vec::new();
+        let lookup = async {
+            let mut answers = gateway
+                .0
+                .resolver
+                .dht()
+                .get_mutable(&key, None, None)
+                .await
+                .map_err(|error| error.to_string())?;
+            while let Some(item) = answers.next().await {
+                items.push(item);
+                snapshots
+                    .show({
+                        let page = PkarrPage {
+                            key: &key,
+                            record: &record,
+                            host: host.as_deref(),
+                            items: &items,
+                        };
+                        page.render(None, started.elapsed())
+                    })
+                    .await;
+            }
+            Ok::<_, String>(())
+        };
+        let note = mainline_note(tokio::time::timeout(MAINLINE_TIMEOUT, lookup).await);
+        let page = PkarrPage {
+            key: &key,
+            record: &record,
+            host: host.as_deref(),
+            items: &items,
+        };
+        let body = page.render(note.as_deref(), started.elapsed());
+        snapshots.show(format!("{body}{}", status("Done."))).await;
+    })
 }
 
 /// What the Pkarr page shows: the answers Mainline returned for a key.
 struct PkarrPage<'a> {
     key: &'a [u8; 32],
-    encoded: &'a str,
+    /// The name of the record the page's name selects.
+    record: &'a str,
     /// The request's `Host` header when it came in on a Pkarr subdomain.
     host: Option<&'a str>,
     items: &'a [n0_mainline::MutableItem],
@@ -190,7 +185,7 @@ impl PkarrPage<'_> {
     fn render(&self, note: Option<&str>, elapsed: Duration) -> String {
         let Self {
             key,
-            encoded,
+            record,
             host,
             items,
         } = *self;
@@ -228,7 +223,7 @@ impl PkarrPage<'_> {
         match newest {
             None => body.push_str("<p>No record found.</p>\n"),
             Some(item) => {
-                match text(encoded, item.value()) {
+                match text(&z32::encode(key), item.value()) {
                     Ok(text) => body.push_str(&format!(
                         "<h1>Record</h1>\n<pre>{}</pre>\n",
                         html_escape(&text)
@@ -240,7 +235,7 @@ impl PkarrPage<'_> {
                 }
                 content = Packet::parse(item.value())
                     .ok()
-                    .and_then(|packet| pkarr_redirect::target(&packet, encoded))
+                    .and_then(|packet| pkarr_redirect::target(&packet, record))
                     .and_then(|authority| pkarr_redirect::content_hash(&authority));
             }
         }

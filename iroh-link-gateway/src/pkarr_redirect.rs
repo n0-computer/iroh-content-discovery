@@ -21,10 +21,10 @@ use simple_dns::{
 use percent_encoding::percent_decode_str;
 
 use crate::{
-    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, Root, Subdomain,
+    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, PkarrName, Root, Subdomain,
     error_page::RETRY_SOON,
     mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
-    parse_hash, parse_z32_bytes, serve_path, serve_root,
+    parse_hash, serve_path, serve_root,
 };
 
 /// Targets under this domain name content this gateway can serve itself.
@@ -110,15 +110,16 @@ pub(crate) async fn redirect(
         .map_or((rest, "/".to_owned()), |(key, path)| {
             (key, format!("/{path}"))
         });
-    let key = parse_key(encoded)?;
+    let name = parse_name(encoded)?;
+    let key = *name.key.as_bytes();
     if crate::has_flag(uri.query(), "debug") {
         let host = subdomain
             .as_ref()
             .and_then(|_| headers.get(header::HOST)?.to_str().ok());
-        return Ok(crate::debug_page::pkarr(&gateway, &key, encoded, host).await);
+        return Ok(crate::debug_page::pkarr(&gateway, &name, host).await);
     }
     let started = std::time::Instant::now();
-    debug!(key = encoded, "resolving Pkarr record");
+    debug!(name = encoded, "resolving Pkarr record");
     let cached = gateway
         .0
         .pkarr
@@ -127,7 +128,7 @@ pub(crate) async fn redirect(
         .get(&key, Instant::now());
     let cache_hit = cached.is_some();
     let item = if let Some(item) = cached {
-        debug!(key = encoded, "Pkarr cache hit");
+        debug!(name = encoded, "Pkarr cache hit");
         item
     } else {
         tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
@@ -135,7 +136,7 @@ pub(crate) async fn redirect(
             .map_err(|_| {
                 warn_every!(
                     WARN_INTERVAL,
-                    key = encoded,
+                    name = encoded,
                     elapsed_ms = started.elapsed().as_millis(),
                     "Pkarr lookup timed out"
                 );
@@ -151,7 +152,7 @@ pub(crate) async fn redirect(
         HttpError::new(StatusCode::BAD_GATEWAY, "invalid Pkarr DNS packet")
     })?;
     debug!(
-        key = encoded,
+        name = encoded,
         sequence = item.seq(),
         answers = packet.answers.len(),
         elapsed_ms = started.elapsed().as_millis(),
@@ -165,11 +166,12 @@ pub(crate) async fn redirect(
             Instant::now(),
         );
     }
-    let authority = target(&packet, encoded).ok_or_else(|| {
-        debug!(key = encoded, "Pkarr packet has no usable target");
+    let authority = target(&packet, &name.record_name()).ok_or_else(|| {
+        debug!(name = encoded, "Pkarr packet has no usable target");
         HttpError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "the Pkarr packet for this key has no usable target: no supported apex HTTPS record",
+            "the Pkarr packet for this key has no usable target: \
+             no supported HTTPS record for this name",
         )
     })?;
     // A content-addressed target is served here instead of being handed back
@@ -200,7 +202,7 @@ pub(crate) async fn redirect(
         location.push('?');
         location.push_str(query);
     }
-    debug!(key = encoded, %location, "redirecting Pkarr request");
+    debug!(name = encoded, %location, "redirecting Pkarr request");
     Ok((
         StatusCode::TEMPORARY_REDIRECT,
         [
@@ -217,11 +219,11 @@ pub(crate) fn content_hash(authority: &str) -> Option<iroh_blobs::Hash> {
     parse_hash(label).ok()
 }
 
-fn parse_key(encoded: &str) -> Result<[u8; 32], HttpError> {
-    parse_z32_bytes(encoded).map_err(|_| {
+fn parse_name(encoded: &str) -> Result<PkarrName, HttpError> {
+    encoded.parse().map_err(|_| {
         HttpError::new(
             StatusCode::BAD_REQUEST,
-            "invalid z-base-32 Pkarr public key",
+            "invalid Pkarr name: expected a z-base-32 key, or <app>-<key>",
         )
     })
 }
@@ -345,12 +347,15 @@ fn is_well_formed(item: &MutableItem, key: &[u8; 32]) -> bool {
     is_well_formed
 }
 
-pub(crate) fn target(packet: &Packet<'_>, key: &str) -> Option<String> {
+/// Returns the target with the lowest priority of the `HTTPS` records named `name`.
+///
+/// `name` is the key, or `<app>.<key>` for an app, see [`PkarrName::record_name`].
+pub(crate) fn target(packet: &Packet<'_>, name: &str) -> Option<String> {
     packet
         .answers
         .iter()
         .filter(|record| {
-            record.class == CLASS::IN && record.name.to_string().eq_ignore_ascii_case(key)
+            record.class == CLASS::IN && record.name.to_string().eq_ignore_ascii_case(name)
         })
         .filter_map(|record| {
             let RData::HTTPS(https) = &record.rdata else {
@@ -554,7 +559,16 @@ mod tests {
     fn dns_targets_and_validation() {
         use simple_dns::{ResourceRecord, rdata::HTTPS};
 
-        let key = z32::encode(&[7; 32]);
+        let apex = PkarrName {
+            key: iroh::SecretKey::from_bytes(&[7; 32]).public(),
+            app: None,
+        };
+        let app = PkarrName {
+            app: Some("app".parse().unwrap()),
+            ..apex
+        };
+        let key = z32::encode(apex.key.as_bytes());
+        let app_record = app.record_name();
         let mut preferred = SVCB::new(1, "example.com".try_into().unwrap());
         preferred.set_port(8443);
         let mut packet = Packet::new_reply(0);
@@ -564,6 +578,10 @@ mod tests {
                 SVCB::new(2, "other.example".try_into().unwrap()),
             ),
             (key.as_str(), preferred),
+            (
+                app_record.as_str(),
+                SVCB::new(0, "app.example".try_into().unwrap()),
+            ),
             (
                 "unrelated",
                 SVCB::new(0, "wrong.example".try_into().unwrap()),
@@ -579,11 +597,14 @@ mod tests {
         let bytes = packet.build_bytes_vec_compressed().unwrap();
         let packet = Packet::parse(&bytes).unwrap();
         assert_eq!(target(&packet, &key).as_deref(), Some("example.com:8443"));
+        assert_eq!(target(&packet, &app_record).as_deref(), Some("app.example"));
         assert!(target(&packet, &z32::encode(&[8; 32])).is_none());
-        assert!(parse_key(&key).is_ok());
-        assert!(parse_key("invalid").is_err());
+        assert_eq!(parse_name(&key).unwrap(), apex);
+        assert_eq!(parse_name(&format!("app-{key}")).unwrap(), app);
+        assert!(parse_name("invalid").is_err());
+        assert!(parse_name(&format!("app.{key}")).is_err());
         let noncanonical = format!("{}b", "y".repeat(51));
-        assert!(parse_key(&noncanonical).is_err());
+        assert!(parse_name(&noncanonical).is_err());
         for name in [
             ".",
             "user@example.com",

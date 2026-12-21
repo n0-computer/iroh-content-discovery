@@ -9,7 +9,7 @@ use axum::{
 
 use percent_encoding::percent_decode_str;
 
-use crate::{HttpError, has_flag, parse_z32_bytes};
+use crate::{HttpError, PkarrName, has_flag, parse_z32_bytes};
 
 const LOCALHOST: &str = ".localhost";
 
@@ -25,7 +25,7 @@ const MAX_LABEL: usize = 63;
 pub(crate) enum Kind {
     /// A BLAKE3 hash of content.
     Blake3,
-    /// A Pkarr public key.
+    /// A Pkarr public key, or one of its apps.
     Pkarr,
 }
 
@@ -51,7 +51,7 @@ pub(crate) struct Subdomain;
 /// What the host of a request names.
 #[derive(Debug, PartialEq, Eq)]
 enum Host {
-    /// `<kind>-<z32>.localhost`, served at `/<kind>/<label>`.
+    /// `[<app>.]<kind>-<z32>.localhost`, served at `/<kind>/<label>`.
     Name { kind: Kind, label: String },
     /// A host moved to `to`, such as `<z32>.blake3.localhost` or a name with a trailing dot.
     Moved { to: String },
@@ -101,7 +101,7 @@ impl Host {
                 None => Self::Invalid,
             };
         };
-        // A path spells a site above the key as `<site>-<z32>`.
+        // A path spells an app above the key as `<app>-<z32>`.
         let label = match above {
             Some(site) => format!("{site}-{id}"),
             None => id.to_owned(),
@@ -117,10 +117,24 @@ impl Host {
 }
 
 /// Returns the host name serving `label`, as `/<kind>/<label>` spells it.
+///
+/// A Pkarr app's label is `<app>-<z32>`, and its host `<app>.pkarr-<z32>`.
 fn host_name(kind: Kind, label: &str) -> Option<String> {
-    // No kind has sites yet, so every label is 32 bytes.
-    parse_z32_bytes(label).ok()?;
-    Some(format!("{}-{label}{LOCALHOST}", kind.as_str()))
+    let prefix = kind.as_str();
+    match kind {
+        Kind::Blake3 => {
+            parse_z32_bytes(label).ok()?;
+            Some(format!("{prefix}-{label}{LOCALHOST}"))
+        }
+        Kind::Pkarr => {
+            let name = label.parse::<PkarrName>().ok()?;
+            let key = z32::encode(name.key.as_bytes());
+            Some(match name.app {
+                Some(app) => format!("{app}.{prefix}-{key}{LOCALHOST}"),
+                None => format!("{prefix}-{key}{LOCALHOST}"),
+            })
+        }
+    }
 }
 
 /// Returns the origin serving `label`, on `port` if one is given.
@@ -155,10 +169,10 @@ fn authority(request: &Request) -> Option<Authority> {
 
 /// Routes a request by its host name.
 ///
-/// `<kind>-<z32>.localhost` is rewritten to the path serving it. The dotted
-/// form and the name with a trailing dot answer GET and HEAD with a 301 to
-/// that host, and other methods with 405. A malformed name gets 400, and a
-/// rewritten target too long for `Uri` gets 414.
+/// `[<app>.]<kind>-<z32>.localhost` is rewritten to the path serving it.
+/// The dotted form and the name with a trailing dot answer GET and HEAD with a
+/// 301 to that host, and other methods with 405. A malformed name gets 400,
+/// and a rewritten target too long for `Uri` gets 414.
 pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     let Some(authority) = authority(&request) else {
         return next.run(request).await;
@@ -203,7 +217,8 @@ pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
         format!("/{kind}/{label}/{rest}")
     };
     // The rewritten target can exceed the length limit of `Uri`. The request
-    // must not go on unchanged, since its path can name another hash or key.
+    // must not go on unchanged, since its path can name another hash, key or
+    // app.
     let Ok(uri) = rewritten.parse::<Uri>() else {
         let error = HttpError::new(
             StatusCode::URI_TOO_LONG,
@@ -297,6 +312,9 @@ mod tests {
         };
         let host = format!("pkarr-{KEY}.localhost");
         assert_eq!(Host::parse(&host), name(Kind::Pkarr, KEY));
+        let host = format!("chat.pkarr-{KEY}.localhost");
+        let label = format!("chat-{KEY}");
+        assert_eq!(Host::parse(&host), name(Kind::Pkarr, &label));
         let host = format!("blake3-{KEY}.localhost");
         assert_eq!(Host::parse(&host), name(Kind::Blake3, KEY));
         assert_eq!(Host::parse("localhost"), Host::Other);
@@ -323,6 +341,13 @@ mod tests {
         let moved = Host::Moved { to: host.clone() };
         assert_eq!(Host::parse(&format!("{host}.")), moved);
         assert_eq!(Host::parse(&format!("{KEY}.blake3.localhost.")), moved);
+        let chat = format!("chat.pkarr-{KEY}.localhost");
+        let chat_moved = Host::Moved { to: chat.clone() };
+        assert_eq!(Host::parse(&format!("{chat}.")), chat_moved);
+        assert_eq!(
+            Host::parse(&format!("chat-{KEY}.pkarr.localhost.")),
+            chat_moved
+        );
         assert_eq!(Host::parse("localhost."), Host::Other);
         assert_eq!(Host::parse("other.localhost."), Host::Other);
         assert_eq!(
@@ -335,9 +360,10 @@ mod tests {
     fn malformed_names_are_invalid() {
         for host in [
             format!("pkarr-{KEY}x.localhost"),
-            format!("site.pkarr-{KEY}.localhost"),
             format!("site.blake3-{KEY}.localhost"),
-            format!("-site.pkarr-{KEY}.localhost"),
+            format!("a.b.pkarr-{KEY}.localhost"),
+            format!("-chat.pkarr-{KEY}.localhost"),
+            format!("much-too-long.pkarr-{KEY}.localhost"),
             format!("{}.pkarr-{KEY}.localhost", "a".repeat(64)),
             format!("a..pkarr-{KEY}.localhost"),
             "pkarr.localhost".to_owned(),

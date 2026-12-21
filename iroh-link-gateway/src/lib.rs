@@ -60,6 +60,7 @@ mod provider_cache;
 mod providers;
 mod ranges;
 use host::Subdomain;
+pub use iroh_mainline_endpoint_discovery::{AppName, InvalidAppName, InvalidPkarrName, PkarrName};
 pub use providers::filter_verified_providers;
 use ranges::Selection;
 
@@ -205,16 +206,19 @@ impl Gateway {
     /// requests without the query, like a page's subresources, use them too.
     ///
     /// `/pkarr/{key}` resolves a signed HTTPS target and temporarily redirects.
+    /// `/pkarr/{app}-{key}` does the same for an app of the key.
     ///
-    /// Requests to `http://blake3-{z32}.localhost/{path}` and
-    /// `http://pkarr-{z32}.localhost/{path}` are handled like the matching
-    /// path, giving each hash and key its own browser site. The dotted hosts
-    /// `{z32}.blake3.localhost` and `{z32}.pkarr.localhost`, and these hosts
-    /// with a trailing dot, answer GET and HEAD with a 301 to the prefixed
-    /// host. Other methods get 405. Browser page loads of the paths sent to
-    /// `localhost`, `localhost.`, `127.0.0.1` or `[::1]` get a 307 to the
-    /// prefixed host. Other responses to the paths, except error pages, are
-    /// sandboxed, since the paths share one origin.
+    /// Requests to `http://blake3-{z32}.localhost/{path}`,
+    /// `http://pkarr-{z32}.localhost/{path}` and
+    /// `http://{app}.pkarr-{z32}.localhost/{path}` are handled like the
+    /// matching path, giving each hash and key its own browser site. The
+    /// dotted hosts `{z32}.blake3.localhost`, `{z32}.pkarr.localhost` and
+    /// `{app}-{z32}.pkarr.localhost`, and these hosts with a trailing
+    /// dot, answer GET and HEAD with a 301 to the prefixed host. Other methods
+    /// get 405. Browser page loads of the paths sent to `localhost`,
+    /// `localhost.`, `127.0.0.1` or `[::1]` get a 307 to the prefixed host.
+    /// Other responses to the paths, except error pages, are sandboxed, since
+    /// the paths share one origin.
     pub fn router(&self) -> Router {
         let routes = Router::new()
             .route("/pkarr/{key}", get(pkarr_redirect::redirect))

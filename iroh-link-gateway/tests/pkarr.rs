@@ -31,13 +31,19 @@ async fn publish(dht: &Dht, key: &SigningKey, target: &str) {
 
 async fn publish_ttl(dht: &Dht, key: &SigningKey, target: &str, ttl: u32) {
     let name = z32::encode(key.verifying_key().as_bytes());
+    publish_records(dht, key, &[(&name, target)], ttl).await;
+}
+
+async fn publish_records(dht: &Dht, key: &SigningKey, records: &[(&str, &str)], ttl: u32) {
     let mut packet = Packet::new_reply(0);
-    packet.answers.push(ResourceRecord::new(
-        name.as_str().try_into().unwrap(),
-        CLASS::IN,
-        ttl,
-        RData::HTTPS(HTTPS(SVCB::new(0, target.try_into().unwrap()))),
-    ));
+    for (name, target) in records {
+        packet.answers.push(ResourceRecord::new(
+            (*name).try_into().unwrap(),
+            CLASS::IN,
+            ttl,
+            RData::HTTPS(HTTPS(SVCB::new(0, (*target).try_into().unwrap()))),
+        ));
+    }
     publish_bytes(dht, key, &packet.build_bytes_vec_compressed().unwrap()).await;
 }
 
@@ -227,6 +233,52 @@ async fn run() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.bytes().await.unwrap().as_ref(), text);
+
+    let text_target = format!("{}.{BLAKE3_DOMAIN}", z32::encode(text_tag.hash.as_bytes()));
+    let app_record = format!("chat.{encoded_key}");
+    let records = [
+        (encoded_key.as_str(), target.as_str()),
+        (&app_record, &text_target),
+    ];
+    publish_records(&publisher, &key, &records, 0).await;
+    let response = client
+        .get(format!("{base}/chat-{encoded_key}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), text);
+    let response = client
+        .get(format!("{base}/other-{encoded_key}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let app_host = format!("chat.pkarr-{encoded_key}.localhost");
+    let app_dotted = format!("chat-{encoded_key}.pkarr.localhost");
+    let app_client = client_builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve(&app_host, listen_addr)
+        .resolve(&app_dotted, listen_addr)
+        .build()
+        .unwrap();
+    let response = app_client
+        .get(format!("http://{app_host}:{}/", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.bytes().await.unwrap().as_ref(), text);
+    let response = app_client
+        .get(format!("http://{app_dotted}:{}/a?b", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        response.headers()["location"],
+        format!("http://{app_host}:{}/a?b", listen_addr.port())
+    );
 
     publish(&publisher, &key, ".").await;
     assert_eq!(
