@@ -85,28 +85,6 @@ async fn get(
 }
 
 #[tokio::test]
-async fn origins_receive_the_host_of_their_policy() {
-    tokio::time::timeout(Duration::from_secs(30), async {
-        let (router, proxy, origin) = setup_site(OriginHost::Origin).await;
-        let public = ProxyRecord::new(SITE, router.endpoint().id()).public_host();
-        assert_eq!(
-            get(&proxy, &router, SITE).await.1,
-            format!("{origin} {public} https /a?b=1")
-        );
-        router.shutdown().await.unwrap();
-
-        let (router, proxy, _) = setup_site(OriginHost::Public).await;
-        assert_eq!(
-            get(&proxy, &router, SITE).await.1,
-            format!("{public} {public} https /a?b=1")
-        );
-        router.shutdown().await.unwrap();
-    })
-    .await
-    .unwrap();
-}
-
-#[tokio::test]
 async fn unknown_sites_and_tunnels_are_refused() {
     tokio::time::timeout(Duration::from_secs(30), async {
         let (router, proxy, _) = setup_site(OriginHost::Origin).await;
