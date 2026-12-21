@@ -196,7 +196,9 @@ impl Gateway {
                     idle_timeout: SITE_IDLE_TIMEOUT,
                     ..Default::default()
                 },
-            ),
+            )
+            // The gateway's own host must not reach the publishers of sites.
+            .with_forwarded_host(false),
             endpoint,
             resolver,
             classifier: MimeClassifier::new(),
