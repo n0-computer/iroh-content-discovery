@@ -221,31 +221,25 @@ A Pkarr key can also name a website served over iroh, with a
 `_http._tcp SVCB 1 <endpoint>. alpn=iroh-http-proxy/1` record. See
 [`iroh-link-proxy`](../iroh-link-proxy/README.md) for the format and for an
 example that publishes a local site. The gateway forwards every request for the
-key, with any method, to the endpoint, which maps the key to its local origin.
-WebSocket upgrades are joined end to end. A proxy record takes
-precedence over an `HTTPS` record under the same key. Sites are served only on
-their key's subdomain, so `/pkarr/<key>/path` redirects (`307`) to
+key to the endpoint, with any method and with WebSocket upgrades. A proxy record
+takes precedence over an `HTTPS` record under the same key. Sites are served
+only on their key's subdomain, so `/pkarr/<key>/path` redirects (`307`) to
 `http://<key>.pkarr.localhost:<port>/path`.
 
-The gateway keeps its own address to itself. The site's endpoint sends the
-origin `X-Forwarded-Host: <key>.pkarr.net` and `X-Forwarded-Proto: https`, the
-site's public URL. Redirects to `http://<key>/` URLs, and to `http` or `https` URLs on
-`<key>.pkarr.net`, are rewritten to paths on the key's subdomain. An `Origin`
-or `Referer` on the subdomain reaches the site as `https://<key>.pkarr.net`,
-for its CSRF checks. Preflight requests reach the site, and the gateway adds
-no CORS headers to its responses. A key the endpoint does not serve returns
-`403`, and an unreachable endpoint or origin `502` or `504`.
+The site sees its public origin, `https://<key>.pkarr.net`, and never the
+gateway's address. It gets that origin in `X-Forwarded-Host` and
+`X-Forwarded-Proto`, and in an `Origin` or `Referer` on the subdomain, for its
+CSRF checks. Redirects to the site's own URLs become paths on the subdomain.
+The gateway adds no CORS headers to site responses. A key the endpoint does not
+serve returns `403`, and an unreachable endpoint or origin `502` or `504`.
 
-An endpoint can also be opened by its id, with no Pkarr record or lookup, at
-`http://[<site>.]iroh-<endpoint id>.localhost:<port>/`, with the endpoint id in
-z-base-32. Each endpoint is then its own site for cookies. The endpoint
-receives `[<site>.]<endpoint id>` as the authority, and the request carries no
-`X-Forwarded-Host`. `Origin` and `Referer` keep the gateway's origin, since
-the site has no public one. These sites have no path form, so `/iroh/...`
-returns `404`.
+An endpoint can also be opened by its id, with no Pkarr record, at
+`http://[<site>.]iroh-<endpoint id>.localhost:<port>/`. The endpoint receives
+`[<site>.]<endpoint id>` as the authority, with no `X-Forwarded-Host`, and
+`Origin` and `Referer` keep the gateway's origin.
 
 Forwarding is the `proxy` feature, on by default. A gateway built without it
-skips proxy records and follows the `HTTPS` record, as older gateways do.
+skips proxy records and follows the `HTTPS` record.
 
 ## Discovery
 
