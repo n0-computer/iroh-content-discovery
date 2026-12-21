@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use http::{HeaderName, HeaderValue};
+use http::{HeaderValue, uri::Scheme};
 use iroh::EndpointId;
 use iroh_proxy_utils::{
     Authority, HttpProxyRequest, HttpProxyRequestKind,
@@ -10,10 +10,6 @@ use iroh_proxy_utils::{
 };
 
 use crate::record::{PUBLIC_DOMAIN, site_authority};
-
-const X_FORWARDED_HOST: HeaderName = HeaderName::from_static("x-forwarded-host");
-
-const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
 /// The `Host` an origin receives with each request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -74,7 +70,8 @@ impl Origins {
     ) -> Self {
         let site = site.map(str::to_ascii_lowercase);
         let name = site_authority(endpoint.as_bytes(), site.as_deref());
-        self.endpoint_sites.insert(name, Origin::new(origin));
+        let origin = Origin::new(origin).with_relative_redirects();
+        self.endpoint_sites.insert(name, origin);
         self
     }
 
@@ -89,18 +86,14 @@ impl Origins {
 
 /// Returns the origin of the Pkarr site `site` at `authority`, with its public URL.
 fn public_origin(site: &Authority, authority: Authority, host: OriginHost) -> Origin {
-    let origin = Origin::new(authority);
+    let public = format!("{}.{PUBLIC_DOMAIN}", site.host);
+    let origin = Origin::new(authority).with_relative_redirects();
     // A z-base-32 key is always a valid header value.
-    let Ok(public) = HeaderValue::try_from(format!("{}.{PUBLIC_DOMAIN}", site.host)) else {
-        return origin;
+    let origin = match (host, HeaderValue::try_from(&public)) {
+        (OriginHost::Public, Ok(public)) => origin.with_host(public),
+        _ => origin,
     };
-    let origin = origin
-        .with_header(X_FORWARDED_HOST, public.clone())
-        .with_header(X_FORWARDED_PROTO, HeaderValue::from_static("https"));
-    match host {
-        OriginHost::Public => origin.with_host(public),
-        OriginHost::Origin => origin,
-    }
+    origin.with_public_url(Scheme::HTTPS, Authority::new(public, 443))
 }
 
 impl OriginResolver for Origins {

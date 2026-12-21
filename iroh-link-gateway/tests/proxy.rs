@@ -43,6 +43,16 @@ async fn spawn_origin() -> SocketAddr {
             }),
         )
         .route(
+            "/moved-public",
+            get(|headers: HeaderMap| async move {
+                let host = headers["x-forwarded-host"].to_str().unwrap().to_owned();
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, format!("https://{host}/app/landed"))],
+                )
+            }),
+        )
+        .route(
             "/origin",
             get(|headers: HeaderMap| async move {
                 let header = |name| {
@@ -68,7 +78,8 @@ async fn spawn_origin() -> SocketAddr {
                 };
                 let forwarded = header("x-forwarded-host").to_owned();
                 let proto = header("x-forwarded-proto").to_owned();
-                format!("{host} {forwarded} {proto} {uri} {body}").into_response()
+                let element = header("forwarded").to_owned();
+                format!("{host} {forwarded} {proto} {element} {uri} {body}").into_response()
             },
         ));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -142,7 +153,10 @@ async fn run() {
     let port = listen_addr.port();
     let host = format!("{name}.pkarr.localhost");
     let site_url = format!("http://{host}:{port}");
-    let public = format!("{origin} {name}.pkarr.net https");
+    let public = format!(
+        "{origin} {name}.pkarr.net https for=\"_{}\";host={name}.pkarr.net;proto=https",
+        endpoint.id()
+    );
     let client = client_builder()
         .resolve(&host, listen_addr)
         .build()
@@ -173,13 +187,15 @@ async fn run() {
         format!("{public} /a?b=1 posted")
     );
 
-    let response = client
-        .get(format!("{site_url}/moved"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FOUND);
-    assert_eq!(response.headers()[header::LOCATION], "/app/landed");
+    for path in ["/moved", "/moved-public"] {
+        let response = client
+            .get(format!("{site_url}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], "/app/landed");
+    }
 
     for method in [Method::GET, Method::OPTIONS] {
         let response = client
@@ -295,7 +311,7 @@ async fn run_endpoint_sites() {
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(
             response.text().await.unwrap(),
-            format!("{origin} - - /a?b=1 posted")
+            format!("{origin} - - for=\"_{}\" /a?b=1 posted", endpoint.id())
         );
         let site_url = format!("http://{host}:{port}");
         let response = client

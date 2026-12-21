@@ -23,10 +23,11 @@ _http._tcp  SVCB  1 <endpoint>. alpn=iroh-http-proxy/1 mandatory=alpn
 The gateway sends each request to the endpoint as `http://<key>/<path>`. The
 endpoint keeps a private map from keys to local origins, so one endpoint can
 serve many sites, and refuses CONNECT tunnels and any key it does not know with
-`403`. It sends the origin `X-Forwarded-Host: <key>.pkarr.net`,
-`X-Forwarded-Proto: https`, and a pseudonym of the gateway's endpoint in
-`X-Forwarded-For` and `Forwarded`. A site is always served from the origin's
-root.
+`403`. It sends the origin its public URL, `https://<key>.pkarr.net`, in
+`X-Forwarded-Host`, `X-Forwarded-Proto` and `Forwarded`, with a pseudonym of the
+gateway's endpoint in `X-Forwarded-For` and `Forwarded`. Redirects to the
+origin or its public URL become paths. A site is always served from the
+origin's root.
 
 The record can sit beside an `HTTPS` record, and gateways that forward sites
 use the SVCB record first. Older gateways skip it, since it marks `alpn` as

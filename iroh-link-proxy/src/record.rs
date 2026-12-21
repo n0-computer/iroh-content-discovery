@@ -1,6 +1,5 @@
 //! Pkarr records naming websites served over iroh.
 
-use http::Uri;
 use iroh::EndpointId;
 use iroh_proxy_utils::{ALPN, Authority};
 use n0_error::e;
@@ -154,48 +153,6 @@ pub fn site_authority(key: &[u8; 32], site: Option<&str>) -> Authority {
     Authority::new(host, PORT)
 }
 
-/// Maps a `Location` from `site` to a path on the site's origin at the client.
-///
-/// Both `http://<site>` and the site's `public_host` over `http` or `https`
-/// count as the site. Returns `None` for a location outside the site, to be
-/// left as it is.
-pub fn rewrite_location(
-    site: &Authority,
-    public_host: Option<&str>,
-    location: &str,
-) -> Option<String> {
-    let (location, fragment) = match location.split_once('#') {
-        Some((location, fragment)) => (location, Some(fragment)),
-        None => (location, None),
-    };
-    let uri = Uri::try_from(location).ok()?;
-    if uri.authority().is_some() {
-        let authority = Authority::from_absolute_uri(&uri).ok()?;
-        let is_site = authority.host.eq_ignore_ascii_case(&site.host);
-        let is_public = public_host.is_some_and(|host| authority.host.eq_ignore_ascii_case(host));
-        let is_own = match (uri.scheme_str(), authority.port) {
-            (Some("http"), PORT) => is_site || is_public,
-            (Some("https"), 443) => is_public,
-            _ => false,
-        };
-        if !is_own {
-            return None;
-        }
-    } else if !location.starts_with('/') || location.starts_with("//") {
-        return None;
-    }
-    let mut local = uri.path().to_owned();
-    if let Some(query) = uri.query() {
-        local.push('?');
-        local.push_str(query);
-    }
-    if let Some(fragment) = fragment {
-        local.push('#');
-        local.push_str(fragment);
-    }
-    Some(local)
-}
-
 /// Returns whether `svcb` lists the proxy ALPN.
 fn offers_proxy(svcb: &SVCB<'_>) -> bool {
     svcb.iter_params().any(|param| match param {
@@ -254,37 +211,5 @@ mod tests {
         };
         svcb.set_mandatory([ALPN_KEY, 3].into_iter());
         assert_eq!(ProxyRecord::from_packet(&packet, record.pkarr_key()), None);
-    }
-
-    #[test]
-    fn locations_are_rewritten_into_the_site() {
-        let record = record();
-        let host = z32::encode(record.pkarr_key());
-        for (location, expected) in [
-            (format!("http://{host}/a"), Some("/a")),
-            (format!("http://{host}:80"), Some("/")),
-            (format!("http://{host}?x"), Some("/?x")),
-            ("/a?b".to_owned(), Some("/a?b")),
-            (format!("http://{host}:8080/a"), None),
-            (format!("http://{host}x/a"), None),
-            (format!("https://{host}/a"), None),
-            (format!("http://{host}.pkarr.net/a"), Some("/a")),
-            (format!("https://{host}.PKARR.net:443/a?b"), Some("/a?b")),
-            (format!("https://{host}.pkarr.net:8443/a"), None),
-            (format!("https://x{host}.pkarr.net/a"), None),
-            (
-                format!("http://{}/a#top", host.to_uppercase()),
-                Some("/a#top"),
-            ),
-            ("//example.com/a".to_owned(), None),
-            ("https://example.com/".to_owned(), None),
-            ("relative".to_owned(), None),
-        ] {
-            let public_host = record.public_host();
-            let rewritten = rewrite_location(&record.authority(), Some(&public_host), &location);
-            assert_eq!(rewritten.as_deref(), expected, "{location}");
-        }
-        let public = format!("https://{}/a", record.public_host());
-        assert_eq!(rewrite_location(&record.authority(), None, &public), None);
     }
 }
