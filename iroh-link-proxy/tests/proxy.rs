@@ -7,7 +7,9 @@ use http::{Request, Response, StatusCode, header};
 use http_body_util::{BodyExt, Empty, Full};
 use hyper::{body::Incoming, server::conn::http1, service::service_fn};
 use hyper_util::rt::TokioIo;
-use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
+use iroh::{
+    Endpoint, SecretKey, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router,
+};
 use iroh_link_proxy::{
     ALPN, Authority, DownstreamProxy, OriginHost, Origins, ProxyRecord, UpstreamProxy,
 };
@@ -22,6 +24,8 @@ const UNREACHABLE: [u8; 32] = [2; 32];
 
 const UNKNOWN: [u8; 32] = [3; 32];
 
+const GATEWAY: [u8; 32] = [4; 32];
+
 async fn origin(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     let header = |name: &str| {
         request
@@ -35,6 +39,7 @@ async fn origin(request: Request<Incoming>) -> Result<Response<Full<Bytes>>, Inf
         header("host"),
         header("x-forwarded-host"),
         header("x-forwarded-proto"),
+        header("forwarded"),
     ]
     .join(" ");
     let target = request.uri().to_string();
@@ -100,6 +105,7 @@ async fn setup_site(host: OriginHost) -> (Router, DownstreamProxy, SocketAddr) {
         .accept(ALPN, UpstreamProxy::new(origins).unwrap())
         .spawn();
     let endpoint = Endpoint::builder(presets::Minimal)
+        .secret_key(SecretKey::from_bytes(&GATEWAY))
         .address_lookup(MemoryLookup::from_endpoint_info([upstream.addr()]))
         .bind()
         .await
@@ -113,6 +119,11 @@ async fn setup_site(host: OriginHost) -> (Router, DownstreamProxy, SocketAddr) {
 
 fn record(router: &Router, pkarr_key: [u8; 32]) -> ProxyRecord {
     ProxyRecord::new(pkarr_key, router.endpoint().id())
+}
+
+fn forwarded_element(public: &str) -> String {
+    let gateway = SecretKey::from_bytes(&GATEWAY).public();
+    format!("for=\"_{gateway}\";host={public};proto=https")
 }
 
 async fn text<B: http_body::Body>(response: Response<B>) -> String
@@ -129,6 +140,7 @@ async fn requests_reach_the_origin_of_the_site() {
         let (router, proxy, origin) = setup_site(OriginHost::Origin).await;
         let record = record(&router, SITE);
         let public = record.public_host();
+        let element = forwarded_element(&public);
         for _ in 0..3 {
             let request = Request::get("http://gateway.example/a?b=1")
                 .header(header::HOST, "key.pkarr.localhost")
@@ -141,7 +153,7 @@ async fn requests_reach_the_origin_of_the_site() {
             assert_eq!(response.status(), StatusCode::OK);
             assert_eq!(
                 text(response).await,
-                format!("{origin} {public} https /a?b=1 ")
+                format!("{origin} {public} https {element} /a?b=1 ")
             );
         }
         let request = Request::post("/form")
@@ -153,7 +165,7 @@ async fn requests_reach_the_origin_of_the_site() {
             .unwrap();
         assert_eq!(
             text(response).await,
-            format!("{origin} {public} https /form posted")
+            format!("{origin} {public} https {element} /form posted")
         );
         router.shutdown().await.unwrap();
     })
@@ -172,7 +184,11 @@ async fn origins_can_receive_the_public_host() {
             .await
             .unwrap();
         let public = record.public_host();
-        assert_eq!(text(response).await, format!("{public} {public} https / "));
+        let element = forwarded_element(&public);
+        assert_eq!(
+            text(response).await,
+            format!("{public} {public} https {element} / ")
+        );
         router.shutdown().await.unwrap();
     })
     .await
