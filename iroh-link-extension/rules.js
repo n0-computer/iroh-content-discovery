@@ -1,16 +1,19 @@
 export const DEFAULT_SETTINGS = { port: 45475 };
 
-// One entry per link domain: the public name, and the label prefix the
-// gateway serves it under, as `<prefix>-<label>.localhost`. Rule ids follow
-// this order.
-export const DOMAINS = [
-  { name: "blake3.net", prefix: "blake3" },
-  { name: "pkarr.net", prefix: "pkarr" },
+const DOMAINS = ["blake3.net", "pkarr.net"];
+
+// One rule per link form: the label pattern under the public domain, and the
+// local host and path built from its groups. Rule ids follow this order. Keys
+// are z-base-32, which has no `-`, so an app ends at the last `-`.
+const FORMS = [
+  { domain: "blake3.net", label: "([^./:@]+)", host: "blake3-\\1", path: "\\2" },
+  { domain: "pkarr.net", label: "([^./:@-]+)", host: "pkarr-\\1", path: "\\2" },
+  { domain: "pkarr.net", label: "([^./:@]+)-([^./:@-]+)", host: "\\1.pkarr-\\2", path: "\\3" },
 ];
 
-// Rule 3 is retired, but stays listed so upgrades remove it.
+// Every id a version used, so upgrades remove the old rules.
 export const RULE_IDS = [1, 2, 3];
-export const HOST_ORIGINS = DOMAINS.flatMap(({ name }) => [
+export const HOST_ORIGINS = DOMAINS.flatMap((name) => [
   `http://*.${name}/*`,
   `https://*.${name}/*`,
 ]);
@@ -32,17 +35,17 @@ export function makeRules(settings) {
     "main_frame", "sub_frame", "stylesheet", "script", "image", "font",
     "object", "xmlhttprequest", "ping", "csp_report", "media", "other",
   ];
-  return DOMAINS.map(({ name, prefix }, index) => ({
+  return FORMS.map(({ domain, label, host, path }, index) => ({
     id: index + 1,
     priority: 1,
     action: {
       type: "redirect",
-      redirect: { regexSubstitution: `http://${prefix}-\\1.localhost:${port}/\\2` },
+      redirect: { regexSubstitution: `http://${host}.localhost:${port}/${path}` },
     },
     condition: {
       // Keep the regex small enough for Chromium's compiled-rule limit.
       // The gateway validates the label's z32 alphabet and length.
-      regexFilter: `^https?://([^./:@]+)\\.${name.replace(".", "\\.")}(?::[0-9]+)?/(.*)$`,
+      regexFilter: `^https?://${label}\\.${domain.replace(".", "\\.")}(?::[0-9]+)?/(.*)$`,
       isUrlFilterCaseSensitive: true,
       resourceTypes,
     },
