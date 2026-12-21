@@ -85,7 +85,7 @@ pub(crate) fn redirect_to_subdomain(encoded: &str, target: &str, headers: &Heade
 pub(crate) async fn forward(
     gateway: &Gateway,
     site: &EndpointAuthority,
-    public_host: Option<String>,
+    public_host: Option<&str>,
     target: &str,
     request: Request,
 ) -> Result<Response, HttpError> {
@@ -131,7 +131,7 @@ pub(crate) async fn forward(
         .headers
         .get(header::LOCATION)
         .and_then(|value| value.to_str().ok())
-        .and_then(|location| rewrite_location(authority, location))
+        .and_then(|location| rewrite_location(authority, public_host, location))
         .and_then(|location| HeaderValue::try_from(location).ok());
     if let Some(location) = location {
         parts.headers.insert(header::LOCATION, location);

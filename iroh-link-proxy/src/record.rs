@@ -1,6 +1,6 @@
 //! Pkarr records naming websites served over iroh.
 
-use http::{Uri, uri::Scheme};
+use http::Uri;
 use iroh::EndpointId;
 use iroh_proxy_utils::{ALPN, Authority};
 use n0_error::e;
@@ -158,8 +158,14 @@ pub fn site_authority(key: &[u8; 32], site: Option<&str>) -> Authority {
 
 /// Maps a `Location` from `site` to a path on the site's origin at the client.
 ///
-/// Returns `None` for a location outside the site, to be left as it is.
-pub fn rewrite_location(site: &Authority, location: &str) -> Option<String> {
+/// Both `http://<site>` and the site's `public_host` over `http` or `https`
+/// count as the site. Returns `None` for a location outside the site, to be
+/// left as it is.
+pub fn rewrite_location(
+    site: &Authority,
+    public_host: Option<&str>,
+    location: &str,
+) -> Option<String> {
     let (location, fragment) = match location.split_once('#') {
         Some((location, fragment)) => (location, Some(fragment)),
         None => (location, None),
@@ -167,9 +173,13 @@ pub fn rewrite_location(site: &Authority, location: &str) -> Option<String> {
     let uri = Uri::try_from(location).ok()?;
     if uri.authority().is_some() {
         let authority = Authority::from_absolute_uri(&uri).ok()?;
-        let is_own = uri.scheme() == Some(&Scheme::HTTP)
-            && authority.host.eq_ignore_ascii_case(&site.host)
-            && authority.port == site.port;
+        let is_site = authority.host.eq_ignore_ascii_case(&site.host);
+        let is_public = public_host.is_some_and(|host| authority.host.eq_ignore_ascii_case(host));
+        let is_own = match (uri.scheme_str(), authority.port) {
+            (Some("http"), PORT) => is_site || is_public,
+            (Some("https"), 443) => is_public,
+            _ => false,
+        };
         if !is_own {
             return None;
         }
@@ -260,6 +270,10 @@ mod tests {
             (format!("http://{host}:8080/a"), None),
             (format!("http://{host}x/a"), None),
             (format!("https://{host}/a"), None),
+            (format!("http://{host}.pkarr.net/a"), Some("/a")),
+            (format!("https://{host}.PKARR.net:443/a?b"), Some("/a?b")),
+            (format!("https://{host}.pkarr.net:8443/a"), None),
+            (format!("https://x{host}.pkarr.net/a"), None),
             (
                 format!("http://{}/a#top", host.to_uppercase()),
                 Some("/a#top"),
@@ -268,11 +282,11 @@ mod tests {
             ("https://example.com/".to_owned(), None),
             ("relative".to_owned(), None),
         ] {
-            assert_eq!(
-                rewrite_location(&record.authority(), &location).as_deref(),
-                expected,
-                "{location}"
-            );
+            let public_host = record.public_host();
+            let rewritten = rewrite_location(&record.authority(), Some(&public_host), &location);
+            assert_eq!(rewritten.as_deref(), expected, "{location}");
         }
+        let public = format!("https://{}/a", record.public_host());
+        assert_eq!(rewrite_location(&record.authority(), None, &public), None);
     }
 }

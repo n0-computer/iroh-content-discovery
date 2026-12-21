@@ -229,10 +229,11 @@ their key's subdomain, so `/pkarr/<key>/path` redirects (`307`) to
 
 The gateway sends `X-Forwarded-Host: <key>.pkarr.net` and
 `X-Forwarded-Proto: https`, the site's public URL, and keeps its own address
-to itself. Redirects to `http://<key>/` URLs are rewritten to paths on the
-key's subdomain. Preflight requests reach the site, and the gateway adds no
-CORS headers to its responses. A key the endpoint does not serve returns
-`403`, and an unreachable endpoint or origin `502` or `504`.
+to itself. Redirects to `http://<key>/` URLs, and to `http` or `https` URLs on
+`<key>.pkarr.net`, are rewritten to paths on the key's subdomain. Preflight
+requests reach the site, and the gateway adds no CORS headers to its
+responses. A key the endpoint does not serve returns `403`, and an unreachable
+endpoint or origin `502` or `504`.
 
 An endpoint can also be opened by its id, with no Pkarr record or lookup, at
 `http://[<site>.]iroh-<endpoint id>.localhost:<port>/`, with the endpoint id in
