@@ -12,7 +12,11 @@ use iroh_link_proxy::{EndpointAuthority, site_authority};
 use throttled_tracing::warn_every;
 use tracing::debug;
 
-use crate::{Gateway, HttpError, Subdomain, error_page::RETRY_SOON, mainline::WARN_INTERVAL};
+use crate::{Gateway, HttpError, Subdomain, mainline::WARN_INTERVAL};
+
+/// Names the upstream proxy in `Proxy-Status`.
+// iroh-proxy-utils exports this as `upstream::PROXY_NAME` only with its upstream feature.
+const UPSTREAM_PROXY: &str = "iroh-proxy-upstream";
 
 /// Marks a response as a site's own, so the gateway leaves its CORS to the site.
 #[derive(Debug, Clone, Copy)]
@@ -96,15 +100,33 @@ pub(crate) async fn forward(
                 }
                 _ => format!("could not load the site over iroh: {error:#}"),
             };
-            if status.is_server_error() {
-                HttpError::transient(status, message, RETRY_SOON)
-            } else {
-                HttpError::new(status, message)
-            }
+            HttpError::site(status, message)
         })?;
     let (mut parts, body) = response.into_parts();
+    if let Some(error) = upstream_error(&parts.headers) {
+        let status = parts.status;
+        warn_every!(WARN_INTERVAL, %endpoint, %authority, %status, error, "the endpoint of a site failed a request");
+        let message = format!("the endpoint of this site did not serve the request: {error}");
+        return Err(HttpError::site(status, message));
+    }
     parts.extensions.insert(SiteResponse);
     Ok(Response::from_parts(parts, Body::new(body)))
+}
+
+/// Returns the error type in the upstream proxy's `Proxy-Status` entry, if it failed the request.
+fn upstream_error(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get_all("proxy-status")
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .find_map(|entry| {
+            let mut params = entry.split(';').map(str::trim);
+            if params.next()? != UPSTREAM_PROXY {
+                return None;
+            }
+            params.find_map(|param| param.strip_prefix("error="))
+        })
 }
 
 /// Rewrites an `Origin` or `Referer` on `own` to the same URL on `public`.

@@ -808,6 +808,16 @@ impl HttpError {
         }
     }
 
+    /// Creates the failure of a forwarded site, transient for a server error.
+    #[cfg(feature = "proxy")]
+    fn site(status: StatusCode, message: String) -> Self {
+        if status.is_server_error() {
+            Self::transient(status, message, error_page::RETRY_SOON)
+        } else {
+            Self::new(status, message)
+        }
+    }
+
     fn upstream(error: impl std::fmt::Display + std::fmt::Debug) -> Self {
         debug!(?error, "gateway upstream error details");
         warn!(%error, "gateway upstream failed");
