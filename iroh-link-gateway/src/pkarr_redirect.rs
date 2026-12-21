@@ -97,7 +97,9 @@ impl Cache {
                 .into(),
         )
         .min(MAX_CACHE_TTL);
-        if !ttl.is_zero() {
+        if ttl.is_zero() {
+            self.0.pop(&key);
+        } else {
             self.0.put(key, (now + ttl, item));
         }
     }
@@ -592,6 +594,11 @@ mod tests {
         let (item, bytes) = signed_packet(0);
         let key = *item.key();
         let mut cache = Cache::default();
+        cache.insert(key, item, &Packet::parse(&bytes).unwrap(), now);
+        assert!(cache.get(&key, now).is_none());
+        let (cached, bytes) = signed_packet_with_sequence(300, 1);
+        cache.insert(key, cached, &Packet::parse(&bytes).unwrap(), now);
+        let (item, bytes) = signed_packet_with_sequence(0, 2);
         cache.insert(key, item, &Packet::parse(&bytes).unwrap(), now);
         assert!(cache.get(&key, now).is_none());
     }
