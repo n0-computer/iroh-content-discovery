@@ -818,18 +818,22 @@ enum ErrorKind {
 /// Downloads stay allowed so listings' `?download` links keep working.
 const PATH_SANDBOX: HeaderValue = HeaderValue::from_static("sandbox allow-downloads");
 
-/// Sandboxes responses to requests that did not come by subdomain.
+/// Sandboxes responses to requests that did not come by subdomain, and drops cookies.
 ///
 /// The `/blake3` and `/pkarr` paths serve every hash and key from one origin,
 /// where pages would share storage and could script each other. The paths
 /// stay for downloads and tools like wget, which cannot resolve subdomains of
 /// `localhost` everywhere; pages that need scripts get their own origin.
-async fn sandbox_path_routes(request: Request, next: Next) -> Response {
+async fn sandbox_path_routes(mut request: Request, next: Next) -> Response {
     let subdomain = request.extensions().get::<Subdomain>().is_some();
+    if !subdomain {
+        request.headers_mut().remove(header::COOKIE);
+    }
     let mut response = next.run(request).await;
     if !subdomain {
         let headers = response.headers_mut();
         headers.insert(header::CONTENT_SECURITY_POLICY, PATH_SANDBOX);
+        headers.remove(header::SET_COOKIE);
         // Page loads of the same URL get a redirect, see `host::redirect_page_loads`.
         headers.append(header::VARY, host::PAGE_LOAD_VARY);
     }
@@ -2034,6 +2038,35 @@ mod tests {
         let root = Root::at("root".into(), "/blake3/root".into(), Caching::Immutable);
         assert_eq!(root.link(""), "/blake3/root/");
         assert_eq!(root.link("/evil.com/"), "/blake3/root//evil.com/");
+    }
+
+    #[tokio::test]
+    async fn cookies_stay_off_the_path_origin() {
+        let app = Router::new()
+            .route(
+                "/",
+                get(|headers: HeaderMap| async move {
+                    let status = if headers.contains_key(header::COOKIE) {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::OK
+                    };
+                    (status, [(header::SET_COOKIE, "id=1")])
+                }),
+            )
+            .layer(from_fn(sandbox_path_routes));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .header(header::COOKIE, "id=1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
     }
 
     #[test]
