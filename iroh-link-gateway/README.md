@@ -24,7 +24,7 @@ relays. The full browser flow is:
 
 ```text
 https://<public-key>.pkarr.net/
-  -> http://<public-key>.pkarr.localhost:45475/   (serves the named content)
+  -> http://pkarr-<public-key>.localhost:45475/   (serves the named content)
 ```
 
 The gateway resolves the signed HTTPS record on Mainline; when it names
@@ -75,22 +75,30 @@ The same content is also served on per-hash and per-key subdomains of
 `localhost`, which browsers and curl resolve to the loopback address:
 
 ```text
-http://<z32>.blake3.localhost:45475/
-http://<z32>.blake3.localhost:45475/<dir>/<name>
-http://<public-key>.pkarr.localhost:45475/
+http://blake3-<z32>.localhost:45475/
+http://blake3-<z32>.localhost:45475/<dir>/<name>
+http://pkarr-<public-key>.localhost:45475/
 ```
 
-Each hash and each key then has its own browser origin, and root-relative
-links inside a collection, such as `/style.css` in an HTML page, resolve
-within it. Listings served this way link to `/<path>` instead of
-`/blake3/<z32>/<path>`.
+The kind is a prefix of the label directly under `localhost`, so each hash
+and each key is its own browser site, with its own cookies and storage.
+Root-relative links inside a collection, such as `/style.css` in an HTML page,
+resolve within it. Listings served this way link to `/<path>` instead of
+`/blake3/<z32>/<path>`. Labels with a leading or trailing `-` or more than 63
+characters get a `400`.
 
-The `/blake3` and `/pkarr` paths share one origin for all content, so their
-responses carry `Content-Security-Policy: sandbox allow-downloads`: pages
-there render without scripts, forms or storage. They stay useful for
-downloads and for tools such as wget, which cannot resolve subdomains of
-`localhost` on every system. Pages that need scripts work on the subdomains,
-which the browser extension uses.
+The older dotted hosts `<z32>.blake3.localhost` and
+`<public-key>.pkarr.localhost` made all hashes, and all keys, one site. They
+now answer `301` to the prefixed host, with the path and query kept, and serve
+no content.
+
+The `/blake3` and `/pkarr` paths share one origin for all content. A browser
+page load of a path answers `307` to the subdomain. It is a request with
+`Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, without
+`?download`. All other responses carry `Content-Security-Policy: sandbox allow-downloads`: pages
+there render without scripts, forms or storage. The paths stay for downloads
+and for tools such as wget, which cannot resolve subdomains of `localhost` on
+every system.
 
 `<z32>` is the canonical lowercase **z-base-32 encoding of the 32-byte BLAKE3
 hash** (52 characters), not hex or RFC 4648 base32. In Rust:
@@ -213,7 +221,7 @@ content) and serves the page. The key keeps one origin as its content
 changes, which a per-hash URL cannot. This route can be used directly on
 localhost; the extension also routes
 `https://<public-key>.pkarr.net/path?query` to
-`http://<public-key>.pkarr.localhost:<port>/path?query`.
+`http://pkarr-<public-key>.localhost:<port>/path?query`.
 
 ## Discovery
 
