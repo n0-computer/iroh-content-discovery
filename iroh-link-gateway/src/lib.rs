@@ -210,8 +210,8 @@ impl Gateway {
     /// `http://pkarr-{z32}.localhost/{path}` are handled like the matching
     /// path, giving each hash and key its own browser site. The dotted forms
     /// `{z32}.blake3.localhost` and `{z32}.pkarr.localhost` redirect there
-    /// permanently. Responses to the paths themselves are sandboxed, since
-    /// they all share one origin.
+    /// permanently. Page loads of the paths redirect there too, and other
+    /// responses to the paths are sandboxed, since they all share one origin.
     pub fn router(&self) -> Router {
         let routes = Router::new()
             .route("/pkarr/{key}", get(pkarr_redirect::redirect))
@@ -230,6 +230,7 @@ impl Gateway {
             // Error pages sit outside the sandbox, since it would stop their
             // reload script.
             .layer(from_fn(error_page::render_failures))
+            .layer(from_fn(host::redirect_page_loads))
             .layer(from_fn(host::rewrite))
             .layer(
                 CorsLayer::new()
@@ -827,9 +828,10 @@ async fn sandbox_path_routes(request: Request, next: Next) -> Response {
     let subdomain = request.extensions().get::<Subdomain>().is_some();
     let mut response = next.run(request).await;
     if !subdomain {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, PATH_SANDBOX);
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_SECURITY_POLICY, PATH_SANDBOX);
+        // Page loads of the same URL get a redirect, see `host::redirect_page_loads`.
+        headers.append(header::VARY, host::PAGE_LOAD_VARY);
     }
     response
 }

@@ -2,14 +2,18 @@
 
 use axum::{
     extract::{OriginalUri, Request},
-    http::{StatusCode, Uri, header, uri::Authority},
+    http::{HeaderMap, HeaderValue, StatusCode, Uri, header, uri::Authority},
     middleware::Next,
     response::{IntoResponse, Response},
 };
 
-use crate::{HttpError, parse_z32_bytes};
+use crate::{HttpError, has_flag, parse_z32_bytes};
 
 const LOCALHOST: &str = ".localhost";
+
+/// The request headers deciding whether a path answers with a redirect.
+pub(crate) const PAGE_LOAD_VARY: HeaderValue =
+    HeaderValue::from_static("sec-fetch-mode, sec-fetch-dest");
 
 /// The longest label DNS allows. Chrome refuses longer ones, Firefox does not.
 const MAX_LABEL: usize = 63;
@@ -186,6 +190,51 @@ pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
         request.extensions_mut().insert(Subdomain);
     }
     next.run(request).await
+}
+
+/// Redirects browser page loads of `/<kind>/<label>/...` to the name's own origin.
+///
+/// Tools, downloads and subresources still get the bytes. Many clients
+/// outside browsers cannot resolve subdomains of `localhost`.
+pub(crate) async fn redirect_page_loads(request: Request, next: Next) -> Response {
+    if request.extensions().get::<Subdomain>().is_some()
+        || !is_page_load(request.headers())
+        || has_flag(request.uri().query(), "download")
+    {
+        return next.run(request).await;
+    }
+    let Some((kind, rest)) = request
+        .uri()
+        .path()
+        .strip_prefix('/')
+        .and_then(|path| path.split_once('/'))
+        .and_then(|(kind, rest)| Some((Kind::parse(kind)?, rest)))
+    else {
+        return next.run(request).await;
+    };
+    let (label, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let port = authority(&request).and_then(|authority| authority.port_u16());
+    let Some(origin) = origin(kind, label, port) else {
+        return next.run(request).await;
+    };
+    let mut location = format!("{origin}/{path}");
+    if let Some(query) = request.uri().query() {
+        location.push('?');
+        location.push_str(query);
+    }
+    let mut response = (
+        StatusCode::TEMPORARY_REDIRECT,
+        [(header::LOCATION, location)],
+    )
+        .into_response();
+    response.headers_mut().insert(header::VARY, PAGE_LOAD_VARY);
+    response
+}
+
+/// Returns whether `headers` belong to a browser loading a top-level page.
+fn is_page_load(headers: &HeaderMap) -> bool {
+    let value = |name: &str| headers.get(name).and_then(|value| value.to_str().ok());
+    value("sec-fetch-mode") == Some("navigate") && value("sec-fetch-dest") == Some("document")
 }
 
 #[cfg(test)]

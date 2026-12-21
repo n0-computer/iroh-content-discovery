@@ -665,6 +665,34 @@ async fn run() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
+    let page_load = |url: String| {
+        no_redirect
+            .get(url)
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document")
+    };
+    let res = page_load(format!("{collection_url}/notes/?sizes"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        res.headers()["location"],
+        format!(
+            "http://blake3-{collection_hash}.localhost:{}/notes/?sizes",
+            listen_addr.port()
+        )
+    );
+    let res = page_load(format!("{collection_url}/notes/hello%20world.txt?download"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()["content-security-policy"],
+        "sandbox allow-downloads"
+    );
+
     // `blake3-{z32}.localhost` serves the same content with its own origin.
     let video_hash = z32::encode(video_tag.hash.as_bytes());
     let subdomain = |hash: &str| format!("blake3-{hash}.localhost");

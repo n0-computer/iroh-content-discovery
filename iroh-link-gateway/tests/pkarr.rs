@@ -267,7 +267,8 @@ async fn run() {
             .unwrap()
             .starts_with("text/html")
     );
-    assert_eq!(response.headers()["vary"], "accept");
+    let vary = response.headers().get_all("vary");
+    assert!(vary.iter().any(|value| value == "accept"));
     let html = response.text().await.unwrap();
     assert!(!html.contains("location.reload"));
     publish(&publisher, &key, ".").await;
