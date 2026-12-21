@@ -176,11 +176,7 @@ pub(crate) async fn redirect(
                 let public_host = record.public_host();
                 crate::proxy::forward(&gateway, &site, Some(&public_host), &target, request).await
             }
-            None => Ok(crate::proxy::redirect_to_subdomain(
-                encoded,
-                &target,
-                request.headers(),
-            )),
+            None => Ok(redirect_to_subdomain(encoded, &target, request.headers())),
         };
     }
     let base = match subdomain {
@@ -233,14 +229,31 @@ pub(crate) async fn redirect(
         location.push_str(query);
     }
     debug!(key = encoded, %location, "redirecting Pkarr request");
-    Ok((
-        StatusCode::TEMPORARY_REDIRECT,
-        [
-            (header::LOCATION, location),
-            (header::CACHE_CONTROL, "no-store".to_owned()),
-        ],
-    )
-        .into_response())
+    Ok(temporary_redirect(location))
+}
+
+/// Redirects a request for a site by path to the site's subdomain.
+///
+/// A site needs an origin of its own, for its storage and its absolute links.
+#[cfg(feature = "proxy")]
+fn redirect_to_subdomain(encoded: &str, target: &str, headers: &axum::http::HeaderMap) -> Response {
+    let port = headers
+        .get(header::HOST)
+        .and_then(|host| host.to_str().ok()?.rsplit_once(':'))
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .map_or(String::new(), |port| format!(":{port}"));
+    let label = encoded.to_ascii_lowercase();
+    let location = format!("http://{label}{}{port}{target}", crate::PKARR_SUFFIX);
+    temporary_redirect(location)
+}
+
+/// Returns an uncached `307` to `location`.
+fn temporary_redirect(location: String) -> Response {
+    let headers = [
+        (header::LOCATION, location),
+        (header::CACHE_CONTROL, "no-store".to_owned()),
+    ];
+    (StatusCode::TEMPORARY_REDIRECT, headers).into_response()
 }
 
 /// Returns the hash when a target names content, as `<z32>.blake3.net`.

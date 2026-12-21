@@ -12,9 +12,7 @@ use iroh_link_proxy::{EndpointAuthority, rewrite_location, site_authority};
 use throttled_tracing::warn_every;
 use tracing::debug;
 
-use crate::{
-    Gateway, HttpError, PKARR_SUFFIX, Subdomain, error_page::RETRY_SOON, mainline::WARN_INTERVAL,
-};
+use crate::{Gateway, HttpError, Subdomain, error_page::RETRY_SOON, mainline::WARN_INTERVAL};
 
 /// Marks a response as a site's own, so the gateway leaves its CORS to the site.
 #[derive(Debug, Clone, Copy)]
@@ -54,27 +52,6 @@ pub(crate) async fn endpoint_site(
     let authority = site_authority(endpoint.as_bytes(), site);
     let destination = EndpointAuthority::new(endpoint, authority);
     forward(&gateway, &destination, None, &target, request).await
-}
-
-/// Redirects a request for a site by path to the site's subdomain.
-///
-/// A site needs an origin of its own, for its storage and its absolute links.
-pub(crate) fn redirect_to_subdomain(encoded: &str, target: &str, headers: &HeaderMap) -> Response {
-    let port = headers
-        .get(header::HOST)
-        .and_then(|host| host.to_str().ok()?.rsplit_once(':'))
-        .and_then(|(_, port)| port.parse::<u16>().ok())
-        .map_or(String::new(), |port| format!(":{port}"));
-    let label = encoded.to_ascii_lowercase();
-    let location = format!("http://{label}{PKARR_SUFFIX}{port}{target}");
-    let response = (
-        StatusCode::TEMPORARY_REDIRECT,
-        [
-            (header::LOCATION, location),
-            (header::CACHE_CONTROL, "no-store".to_owned()),
-        ],
-    );
-    response.into_response()
 }
 
 /// Forwards `request` to `site`, at `target` relative to the site's root.
