@@ -419,3 +419,32 @@ async fn a_node_whose_peers_left_says_so() {
     task.abort();
     endpoint.close().await;
 }
+
+#[tokio::test]
+async fn named_content_allows_only_get_and_head() {
+    let network = n0_mainline::Testnet::new(3).await.unwrap();
+    let node = || {
+        Dht::builder()
+            .bootstrap(&network.bootstrap)
+            .port(0)
+            .build()
+            .unwrap()
+    };
+    let key = SigningKey::from_bytes(&[45; 32]);
+    let target = format!("{}.{BLAKE3_DOMAIN}", z32::encode(&[42; 32]));
+    publish(&node(), &key, &target).await;
+    let (gateway, endpoint) = gateway_on(node()).await;
+    let (base, task) = serve(gateway);
+    let url = format!("{base}/{}", z32::encode(key.verifying_key().as_bytes()));
+    let response = client_builder()
+        .build()
+        .unwrap()
+        .post(url)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(response.headers()["allow"], "GET, HEAD");
+    task.abort();
+    endpoint.close().await;
+}
