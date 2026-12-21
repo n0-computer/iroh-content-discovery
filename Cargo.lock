@@ -706,7 +706,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 1.0.109",
+ "syn 3.0.6",
 ]
 
 [[package]]
@@ -1855,7 +1855,7 @@ dependencies = [
  "portable-atomic",
  "reqwest",
  "rustls",
- "rustls-platform-verifier 0.7.0",
+ "rustls-platform-verifier",
  "ryu",
  "serde",
  "tokio",
@@ -1878,7 +1878,7 @@ dependencies = [
 [[package]]
 name = "iroh-proxy-utils"
 version = "0.3.0"
-source = "git+https://github.com/n0-computer/iroh-proxy-utils?branch=refactor%2Fshare-code-paths#8732eb187e55776192db64822e6501f3ca74ee26"
+source = "git+https://github.com/n0-computer/iroh-proxy-utils?branch=refactor%2Fshare-code-paths#0ef4af2960d22efe628c4efb63a0575ea07ff778"
 dependencies = [
  "bytes",
  "derive_more",
@@ -1887,7 +1887,6 @@ dependencies = [
  "http-body-util",
  "httparse",
  "hyper",
- "hyper-rustls",
  "hyper-util",
  "iroh",
  "iroh-metrics",
@@ -1895,8 +1894,6 @@ dependencies = [
  "n0-error",
  "n0-future",
  "pin-project",
- "rustls",
- "rustls-platform-verifier 0.6.2",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2586,7 +2583,7 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
- "rustls-platform-verifier 0.7.0",
+ "rustls-platform-verifier",
  "slab",
  "thiserror 2.0.21",
  "tinyvec",
@@ -3203,7 +3200,7 @@ dependencies = [
  "pin-project-lite",
  "rustls",
  "rustls-pki-types",
- "rustls-platform-verifier 0.7.0",
+ "rustls-platform-verifier",
  "serde",
  "serde_json",
  "sync_wrapper",
@@ -3306,27 +3303,6 @@ checksum = "2f4925028c7eb5d1fcdaf196971378ed9d2c1c4efc7dc5d011256f76c99c0a96"
 dependencies = [
  "web-time",
  "zeroize",
-]
-
-[[package]]
-name = "rustls-platform-verifier"
-version = "0.6.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1d99feebc72bae7ab76ba994bb5e121b8d83d910ca40b36e0921f53becc41784"
-dependencies = [
- "core-foundation 0.10.1",
- "core-foundation-sys",
- "jni 0.21.1",
- "log",
- "once_cell",
- "rustls",
- "rustls-native-certs",
- "rustls-platform-verifier-android",
- "rustls-webpki",
- "security-framework",
- "security-framework-sys",
- "webpki-root-certs",
- "windows-sys 0.61.2",
 ]
 
 [[package]]
