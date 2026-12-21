@@ -8,7 +8,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use iroh::EndpointId;
-use iroh_link_proxy::{EndpointAuthority, rewrite_location, site_authority};
+use iroh_link_proxy::{EndpointAuthority, site_authority};
 use throttled_tracing::warn_every;
 use tracing::debug;
 
@@ -78,8 +78,6 @@ pub(crate) async fn forward(
         let public_origin = format!("https://{public_host}");
         rewrite_own_origin(&mut parts.headers, &own_origin, &public_origin);
     }
-    // Without `Host`, the proxy sends no `X-Forwarded-Host` naming this gateway.
-    parts.headers.remove(header::HOST);
     let (endpoint, authority) = (site.endpoint_id, &site.authority);
     debug!(%endpoint, %authority, target, "forwarding to a site over iroh");
     let response = gateway
@@ -103,15 +101,6 @@ pub(crate) async fn forward(
             }
         })?;
     let (mut parts, body) = response.into_parts();
-    let location = parts
-        .headers
-        .get(header::LOCATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|location| rewrite_location(authority, public_host, location))
-        .and_then(|location| HeaderValue::try_from(location).ok());
-    if let Some(location) = location {
-        parts.headers.insert(header::LOCATION, location);
-    }
     parts.extensions.insert(SiteResponse);
     Ok(Response::from_parts(parts, Body::new(body)))
 }

@@ -227,9 +227,10 @@ only on their key's subdomain, so `/pkarr/<key>/path` redirects (`307`) to
 `http://<key>.pkarr.localhost:<port>/path`.
 
 The site sees its public origin, `https://<key>.pkarr.net`, and never the
-gateway's address. It gets that origin in `X-Forwarded-Host` and
-`X-Forwarded-Proto`, and in an `Origin` or `Referer` on the subdomain, for its
-CSRF checks. Redirects to the site's own URLs become paths on the subdomain.
+gateway's address. It gets that origin in `X-Forwarded-Host`,
+`X-Forwarded-Proto` and `Forwarded`, and in an `Origin` or `Referer` on the
+subdomain, for its CSRF checks. The endpoint turns redirects to the site's own
+URLs into paths, so they stay on the subdomain.
 The gateway adds no CORS headers to site responses. A key the endpoint does not
 serve returns `403`, and an unreachable endpoint or origin `502` or `504`.
 
