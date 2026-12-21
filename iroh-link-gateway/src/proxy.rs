@@ -64,6 +64,15 @@ pub(crate) async fn forward(
     parts.uri = target
         .parse()
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid request target"))?;
+    if let Some(host) = parts
+        .headers
+        .get(header::HOST)
+        .and_then(|h| h.to_str().ok())
+    {
+        let gateway_origin = format!("http://{host}");
+        let public_origin = format!("https://{}", record.public_host());
+        rewrite_own_origin(&mut parts.headers, &gateway_origin, &public_origin);
+    }
     // The proxy moves `Host` to `X-Forwarded-Host`, so the origin sees the
     // site's public URL and not this gateway's address.
     let host = HeaderValue::try_from(record.public_host())
@@ -110,6 +119,29 @@ pub(crate) async fn forward(
         .extensions
         .insert(OriginCors::from_headers(&parts.headers));
     Ok(Response::from_parts(parts, Body::new(body)))
+}
+
+/// Rewrites an `Origin` or `Referer` on `gateway` to the same URL on `public`.
+///
+/// Sites check these against their public origin, as a CSRF defense.
+fn rewrite_own_origin(headers: &mut HeaderMap, gateway: &str, public: &str) {
+    for name in [header::ORIGIN, header::REFERER] {
+        let rewritten = headers
+            .get(&name)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| {
+                let rest = value
+                    .get(..gateway.len())
+                    .filter(|prefix| prefix.eq_ignore_ascii_case(gateway))
+                    .and(value.get(gateway.len()..))?;
+                let is_whole = rest.is_empty() || rest.starts_with(['/', '?', '#']);
+                is_whole.then(|| format!("{public}{rest}"))
+            })
+            .and_then(|value| HeaderValue::try_from(value).ok());
+        if let Some(rewritten) = rewritten {
+            headers.insert(name, rewritten);
+        }
+    }
 }
 
 /// Puts back the CORS headers of forwarded responses.
