@@ -68,6 +68,10 @@ async fn spawn_origin() -> SocketAddr {
             "/cors",
             get(|| async { (SITE_CORS, "cors") }).options(|| async { SITE_CORS }),
         )
+        .route(
+            "/bad-gateway",
+            get(|| async { (StatusCode::BAD_GATEWAY, "site failure") }),
+        )
         .fallback(any(
             |uri: Uri, headers: HeaderMap, body: String| async move {
                 let host = headers[header::HOST].to_str().unwrap().to_owned();
@@ -322,6 +326,67 @@ async fn run_endpoint_sites() {
             .unwrap();
         assert_eq!(response.text().await.unwrap(), format!("{site_url} -"));
     }
+
+    router.shutdown().await.unwrap();
+    endpoint.close().await;
+}
+
+#[tokio::test]
+async fn only_failures_of_the_endpoint_get_the_gateway_page() {
+    tokio::time::timeout(Duration::from_secs(60), run_endpoint_failures())
+        .await
+        .unwrap();
+}
+
+async fn run_endpoint_failures() {
+    let origin = spawn_origin().await;
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let upstream = Endpoint::builder(presets::Minimal)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let endpoint_id = upstream.id();
+    let authority = |addr: SocketAddr| Authority::new("127.0.0.1".to_owned(), addr.port());
+    let origins = Origins::default()
+        .with_endpoint_site(endpoint_id, None, authority(origin))
+        .with_endpoint_site(endpoint_id, Some("closed"), authority(closed));
+    let router = Router::builder(upstream.clone())
+        .accept(ALPN, UpstreamProxy::new(origins).unwrap())
+        .spawn();
+    let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
+    let (endpoint, listen_addr) = setup_gateway(&upstream, dht).await;
+
+    let id = endpoint_id.to_z32();
+    let get = async |site: &str, path: &str| {
+        let host = format!("{site}iroh-{id}.localhost");
+        client_builder()
+            .resolve(&host, listen_addr)
+            .build()
+            .unwrap()
+            .get(format!("http://{host}:{}{path}", listen_addr.port()))
+            .header(header::ACCEPT, "text/html")
+            .send()
+            .await
+            .unwrap()
+    };
+    for (site, status, error) in [
+        ("unknown.", StatusCode::FORBIDDEN, "http_request_denied"),
+        ("closed.", StatusCode::BAD_GATEWAY, "connection_refused"),
+    ] {
+        let response = get(site, "/").await;
+        assert_eq!(response.status(), status);
+        let page = response.text().await.unwrap();
+        assert!(page.contains(&format!("HTTP ERROR {}", status.as_u16())));
+        assert!(page.contains(&format!("did not serve the request: {error}")));
+    }
+    let response = get("", "/bad-gateway").await;
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(response.text().await.unwrap(), "site failure");
 
     router.shutdown().await.unwrap();
     endpoint.close().await;
