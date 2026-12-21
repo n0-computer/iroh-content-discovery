@@ -37,7 +37,7 @@ cargo run -p iroh-link-proxy --example publish -- 3000
 ```
 
 This serves `http://localhost:3000/` and publishes it on the public Mainline
-DHT until Ctrl-C. The origin can also be `host:port` or `http://host:port`.
+DHT until Ctrl-C. The origin can also be `host:port`.
 Open the printed `https://<key>.pkarr.net/` URL with the extension enabled, or
 the printed `pkarr.localhost` URL directly. Pass `--key-file <path>` to keep
 the same name across runs. The endpoint's key is derived from that file, so

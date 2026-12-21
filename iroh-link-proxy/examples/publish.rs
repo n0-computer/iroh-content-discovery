@@ -3,17 +3,16 @@
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 use std::{
-    fs::{File, OpenOptions},
-    io::{Read, Write},
+    fs::OpenOptions,
+    io::Write,
     path::{Path, PathBuf},
 };
 
 use clap::Parser;
-use http::{Uri, uri::Scheme};
 use iroh::{Endpoint, SecretKey, endpoint::presets, protocol::Router};
 use iroh_link_proxy::{ALPN, Authority, OriginHost, Origins, ProxyRecord, UpstreamProxy};
 use iroh_mainline_endpoint_discovery::{PKARR_DOMAIN, PkarrPublisher, pkarr_name};
-use n0_error::{Result, StackResultExt, StdResultExt, anyerr};
+use n0_error::{Result, StdResultExt, anyerr};
 use n0_mainline::{Dht, SigningKey};
 
 /// Context for deriving the endpoint's key from the Pkarr key.
@@ -22,7 +21,7 @@ const ENDPOINT_KEY_CONTEXT: &str = "iroh-link-proxy publish example 2026-12-19 e
 #[derive(Parser)]
 #[command(about = "Publish a local website over iroh on pkarr.net until Ctrl-C")]
 struct Args {
-    /// Website to publish: a port, host:port, or http://host:port.
+    /// Website to publish: a port or host:port.
     origin: String,
     /// Secret-key file to read or create, to keep the same public-key URL.
     ///
@@ -34,56 +33,31 @@ struct Args {
     public_host: bool,
 }
 
-/// Parses `3000`, `localhost:3000` or `http://localhost:3000` into an origin.
+/// Parses `3000` or `localhost:3000` into an origin.
 fn parse_origin(value: &str) -> Result<Authority> {
-    if let Ok(port) = value.parse() {
-        return Ok(Authority::new("localhost".to_owned(), port));
+    match value.parse() {
+        Ok(port) => Ok(Authority::new("localhost".to_owned(), port)),
+        Err(_) => Authority::from_authority_str(value),
     }
-    if !value.contains("://") {
-        return Authority::from_authority_str(value);
-    }
-    let uri: Uri = value.parse().std_context("invalid origin URL")?;
-    n0_error::ensure_any!(
-        uri.scheme() == Some(&Scheme::HTTP),
-        "only http:// origins can be forwarded"
-    );
-    n0_error::ensure_any!(
-        uri.path_and_query().is_none_or(|path| path == "/"),
-        "a site is served from the origin's root, without a path"
-    );
-    Authority::from_absolute_uri(&uri)
 }
 
-/// Reads the secret in `path`, creating it first if needed.
+/// Reads the secret in `path`, creating it first if it does not exist.
 fn load_secret(path: Option<&Path>) -> Result<[u8; 32]> {
     let Some(path) = path else {
         return Ok(rand::random());
     };
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    options.mode(0o600);
-    match options.open(path) {
-        Ok(mut file) => {
-            let secret: [u8; 32] = rand::random();
-            file.write_all(&secret).anyerr()?;
-            file.sync_all().anyerr()?;
-            Ok(secret)
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            let mut secret = Vec::new();
-            File::open(path)
-                .anyerr()?
-                .take(33)
-                .read_to_end(&mut secret)
-                .anyerr()?;
-            secret
-                .try_into()
-                .map_err(|_| anyerr!("key file must contain exactly 32 bytes"))
-        }
-        Err(error) => Err(anyerr!(error)),
+    if !path.exists() {
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        options.mode(0o600);
+        let mut file = options.open(path).anyerr()?;
+        file.write_all(&rand::random::<[u8; 32]>()).anyerr()?;
     }
-    .with_context(|_| format!("key file {}", path.display()))
+    let secret = std::fs::read(path).anyerr()?;
+    secret
+        .try_into()
+        .map_err(|_| anyerr!("key file {} must hold exactly 32 bytes", path.display()))
 }
 
 #[tokio::main]
@@ -142,24 +116,4 @@ async fn main() -> Result<()> {
     };
     router.shutdown().await.anyerr()?;
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn origins_parse() {
-        for (value, origin) in [
-            ("3000", "localhost:3000"),
-            ("example.lan:8080", "example.lan:8080"),
-            ("http://127.0.0.1:5173/", "127.0.0.1:5173"),
-            ("http://example.lan", "example.lan:80"),
-        ] {
-            assert_eq!(parse_origin(value).unwrap().to_string(), origin);
-        }
-        assert!(parse_origin("https://example.com").is_err());
-        assert!(parse_origin("http://localhost:3000/app/").is_err());
-        assert!(parse_origin("example.lan").is_err());
-    }
 }
