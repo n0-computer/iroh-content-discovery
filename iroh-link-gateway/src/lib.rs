@@ -225,15 +225,13 @@ impl Gateway {
     /// A key naming content serves it, and a key naming a site served over iroh
     /// forwards every request to the site's endpoint.
     ///
-    /// `/iroh/{endpoint}` and `/iroh/{site}.{endpoint}` forward to a site of
-    /// the endpoint the URL names, with no Pkarr lookup.
+    /// Requests to `http://{z32}.blake3.localhost/{path}` and
+    /// `http://{z32}.pkarr.localhost/{path}` are handled like the matching
+    /// path, giving each hash and key its own browser origin. Responses to the
+    /// paths themselves are sandboxed, since they all share one origin.
     ///
-    /// Requests to `http://{z32}.blake3.localhost/{path}`,
-    /// `http://{z32}.pkarr.localhost/{path}` and
-    /// `http://[{site}.]iroh-{z32}.localhost/{path}` are handled like the
-    /// matching path, giving each hash and key its own browser origin.
-    /// Responses to the paths themselves are sandboxed, since they all share
-    /// one origin.
+    /// `http://[{site}.]iroh-{z32}.localhost/{path}` forwards to a site of the
+    /// endpoint the host names, with no Pkarr lookup. It has no path form.
     pub fn router(&self) -> Router {
         let routes = Router::new()
             .route("/pkarr/{key}", any(pkarr_redirect::redirect))

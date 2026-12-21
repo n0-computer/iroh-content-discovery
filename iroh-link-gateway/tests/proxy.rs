@@ -232,18 +232,16 @@ async fn run_endpoint_sites() {
 
     let id = upstream.id().to_z32();
     let port = listen_addr.port();
-    let response = client_builder()
-        .build()
-        .unwrap()
-        .get(format!("http://{listen_addr}/iroh/blog.{id}/a?b=1"))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
-    assert_eq!(
-        response.headers()[header::LOCATION],
-        format!("http://blog.iroh-{id}.localhost:{port}/a?b=1")
-    );
+    for path in [format!("/iroh/{id}/a"), format!("/iroh/blog.{id}/a?b=1")] {
+        let response = client_builder()
+            .build()
+            .unwrap()
+            .post(format!("http://{listen_addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
     for (host, origin) in [
         (format!("iroh-{id}.localhost"), apex),
         (format!("blog.iroh-{id}.localhost"), blog),

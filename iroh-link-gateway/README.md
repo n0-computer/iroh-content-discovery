@@ -238,8 +238,8 @@ An endpoint can also be opened by its id, with no Pkarr record or lookup, at
 `http://[<site>.]iroh-<endpoint id>.localhost:<port>/`, with the endpoint id in
 z-base-32. Each endpoint is then its own site for cookies. The endpoint
 receives `[<site>.]<endpoint id>` as the authority, and the request carries no
-`X-Forwarded-Host`. `/iroh/[<site>.]<endpoint id>/path` redirects to that
-subdomain.
+`X-Forwarded-Host`. These sites have no path form, so `/iroh/...` returns
+`404`.
 
 Forwarding is the `proxy` feature, on by default. A gateway built without it
 skips proxy records and follows the `HTTPS` record, as older gateways do.

@@ -13,7 +13,7 @@ use throttled_tracing::warn_every;
 use tracing::debug;
 
 use crate::{
-    Gateway, HttpError, IROH_PREFIX, Subdomain, error_page::RETRY_SOON, mainline::WARN_INTERVAL,
+    Gateway, HttpError, PKARR_SUFFIX, Subdomain, error_page::RETRY_SOON, mainline::WARN_INTERVAL,
 };
 
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
@@ -22,7 +22,7 @@ const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SiteResponse;
 
-/// Serves `/iroh/[<site>.]<endpoint id>/<path>`, a site at the endpoint the URL names.
+/// Serves `[<site>.]iroh-<endpoint id>.localhost`, a site at the endpoint the host names.
 ///
 /// No Pkarr record is involved. The endpoint receives `[<site>.]<endpoint id>`
 /// as the authority, as it would a Pkarr key.
@@ -32,16 +32,20 @@ pub(crate) async fn endpoint_site(
     subdomain: Option<Extension<Subdomain>>,
     request: Request,
 ) -> Result<Response, HttpError> {
+    // The route only serves the subdomain rewrite. A site needs an origin of
+    // its own, so `/iroh/...` on the bare host is an unknown path.
+    if subdomain.is_none() {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    }
     let rest = uri.path().strip_prefix("/iroh/").unwrap_or_default();
     let (name, path) = rest.split_once('/').unwrap_or((rest, ""));
     let target = match uri.query() {
         Some(query) => format!("/{path}?{query}"),
         None => format!("/{path}"),
     };
-    let name = name.to_ascii_lowercase();
     let (site, endpoint) = match name.rsplit_once('.') {
         Some((site, endpoint)) => (Some(site), endpoint),
-        None => (None, name.as_str()),
+        None => (None, name),
     };
     let is_label = |site: &str| site.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
     if site.is_some_and(|site| site.is_empty() || !is_label(site)) {
@@ -49,44 +53,22 @@ pub(crate) async fn endpoint_site(
     }
     let endpoint = EndpointId::from_z32(endpoint)
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid z-base-32 endpoint id"))?;
-    match subdomain {
-        Some(_) => {
-            let authority = site_authority(endpoint.as_bytes(), site);
-            let destination = EndpointAuthority::new(endpoint, authority);
-            forward(&gateway, &destination, None, &target, request).await
-        }
-        None => {
-            let label = match site {
-                Some(site) => format!("{site}.{IROH_PREFIX}{}", endpoint.to_z32()),
-                None => format!("{IROH_PREFIX}{}", endpoint.to_z32()),
-            };
-            let headers = request.headers();
-            Ok(redirect_to_subdomain(
-                &label,
-                ".localhost",
-                &target,
-                headers,
-            ))
-        }
-    }
+    let authority = site_authority(endpoint.as_bytes(), site);
+    let destination = EndpointAuthority::new(endpoint, authority);
+    forward(&gateway, &destination, None, &target, request).await
 }
 
 /// Redirects a request for a site by path to the site's subdomain.
 ///
 /// A site needs an origin of its own, for its storage and its absolute links.
-pub(crate) fn redirect_to_subdomain(
-    encoded: &str,
-    suffix: &str,
-    target: &str,
-    headers: &HeaderMap,
-) -> Response {
+pub(crate) fn redirect_to_subdomain(encoded: &str, target: &str, headers: &HeaderMap) -> Response {
     let port = headers
         .get(header::HOST)
         .and_then(|host| host.to_str().ok()?.rsplit_once(':'))
         .and_then(|(_, port)| port.parse::<u16>().ok())
         .map_or(String::new(), |port| format!(":{port}"));
     let label = encoded.to_ascii_lowercase();
-    let location = format!("http://{label}{suffix}{port}{target}");
+    let location = format!("http://{label}{PKARR_SUFFIX}{port}{target}");
     let response = (
         StatusCode::TEMPORARY_REDIRECT,
         [

@@ -178,7 +178,6 @@ pub(crate) async fn redirect(
             }
             None => Ok(crate::proxy::redirect_to_subdomain(
                 encoded,
-                crate::PKARR_SUFFIX,
                 &target,
                 request.headers(),
             )),
