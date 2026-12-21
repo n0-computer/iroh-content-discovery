@@ -1832,7 +1832,6 @@ dependencies = [
  "clap",
  "derive_more",
  "http",
- "http-body",
  "http-body-util",
  "hyper",
  "hyper-util",
