@@ -8,15 +8,11 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use iroh::EndpointId;
-use iroh_link_proxy::{EndpointAuthority, site_authority};
+use iroh_link_proxy::{EndpointAuthority, UPSTREAM_PROXY_NAME, site_authority};
 use throttled_tracing::warn_every;
 use tracing::debug;
 
 use crate::{Gateway, HttpError, Subdomain, mainline::WARN_INTERVAL};
-
-/// Names the upstream proxy in `Proxy-Status`.
-// iroh-proxy-utils exports this as `upstream::PROXY_NAME` only with its upstream feature.
-const UPSTREAM_PROXY: &str = "iroh-proxy-upstream";
 
 /// Marks a response as a site's own, so the gateway leaves its CORS to the site.
 #[derive(Debug, Clone, Copy)]
@@ -120,7 +116,7 @@ fn upstream_error(headers: &HeaderMap) -> Option<&str> {
         .flat_map(|value| value.split(','))
         .find_map(|entry| {
             let mut params = entry.split(';').map(str::trim);
-            if params.next()? != UPSTREAM_PROXY {
+            if params.next()? != UPSTREAM_PROXY_NAME {
                 return None;
             }
             params.find_map(|param| param.strip_prefix("error="))
