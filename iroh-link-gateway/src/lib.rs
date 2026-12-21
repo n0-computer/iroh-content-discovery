@@ -82,6 +82,9 @@ const PROVIDER_RETRY: Duration = Duration::from_secs(10);
 /// Pause before the second provider lookup. It doubles before each later one.
 const PROVIDER_BACKOFF: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an idle connection to a site's endpoint stays open for the next page load.
+#[cfg(feature = "proxy")]
+const SITE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SNIFF_BYTES: u64 = 8192;
 /// Maximum HashSeq size: one metadata hash and at most 32,767 file hashes.
 const MAX_COLLECTION_ROOT_BYTES: u64 = 1024 * 1024;
@@ -184,7 +187,13 @@ impl Gateway {
     pub fn new(endpoint: Endpoint, resolver: Resolver) -> Self {
         Self(Arc::new(Inner {
             #[cfg(feature = "proxy")]
-            proxy: iroh_link_proxy::DownstreamProxy::new(endpoint.clone(), Default::default()),
+            proxy: iroh_link_proxy::DownstreamProxy::new(
+                endpoint.clone(),
+                iroh_link_proxy::PoolOpts {
+                    idle_timeout: SITE_IDLE_TIMEOUT,
+                    ..Default::default()
+                },
+            ),
             endpoint,
             resolver,
             classifier: MimeClassifier::new(),
