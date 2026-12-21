@@ -21,13 +21,14 @@ _http._tcp  SVCB  1 <endpoint>. alpn=iroh-http-proxy/1 mandatory=alpn
 The gateway sends each request to the endpoint as `http://<key>/<path>`, with
 `X-Forwarded-Host: <key>.pkarr.net` and `X-Forwarded-Proto: https`. The
 endpoint keeps a private map from keys to local origins, so one endpoint can
-serve many sites, and refuses any key it does not know with `403`. A site is
-always served from the origin's root.
+serve many sites, and refuses CONNECT tunnels and any key it does not know with
+`403`. A site is always served from the origin's root.
 
 `ProxyRecord::to_packet` builds the packet and `ProxyRecord::from_packet` reads
 it. The record can sit beside an `HTTPS` record, and gateways that forward
 sites use the SVCB record first. Older gateways skip it, since it marks `alpn`
-as mandatory.
+as mandatory. A record making any other key mandatory is skipped, as RFC 9460
+requires.
 
 ## Publishing a site
 
