@@ -4,7 +4,6 @@ use axum::{
     body::Body,
     extract::Request,
     http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
-    middleware::Next,
     response::{IntoResponse, Response},
 };
 use iroh_link_proxy::ProxyRecord;
@@ -15,22 +14,9 @@ use crate::{Gateway, HttpError, PKARR_SUFFIX, error_page::RETRY_SOON, mainline::
 
 const X_FORWARDED_PROTO: HeaderName = HeaderName::from_static("x-forwarded-proto");
 
-/// CORS headers of a forwarded response, as the origin sent them.
-///
-/// The gateway's CORS layer overrides them, see [`restore_origin_cors`].
-#[derive(Debug, Clone)]
-pub(crate) struct OriginCors(HeaderMap);
-
-impl OriginCors {
-    fn from_headers(headers: &HeaderMap) -> Self {
-        let cors = headers
-            .iter()
-            .filter(|(name, _)| is_cors(name))
-            .map(|(name, value)| (name.clone(), value.clone()))
-            .collect();
-        Self(cors)
-    }
-}
+/// Marks a response as a site's own, so the gateway leaves its CORS to the site.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct SiteResponse;
 
 /// Redirects a request for a site by path to the site's subdomain.
 ///
@@ -106,35 +92,6 @@ pub(crate) async fn forward(
     if let Some(location) = location {
         parts.headers.insert(header::LOCATION, location);
     }
-    parts
-        .extensions
-        .insert(OriginCors::from_headers(&parts.headers));
+    parts.extensions.insert(SiteResponse);
     Ok(Response::from_parts(parts, Body::new(body)))
-}
-
-/// Puts back the CORS headers of forwarded responses.
-///
-/// The gateway's CORS layer allows every origin to read content. A site
-/// decides that for itself.
-pub(crate) async fn restore_origin_cors(request: Request, next: Next) -> Response {
-    let mut response = next.run(request).await;
-    if let Some(OriginCors(cors)) = response.extensions_mut().remove::<OriginCors>() {
-        let headers = response.headers_mut();
-        let added: Vec<HeaderName> = headers
-            .keys()
-            .filter(|name| is_cors(name))
-            .cloned()
-            .collect();
-        for name in added {
-            headers.remove(name);
-        }
-        for (name, value) in &cors {
-            headers.append(name, value.clone());
-        }
-    }
-    response
-}
-
-fn is_cors(name: &HeaderName) -> bool {
-    name.as_str().starts_with("access-control-") || name == header::VARY
 }

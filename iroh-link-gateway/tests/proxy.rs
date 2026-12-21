@@ -7,7 +7,7 @@ use std::{
 
 use axum::{
     Router as HttpRouter,
-    http::{HeaderMap, Uri, header},
+    http::{HeaderMap, HeaderName, Uri, header},
     response::IntoResponse,
     routing::{any, get},
 };
@@ -16,7 +16,12 @@ use iroh_link_gateway::Gateway;
 use iroh_link_proxy::{ALPN, Authority, Origins, ProxyRecord, UpstreamProxy};
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, UdpClient};
 use n0_mainline::{Dht, MutableItem, SigningKey};
-use reqwest::{Client, StatusCode};
+use reqwest::{Client, Method, StatusCode};
+
+const SITE_CORS: [(HeaderName, &str); 2] = [
+    (header::ACCESS_CONTROL_ALLOW_METHODS, "PUT"),
+    (header::ACCESS_CONTROL_ALLOW_ORIGIN, "https://example.com"),
+];
 
 fn client_builder() -> reqwest::ClientBuilder {
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -39,12 +44,7 @@ async fn spawn_origin() -> SocketAddr {
         )
         .route(
             "/cors",
-            get(|| async {
-                (
-                    [(header::ACCESS_CONTROL_ALLOW_ORIGIN, "https://example.com")],
-                    "cors",
-                )
-            }),
+            get(|| async { (SITE_CORS, "cors") }).options(|| async { SITE_CORS }),
         )
         .fallback(any(
             |uri: Uri, headers: HeaderMap, body: String| async move {
@@ -159,18 +159,26 @@ async fn run() {
     assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(response.headers()[header::LOCATION], "/app/landed");
 
-    let response = client
-        .get(format!("{site_url}/cors"))
-        .header(header::ORIGIN, "https://other.example")
-        .send()
-        .await
-        .unwrap();
-    let allowed: Vec<_> = response
-        .headers()
-        .get_all(header::ACCESS_CONTROL_ALLOW_ORIGIN)
-        .iter()
-        .collect();
-    assert_eq!(allowed, ["https://example.com"]);
+    for method in [Method::GET, Method::OPTIONS] {
+        let response = client
+            .request(method, format!("{site_url}/cors"))
+            .header(header::ORIGIN, "https://other.example")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PUT")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut cors: Vec<_> = response
+            .headers()
+            .iter()
+            .filter(|(name, _)| {
+                name.as_str().starts_with("access-control-") || *name == header::VARY
+            })
+            .map(|(name, value)| (name.clone(), value.to_str().unwrap()))
+            .collect();
+        cors.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        assert_eq!(cors, SITE_CORS);
+    }
 
     let response = client.get(format!("{site_url}/")).send().await.unwrap();
     assert_eq!(response.text().await.unwrap(), format!("{public} / "));

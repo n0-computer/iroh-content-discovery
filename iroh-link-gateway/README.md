@@ -230,10 +230,9 @@ their key's subdomain, so `/pkarr/<key>/path` redirects (`307`) to
 The gateway sends `X-Forwarded-Host: <key>.pkarr.net` and
 `X-Forwarded-Proto: https`, the site's public URL, and keeps its own address
 to itself. Redirects to `http://<key>/` URLs are rewritten to paths on the
-key's subdomain. Responses keep the origin's CORS headers in place of the
-gateway's, but preflight requests are still answered
-by the gateway. A key the endpoint does not serve returns `403`, and an
-unreachable endpoint or origin `502` or `504`.
+key's subdomain. Preflight requests reach the site, and the gateway adds no
+CORS headers to its responses. A key the endpoint does not serve returns
+`403`, and an unreachable endpoint or origin `502` or `504`.
 
 Forwarding is the `proxy` feature, on by default. A gateway built without it
 skips proxy records and follows the `HTTPS` record, as older gateways do.

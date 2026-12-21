@@ -7,6 +7,8 @@
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap},
+    convert::Infallible,
+    future::ready,
     net::SocketAddr,
     num::NonZeroUsize,
     ops::Range,
@@ -22,7 +24,7 @@ use axum::{
     body::Body,
     extract::{Path, RawQuery, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
-    middleware::{Next, from_fn, map_request},
+    middleware::{Next, from_fn, from_fn_with_state, map_request},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
@@ -47,6 +49,7 @@ use n0_future::{BufferedStreamExt, StreamExt, stream};
 use n0_mainline::{ActorShutdown, Node};
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
 use throttled_tracing::warn_every;
+use tower::{Layer, ServiceExt, service_fn};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{Instrument, debug, debug_span, warn};
 
@@ -237,7 +240,7 @@ impl Gateway {
             .with_state(self.clone());
         // The rewrite has to happen before routing, so it wraps the routes as
         // the fallback of an otherwise empty router.
-        let router = Router::new()
+        Router::new()
             .fallback_service(routes)
             // Inside the rewrite, so it sees which requests came by subdomain.
             .layer(from_fn(sandbox_path_routes))
@@ -245,7 +248,7 @@ impl Gateway {
             // reload script.
             .layer(from_fn(error_page::render_failures))
             .layer(map_request(rewrite_subdomain))
-            .layer(
+            .layer(from_fn_with_state(
                 CorsLayer::new()
                     .allow_origin(Any)
                     .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
@@ -256,11 +259,9 @@ impl Gateway {
                         header::CONTENT_LENGTH,
                         header::ETAG,
                     ]),
-            );
-        // Outside the CORS layer, so a site's own CORS headers win.
-        #[cfg(feature = "proxy")]
-        let router = router.layer(from_fn(proxy::restore_origin_cors));
-        router.layer(axum::middleware::from_fn(log_request))
+                allow_any_origin,
+            ))
+            .layer(axum::middleware::from_fn(log_request))
     }
 
     /// Serves plaintext HTTP on a loopback socket until `shutdown` resolves.
@@ -576,6 +577,27 @@ async fn log_request(request: axum::extract::Request, next: axum::middleware::Ne
         debug!(status = %response.status(), elapsed_ms = started.elapsed().as_millis(), "response headers ready");
         response
     }.instrument(span).await
+}
+
+/// Lets any origin read content, and leaves the CORS of forwarded sites to the sites.
+///
+/// Preflights reach the routes too, since a Pkarr name names a site or content
+/// only once it is resolved.
+async fn allow_any_origin(State(cors): State<CorsLayer>, request: Request, next: Next) -> Response {
+    let mut copy = Request::new(Body::empty());
+    *copy.method_mut() = request.method().clone();
+    *copy.headers_mut() = request.headers().clone();
+    let response = next.run(request).await;
+    #[cfg(feature = "proxy")]
+    if response.extensions().get::<proxy::SiteResponse>().is_some() {
+        return response;
+    }
+    // The CORS layer calls the service at most once.
+    let mut response = Some(response);
+    let respond =
+        service_fn(move |_| ready(Ok::<_, Infallible>(response.take().unwrap_or_default())));
+    let Ok(response) = cors.layer(respond).oneshot(copy).await;
+    response
 }
 
 /// Rejects HTTP listeners that are not bound to a loopback address.
