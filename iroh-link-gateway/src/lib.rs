@@ -59,8 +59,10 @@ mod pkarr_redirect;
 mod provider_cache;
 mod providers;
 mod ranges;
-use host::Subdomain;
-pub use iroh_mainline_endpoint_discovery::{AppName, InvalidAppName, InvalidPkarrName, PkarrName};
+use host::OwnOrigin;
+pub use iroh_mainline_endpoint_discovery::{
+    InvalidPkarrName, InvalidSubdomain, PkarrName, Subdomain,
+};
 pub use providers::filter_verified_providers;
 use ranges::Selection;
 
@@ -206,14 +208,14 @@ impl Gateway {
     /// requests without the query, like a page's subresources, use them too.
     ///
     /// `/pkarr/{key}` resolves a signed HTTPS target and temporarily redirects.
-    /// `/pkarr/{app}-{key}` does the same for an app of the key.
+    /// `/pkarr/{subdomain}-{key}` does the same for a subdomain of the key.
     ///
     /// Requests to `http://blake3-{z32}.localhost/{path}`,
     /// `http://pkarr-{z32}.localhost/{path}` and
-    /// `http://{app}.pkarr-{z32}.localhost/{path}` are handled like the
+    /// `http://{subdomain}.pkarr-{z32}.localhost/{path}` are handled like the
     /// matching path, giving each hash and key its own browser site. The
     /// dotted hosts `{z32}.blake3.localhost`, `{z32}.pkarr.localhost` and
-    /// `{app}-{z32}.pkarr.localhost`, and these hosts with a trailing
+    /// `{subdomain}-{z32}.pkarr.localhost`, and these hosts with a trailing
     /// dot, answer GET and HEAD with a 301 to the prefixed host. Other methods
     /// get 405. Browser page loads of the paths sent to `localhost`,
     /// `localhost.`, `127.0.0.1` or `[::1]` get a 307 to the prefixed host.
@@ -232,7 +234,8 @@ impl Gateway {
         // the fallback of an otherwise empty router.
         Router::new()
             .fallback_service(routes)
-            // Inside the rewrite, so it sees which requests came by subdomain.
+            // Inside the rewrite, so it sees which requests came on their own
+            // origin.
             .layer(from_fn(sandbox_path_routes))
             // Error pages sit outside the sandbox, since it would stop their
             // reload script.
@@ -820,24 +823,24 @@ enum ErrorKind {
     Unavailable,
 }
 
-/// Policy for responses to requests that did not come by subdomain.
+/// Policy for responses to requests off their own origin.
 ///
 /// Downloads stay allowed so listings' `?download` links keep working.
 const PATH_SANDBOX: HeaderValue = HeaderValue::from_static("sandbox allow-downloads");
 
-/// Sandboxes responses to requests that did not come by subdomain, and drops cookies.
+/// Sandboxes responses to requests off their own origin, and drops cookies.
 ///
 /// The `/blake3` and `/pkarr` paths serve every hash and key from one origin,
 /// where pages would share storage and could script each other. The paths
 /// stay for downloads and tools like wget, which cannot resolve subdomains of
 /// `localhost` everywhere; pages that need scripts get their own origin.
 async fn sandbox_path_routes(mut request: Request, next: Next) -> Response {
-    let subdomain = request.extensions().get::<Subdomain>().is_some();
-    if !subdomain {
+    let is_own_origin = request.extensions().get::<OwnOrigin>().is_some();
+    if !is_own_origin {
         request.headers_mut().remove(header::COOKIE);
     }
     let mut response = next.run(request).await;
-    if !subdomain {
+    if !is_own_origin {
         let headers = response.headers_mut();
         headers.insert(header::CONTENT_SECURITY_POLICY, PATH_SANDBOX);
         headers.remove(header::SET_COOKIE);
@@ -923,14 +926,14 @@ impl Caching {
 /// The collection a listing belongs to, and the path its links start with.
 struct Root {
     encoded: String,
-    /// `/blake3/{z32}`, or empty when the hash is the request's subdomain.
+    /// `/blake3/{z32}`, or empty on the hash's own origin.
     base: String,
     caching: Caching,
 }
 
 impl Root {
-    fn new(encoded: String, subdomain: Option<Extension<Subdomain>>) -> Self {
-        let base = match subdomain {
+    fn new(encoded: String, own_origin: Option<Extension<OwnOrigin>>) -> Self {
+        let base = match own_origin {
             Some(_) => String::new(),
             None => format!("/blake3/{encoded}"),
         };
@@ -978,14 +981,15 @@ async fn blob(
     State(gateway): State<Gateway>,
     Path(encoded): Path<String>,
     RawQuery(query): RawQuery,
-    subdomain: Option<Extension<Subdomain>>,
+    own_origin: Option<Extension<OwnOrigin>>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     let hash = parse_path_hash(&encoded)?;
-    // A subdomain's root is `/`, which the rewrite routes here without a slash.
-    let slash = subdomain.is_some();
-    let root = Root::new(encoded, subdomain);
+    // The rewrite routes the root `/` of the hash's own origin here without
+    // a slash.
+    let slash = own_origin.is_some();
+    let root = Root::new(encoded, own_origin);
     serve_root(&gateway, root, hash, slash, query, method, headers).await
 }
 
@@ -1052,7 +1056,7 @@ async fn collection_root(
     state: State<Gateway>,
     Path(encoded): Path<String>,
     query: RawQuery,
-    subdomain: Option<Extension<Subdomain>>,
+    own_origin: Option<Extension<OwnOrigin>>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
@@ -1060,7 +1064,7 @@ async fn collection_root(
         state,
         Path((encoded, String::new())),
         query,
-        subdomain,
+        own_origin,
         method,
         headers,
     )
@@ -1071,12 +1075,12 @@ async fn collection_path(
     State(gateway): State<Gateway>,
     Path((encoded, path)): Path<(String, String)>,
     RawQuery(query): RawQuery,
-    subdomain: Option<Extension<Subdomain>>,
+    own_origin: Option<Extension<OwnOrigin>>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
     let hash = parse_path_hash(&encoded)?;
-    let root = Root::new(encoded, subdomain);
+    let root = Root::new(encoded, own_origin);
     serve_path(gateway, root, hash, path, query, method, headers).await
 }
 

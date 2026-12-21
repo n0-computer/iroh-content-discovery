@@ -119,10 +119,10 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
 
 /// Renders the Pkarr page for `name`, linking to its content target's debug page.
 ///
-/// It shows the whole packet of the key, with the records of its apps.
+/// It shows the whole packet of the key, with the records of its subdomains.
 ///
-/// `host` is the request's `Host` header when it came in on a Pkarr
-/// subdomain, used to link to the content's debug page on the same port.
+/// `host` is the request's `Host` header when it came on the name's own
+/// origin, used to link to the content's debug page on the same port.
 pub(crate) async fn pkarr(gateway: &Gateway, name: &PkarrName, host: Option<&str>) -> Response {
     let gateway = gateway.clone();
     let key = *name.key.as_bytes();
@@ -175,7 +175,7 @@ struct PkarrPage<'a> {
     key: &'a [u8; 32],
     /// The name of the record the page's name selects.
     record: &'a str,
-    /// The request's `Host` header when it came in on a Pkarr subdomain.
+    /// The request's `Host` header when it came on the name's own origin.
     host: Option<&'a str>,
     items: &'a [n0_mainline::MutableItem],
 }
@@ -241,8 +241,8 @@ impl PkarrPage<'_> {
         }
         if let Some(hash) = content {
             let hash = z32::encode(hash.as_bytes());
-            // A subdomain request links to the content's own origin on the same
-            // port; a path request stays on this origin.
+            // A request on the name's own origin links to the content's own
+            // origin on the same port, and a path request stays on this origin.
             let port = host.and_then(host::port);
             let link = match host.and_then(|_| host::origin(Kind::Blake3, &hash, port)) {
                 Some(origin) => format!("{origin}/?debug"),

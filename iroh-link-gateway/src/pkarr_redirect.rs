@@ -21,7 +21,7 @@ use simple_dns::{
 use percent_encoding::percent_decode_str;
 
 use crate::{
-    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, PkarrName, Root, Subdomain,
+    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, OwnOrigin, PkarrName, Root,
     error_page::RETRY_SOON,
     mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
     parse_hash, serve_path, serve_root,
@@ -96,7 +96,7 @@ impl Cache {
 pub(crate) async fn redirect(
     State(gateway): State<Gateway>,
     OriginalUri(uri): OriginalUri,
-    subdomain: Option<Extension<Subdomain>>,
+    own_origin: Option<Extension<OwnOrigin>>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
@@ -113,7 +113,7 @@ pub(crate) async fn redirect(
     let name = parse_name(encoded)?;
     let key = *name.key.as_bytes();
     if crate::has_flag(uri.query(), "debug") {
-        let host = subdomain
+        let host = own_origin
             .as_ref()
             .and_then(|_| headers.get(header::HOST)?.to_str().ok());
         return Ok(crate::debug_page::pkarr(&gateway, &name, host).await);
@@ -178,7 +178,7 @@ pub(crate) async fn redirect(
     // to the browser, so the key stays in the address bar and the bytes stay
     // verified.
     if let Some(hash) = content_hash(&authority) {
-        let base = match subdomain {
+        let base = match own_origin {
             Some(_) => String::new(),
             None => format!("/pkarr/{encoded}"),
         };
@@ -190,8 +190,9 @@ pub(crate) async fn redirect(
             .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "path is not valid UTF-8"))?
             .into_owned();
         return if path.is_empty() {
-            // `/pkarr/{key}` has no slash; a subdomain's root is always `/`.
-            let slash = subdomain.is_some() || rest.contains('/');
+            // `/pkarr/{key}` has no slash, and the root of the name's own
+            // origin is always `/`.
+            let slash = own_origin.is_some() || rest.contains('/');
             serve_root(&gateway, root, hash, slash, query, method, headers).await
         } else {
             serve_path(gateway, root, hash, path, query, method, headers).await
@@ -223,7 +224,7 @@ fn parse_name(encoded: &str) -> Result<PkarrName, HttpError> {
     encoded.parse().map_err(|_| {
         HttpError::new(
             StatusCode::BAD_REQUEST,
-            "invalid Pkarr name: expected a z-base-32 key, or <app>-<key>",
+            "invalid Pkarr name: expected a z-base-32 key, or <subdomain>-<key>",
         )
     })
 }
@@ -349,7 +350,8 @@ fn is_well_formed(item: &MutableItem, key: &[u8; 32]) -> bool {
 
 /// Returns the target with the lowest priority of the `HTTPS` records named `name`.
 ///
-/// `name` is the key, or `<app>.<key>` for an app, see [`PkarrName::record_name`].
+/// `name` is the key, or `<subdomain>.<key>` for a subdomain, see
+/// [`PkarrName::record_name`].
 pub(crate) fn target(packet: &Packet<'_>, name: &str) -> Option<String> {
     packet
         .answers
@@ -561,14 +563,14 @@ mod tests {
 
         let apex = PkarrName {
             key: iroh::SecretKey::from_bytes(&[7; 32]).public(),
-            app: None,
+            subdomain: None,
         };
-        let app = PkarrName {
-            app: Some("app".parse().unwrap()),
+        let chat = PkarrName {
+            subdomain: Some("chat".parse().unwrap()),
             ..apex
         };
         let key = z32::encode(apex.key.as_bytes());
-        let app_record = app.record_name();
+        let chat_record = chat.record_name();
         let mut preferred = SVCB::new(1, "example.com".try_into().unwrap());
         preferred.set_port(8443);
         let mut packet = Packet::new_reply(0);
@@ -579,8 +581,8 @@ mod tests {
             ),
             (key.as_str(), preferred),
             (
-                app_record.as_str(),
-                SVCB::new(0, "app.example".try_into().unwrap()),
+                chat_record.as_str(),
+                SVCB::new(0, "chat.example".try_into().unwrap()),
             ),
             (
                 "unrelated",
@@ -597,12 +599,15 @@ mod tests {
         let bytes = packet.build_bytes_vec_compressed().unwrap();
         let packet = Packet::parse(&bytes).unwrap();
         assert_eq!(target(&packet, &key).as_deref(), Some("example.com:8443"));
-        assert_eq!(target(&packet, &app_record).as_deref(), Some("app.example"));
+        assert_eq!(
+            target(&packet, &chat_record).as_deref(),
+            Some("chat.example")
+        );
         assert!(target(&packet, &z32::encode(&[8; 32])).is_none());
         assert_eq!(parse_name(&key).unwrap(), apex);
-        assert_eq!(parse_name(&format!("app-{key}")).unwrap(), app);
+        assert_eq!(parse_name(&format!("chat-{key}")).unwrap(), chat);
         assert!(parse_name("invalid").is_err());
-        assert!(parse_name(&format!("app.{key}")).is_err());
+        assert!(parse_name(&format!("chat.{key}")).is_err());
         let noncanonical = format!("{}b", "y".repeat(51));
         assert!(parse_name(&noncanonical).is_err());
         for name in [

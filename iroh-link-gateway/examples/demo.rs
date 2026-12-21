@@ -131,7 +131,7 @@ async fn main() -> Result<()> {
     let key = SigningKey::from_bytes(&rand::random());
     let target = format!("{encoded}.{BLAKE3_DOMAIN}");
     let pkarr = PkarrPublisher::new(provider_dht.clone());
-    pkarr.set_blake3(&key, hash.as_bytes())?;
+    pkarr.set_blake3(&key, None, hash.as_bytes())?;
     let public_key = pkarr_name(&key.verifying_key().to_bytes());
     let client = if args.local_testnet {
         Endpoint::builder(presets::Minimal)

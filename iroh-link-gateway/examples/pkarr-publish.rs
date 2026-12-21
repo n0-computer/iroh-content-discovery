@@ -13,9 +13,9 @@
 //! - Any other hostname, such as `example.com`, makes the gateway redirect
 //!   the browser to `https://example.com/`.
 //!
-//! With `--app chat=<target>`, the packet also holds a record for the app
-//! `chat` of the key, linked as `https://chat-<key>.pkarr.net/`. Each app
-//! has an origin of its own, and `--app` can repeat.
+//! With `--subdomain chat=<target>`, the packet also holds a record for the
+//! subdomain `chat` of the key, linked as `https://chat-<key>.pkarr.net/`.
+//! Each subdomain has an origin of its own, and `--subdomain` can repeat.
 //!
 //! Run it next to a gateway, and for a content target next to a provider of
 //! the content, then open one of the printed links:
@@ -23,7 +23,7 @@
 //! ```sh
 //! cargo run -p iroh-link-gateway --example pkarr-publish -- example.com
 //! cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --key-file /tmp/pkarr-test.key
-//! cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --app chat=<hash>.blake3.net
+//! cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --subdomain chat=<hash>.blake3.net
 //! ```
 
 use std::{
@@ -34,7 +34,7 @@ use std::{
 
 use clap::Parser;
 use iroh_mainline_endpoint_discovery::{
-    AppName, InvalidAppName, PKARR_DOMAIN, PkarrName, PkarrPublisher, pkarr_name,
+    InvalidSubdomain, PKARR_DOMAIN, PkarrName, PkarrPublisher, Subdomain, pkarr_name,
 };
 use n0_error::{Result, StackResultExt, StdResultExt, anyerr};
 use n0_mainline::{Dht, SigningKey};
@@ -55,21 +55,23 @@ struct Args {
     /// Without this option, a temporary identity is generated for this run.
     #[arg(long)]
     key_file: Option<PathBuf>,
-    /// Also publish an app of the key, as `<app>=<target>`, at `<app>-<key>.pkarr.net`.
+    /// Also publish a subdomain of the key, as `<subdomain>=<target>`.
     ///
-    /// An app name is 1 to 10 lowercase letters and digits, in groups joined
-    /// by single hyphens.
-    #[arg(long = "app", value_parser = parse_app)]
-    apps: Vec<(AppName, String)>,
+    /// Its link is `https://<subdomain>-<key>.pkarr.net/`. A subdomain is 1
+    /// to 10 lowercase letters and digits, in groups joined by single hyphens.
+    #[arg(long = "subdomain", value_parser = parse_subdomain)]
+    subdomains: Vec<(Subdomain, String)>,
 }
 
-/// Parses `<app>=<target>`.
-fn parse_app(value: &str) -> Result<(AppName, String), String> {
-    let (app, target) = value.split_once('=').ok_or("expected <app>=<target>")?;
-    let app = app
+/// Parses `<subdomain>=<target>`.
+fn parse_subdomain(value: &str) -> Result<(Subdomain, String), String> {
+    let (subdomain, target) = value
+        .split_once('=')
+        .ok_or("expected <subdomain>=<target>")?;
+    let subdomain = subdomain
         .parse()
-        .map_err(|error: InvalidAppName| error.to_string())?;
-    Ok((app, target.to_owned()))
+        .map_err(|error: InvalidSubdomain| error.to_string())?;
+    Ok((subdomain, target.to_owned()))
 }
 
 /// Returns the signing key stored at `path`, creating the file if it is missing.
@@ -124,21 +126,22 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let key = load_key(args.key_file.as_deref())?;
 
-    // The names as the gateway parses them from a URL: the key, and for an
-    // app, the app before it in the same DNS label, `<app>-<key>`.
+    // The names as the gateway parses them from a URL: the key, and for a
+    // subdomain, the subdomain before it in the same DNS label,
+    // `<subdomain>-<key>`.
     let public_key = iroh::PublicKey::from_bytes(key.verifying_key().as_bytes()).anyerr()?;
-    let apps = args
-        .apps
+    let subdomains = args
+        .subdomains
         .iter()
-        .map(|(app, target)| (Some(*app), target.as_str()));
+        .map(|(subdomain, target)| (Some(*subdomain), target.as_str()));
     let names: Vec<(PkarrName, &str)> = [(None, args.target.as_str())]
         .into_iter()
-        .chain(apps)
-        .map(|(app, target)| {
+        .chain(subdomains)
+        .map(|(subdomain, target)| {
             (
                 PkarrName {
                     key: public_key,
-                    app,
+                    subdomain,
                 },
                 target,
             )
@@ -157,13 +160,13 @@ async fn main() -> Result<()> {
     // refresh, so the names outlive this process only by that time.
     let publisher = PkarrPublisher::new(dht);
 
-    // Each call sets the `HTTPS` record named `<key>`, or `<app>.<key>` for
-    // an app, and keeps the others. The publisher starts empty on each run,
+    // Each call sets the `HTTPS` record named `<key>`, or `<subdomain>.<key>`
+    // for a subdomain, and keeps the others. The publisher starts empty on each run,
     // so the packet holds only these records and replaces every record the
     // key published before. The publisher checks the target and the packet
     // size here, before anything goes out.
     for (name, target) in &names {
-        publisher.set_https(&key, name.app.as_ref(), target)?;
+        publisher.set_https(&key, name.subdomain.as_ref(), target)?;
     }
 
     println!("Publishing on the public Mainline DHT...");
@@ -186,8 +189,8 @@ async fn main() -> Result<()> {
         // alone. The debug page shows the packet as Mainline nodes return it.
         let key = pkarr_name(public_key.as_bytes());
         for (name, _) in &names {
-            let host = match name.app {
-                Some(app) => format!("{app}.pkarr-{key}.localhost"),
+            let host = match name.subdomain {
+                Some(subdomain) => format!("{subdomain}.pkarr-{key}.localhost"),
                 None => format!("pkarr-{key}.localhost"),
             };
             println!("Published: https://{name}.{PKARR_DOMAIN}/");

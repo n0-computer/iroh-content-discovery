@@ -230,13 +230,13 @@ localhost; the extension also routes
 `https://<public-key>.pkarr.net/path?query` to
 `http://pkarr-<public-key>.localhost:<port>/path?query`.
 
-### Apps of a key
+### Subdomains of a key
 
-One key can publish several apps besides its apex. Locally each app is a
-subdomain of its key's host, and publicly its link puts the app before the
-key in one DNS label:
+One key can publish several subdomains besides its apex. Locally each one sits
+under its key's host, and publicly its link puts the subdomain before the key
+in one DNS label:
 
-| | Apex | App `chat` |
+| | Apex | Subdomain `chat` |
 | --- | --- | --- |
 | Link | `https://<key>.pkarr.net/` | `https://chat-<key>.pkarr.net/` |
 | Local origin | `http://pkarr-<key>.localhost:45475/` | `http://chat.pkarr-<key>.localhost:45475/` |
@@ -245,22 +245,23 @@ key in one DNS label:
 
 One label keeps the link under the `*.pkarr.net` certificate, which does not
 cover a deeper name such as `chat.<key>.pkarr.net`. A label has at most 63
-bytes and the key takes 52, so an app name has 1 to 10 lowercase letters and
+bytes and the key takes 52, so a subdomain has 1 to 10 lowercase letters and
 digits, in groups joined by single hyphens. z-base-32 has no `-`, so the key
-is always the last 52 characters. The local apps of a key share its site,
-and each has its own origin.
+is always the last 52 characters. The local subdomains of a key share its
+site, and each has its own origin.
 
-All apps of a key share its one signed packet, so one lookup serves them all.
-A packet has at most 1000 bytes, enough for the apex and about nine apps
-that point at content. A record that does not fit makes `set_https` or
-`set_app` fail, and the packet stays as it was. A name without a record of
-its own answers `422`, with no fallback to the apex.
+All subdomains of a key share its one signed packet, so one lookup serves them
+all. A packet has at most 1000 bytes, enough for the apex and about nine
+subdomains that point at content. A record that does not fit makes
+`set_https` or `set_blake3` fail, and the packet stays as it was. A name
+without a record of its own answers `422`, with no fallback to the apex.
 
-Publish an app with `PkarrPublisher::set_app`, or with the example. It
-publishes the apex and each `--app <app>=<target>` in one packet:
+Publish content at a subdomain with `PkarrPublisher::set_blake3`, or with the
+example. It publishes the apex and each `--subdomain <subdomain>=<target>` in
+one packet:
 
 ```sh
-cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --app chat=<hash>.blake3.net
+cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --subdomain chat=<hash>.blake3.net
 ```
 
 One publisher process holds all names of a key. A second process that

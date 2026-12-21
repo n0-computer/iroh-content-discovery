@@ -75,8 +75,8 @@ test("public-key subdomains rewrite to a local per-key origin", () => {
   assert.equal(redirect(`http://${key}.pkarr.net:80/`, 12345), `http://pkarr-${key}.localhost:12345/`);
   assert.equal(redirect(`https://${key}.pkarr.net/?q=%2F#section`), `http://pkarr-${key}.localhost:45475/?q=%2F#section`);
   assert.equal(redirect(`https://${key}.pkarr.net/a%2Fb/file%20name?x=1#part`), `http://pkarr-${key}.localhost:45475/a%2Fb/file%20name?x=1#part`);
-  assert.equal(redirect(`https://chat-${key}.pkarr.net/app.js`), `http://chat.pkarr-${key}.localhost:45475/app.js`);
-  assert.equal(redirect(`https://my-app-${key}.pkarr.net/?x=1`), `http://my-app.pkarr-${key}.localhost:45475/?x=1`);
+  assert.equal(redirect(`https://chat-${key}.pkarr.net/main.js`), `http://chat.pkarr-${key}.localhost:45475/main.js`);
+  assert.equal(redirect(`https://my-blog-${key}.pkarr.net/?x=1`), `http://my-blog.pkarr-${key}.localhost:45475/?x=1`);
 });
 
 test("ports are bounded, settings are optional only through defaults", () => {

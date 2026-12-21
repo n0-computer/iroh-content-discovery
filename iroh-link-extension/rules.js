@@ -4,7 +4,7 @@ const DOMAINS = ["blake3.net", "pkarr.net"];
 
 // One rule per link form: the label pattern under the public domain, and the
 // local host and path built from its groups. Rule ids follow this order. Keys
-// are z-base-32, which has no `-`, so an app ends at the last `-`.
+// are z-base-32, which has no `-`, so a subdomain ends at the last `-`.
 const FORMS = [
   { domain: "blake3.net", label: "([^./:@]+)", host: "blake3-\\1", path: "\\2" },
   { domain: "pkarr.net", label: "([^./:@-]+)", host: "pkarr-\\1", path: "\\2" },

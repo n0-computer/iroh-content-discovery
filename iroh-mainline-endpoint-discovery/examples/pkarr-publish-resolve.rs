@@ -212,7 +212,7 @@ async fn main() -> Result<()> {
             .std_context("content announcement timed out")?;
         println!("  Endpoint mapping and provider announcement published.");
         let pkarr = PkarrPublisher::new(dht);
-        pkarr.set_blake3(&key, hash.as_bytes())?;
+        pkarr.set_blake3(&key, None, hash.as_bytes())?;
         println!("\n[3/5] Publish the signed Pkarr name");
         tokio::time::timeout(BUDGET, pkarr.publish_all())
             .await
@@ -261,7 +261,7 @@ mod tests {
         let key = load_key(None).anyerr()?;
         let publisher = PkarrPublisher::new(node().anyerr()?);
         let hash = blake3::hash(b"named content");
-        publisher.set_blake3(&key, hash.as_bytes())?;
+        publisher.set_blake3(&key, None, hash.as_bytes())?;
         publisher.publish_all().await?;
         let reader = node().anyerr()?;
         let target = tokio::time::timeout(

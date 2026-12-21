@@ -25,7 +25,7 @@ const MAX_LABEL: usize = 63;
 pub(crate) enum Kind {
     /// A BLAKE3 hash of content.
     Blake3,
-    /// A Pkarr public key, or one of its apps.
+    /// A Pkarr public key, or one of its subdomains.
     Pkarr,
 }
 
@@ -44,14 +44,14 @@ impl Kind {
     }
 }
 
-/// Marks a request naming its hash or key in its host.
+/// Marks a request on its name's own origin.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct Subdomain;
+pub(crate) struct OwnOrigin;
 
 /// What the host of a request names.
 #[derive(Debug, PartialEq, Eq)]
 enum Host {
-    /// `[<app>.]<kind>-<z32>.localhost`, served at `/<kind>/<label>`.
+    /// `[<subdomain>.]<kind>-<z32>.localhost`, served at `/<kind>/<label>`.
     Name { kind: Kind, label: String },
     /// A host moved to `to`, such as `<z32>.blake3.localhost` or a name with a trailing dot.
     Moved { to: String },
@@ -101,9 +101,9 @@ impl Host {
                 None => Self::Invalid,
             };
         };
-        // A path spells an app above the key as `<app>-<z32>`.
+        // A path spells a subdomain of the key as `<subdomain>-<z32>`.
         let label = match above {
-            Some(site) => format!("{site}-{id}"),
+            Some(subdomain) => format!("{subdomain}-{id}"),
             None => id.to_owned(),
         };
         match host_name(kind, &label) {
@@ -118,7 +118,8 @@ impl Host {
 
 /// Returns the host name serving `label`, as `/<kind>/<label>` spells it.
 ///
-/// A Pkarr app's label is `<app>-<z32>`, and its host `<app>.pkarr-<z32>`.
+/// A Pkarr subdomain's label is `<subdomain>-<z32>`, and its host
+/// `<subdomain>.pkarr-<z32>`.
 fn host_name(kind: Kind, label: &str) -> Option<String> {
     let prefix = kind.as_str();
     match kind {
@@ -129,8 +130,8 @@ fn host_name(kind: Kind, label: &str) -> Option<String> {
         Kind::Pkarr => {
             let name = label.parse::<PkarrName>().ok()?;
             let key = z32::encode(name.key.as_bytes());
-            Some(match name.app {
-                Some(app) => format!("{app}.{prefix}-{key}{LOCALHOST}"),
+            Some(match name.subdomain {
+                Some(subdomain) => format!("{subdomain}.{prefix}-{key}{LOCALHOST}"),
                 None => format!("{prefix}-{key}{LOCALHOST}"),
             })
         }
@@ -169,7 +170,7 @@ fn authority(request: &Request) -> Option<Authority> {
 
 /// Routes a request by its host name.
 ///
-/// `[<app>.]<kind>-<z32>.localhost` is rewritten to the path serving it.
+/// `[<subdomain>.]<kind>-<z32>.localhost` is rewritten to the path serving it.
 /// The dotted form and the name with a trailing dot answer GET and HEAD with a
 /// 301 to that host, and other methods with 405. A malformed name gets 400,
 /// and a rewritten target too long for `Uri` gets 414.
@@ -218,7 +219,7 @@ pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     };
     // The rewritten target can exceed the length limit of `Uri`. The request
     // must not go on unchanged, since its path can name another hash, key or
-    // app.
+    // subdomain.
     let Ok(uri) = rewritten.parse::<Uri>() else {
         let error = HttpError::new(
             StatusCode::URI_TOO_LONG,
@@ -230,13 +231,13 @@ pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     // handlers reading it see the path they were routed by.
     request.extensions_mut().insert(OriginalUri(uri.clone()));
     *request.uri_mut() = uri;
-    request.extensions_mut().insert(Subdomain);
+    request.extensions_mut().insert(OwnOrigin);
     next.run(request).await
 }
 
 /// Redirects browser page loads from standard loopback hosts to the name's own origin.
 pub(crate) async fn redirect_page_loads(request: Request, next: Next) -> Response {
-    if request.extensions().get::<Subdomain>().is_some()
+    if request.extensions().get::<OwnOrigin>().is_some()
         || !is_read(request.method())
         || !is_page_load(request.headers())
         || has_flag(request.uri().query(), "download")

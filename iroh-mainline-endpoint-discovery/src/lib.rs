@@ -25,7 +25,7 @@ pub use addr_index::{
     AddrIndex, AddrIndexBuilder, AddrIndexError, DEFAULT_INDEX_LIST_KEY, DEFAULT_LOOKUP_CACHE_TTL,
 };
 pub use blake3::Hash;
-pub use names::{AppName, InvalidAppName, InvalidPkarrName, MAX_APP_NAME_LEN, PkarrName};
+pub use names::{InvalidPkarrName, InvalidSubdomain, MAX_SUBDOMAIN_LEN, PkarrName, Subdomain};
 pub use pkarr::{
     BLAKE3_DOMAIN, PKARR_DOMAIN, PKARR_REFRESH, PkarrPublisher, decode_signed_packet,
     encode_signed_packet, is_hostname, pkarr_name,
