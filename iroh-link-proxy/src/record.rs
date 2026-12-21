@@ -1,6 +1,6 @@
 //! Pkarr records naming websites served over iroh.
 
-use http::Uri;
+use http::{Uri, uri::Scheme};
 use iroh::EndpointId;
 use iroh_proxy_utils::{ALPN, Authority};
 use n0_error::e;
@@ -89,9 +89,7 @@ impl ProxyRecord {
 
     /// Maps a `Location` from the site to a path on the site's origin at the client.
     ///
-    /// Both `http://<pkarr key>` and the site's public name over `http` or
-    /// `https` count as the site. Returns `None` for a location outside the
-    /// site, to be left as it is.
+    /// Returns `None` for a location outside the site, to be left as it is.
     pub fn rewrite_location(&self, location: &str) -> Option<String> {
         let (location, fragment) = match location.split_once('#') {
             Some((location, fragment)) => (location, Some(fragment)),
@@ -100,13 +98,10 @@ impl ProxyRecord {
         let uri = Uri::try_from(location).ok()?;
         if uri.authority().is_some() {
             let authority = Authority::from_absolute_uri(&uri).ok()?;
-            let is_key = authority.host.eq_ignore_ascii_case(&self.authority().host);
-            let is_public = authority.host.eq_ignore_ascii_case(&self.public_host());
-            let is_own = match (uri.scheme_str(), authority.port) {
-                (Some("http"), PORT) => is_key || is_public,
-                (Some("https"), 443) => is_public,
-                _ => false,
-            };
+            let own = self.authority();
+            let is_own = uri.scheme() == Some(&Scheme::HTTP)
+                && authority.host.eq_ignore_ascii_case(&own.host)
+                && authority.port == own.port;
             if !is_own {
                 return None;
             }
@@ -259,10 +254,6 @@ mod tests {
             (format!("http://{host}:8080/a"), None),
             (format!("http://{host}x/a"), None),
             (format!("https://{host}/a"), None),
-            (format!("http://{host}.pkarr.net/a"), Some("/a")),
-            (format!("https://{host}.PKARR.net:443/a?b"), Some("/a?b")),
-            (format!("https://{host}.pkarr.net:8443/a"), None),
-            (format!("https://x{host}.pkarr.net/a"), None),
             (
                 format!("http://{}/a#top", host.to_uppercase()),
                 Some("/a#top"),

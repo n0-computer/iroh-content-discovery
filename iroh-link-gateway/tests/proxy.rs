@@ -8,7 +8,7 @@ use std::{
 use axum::{
     Router as HttpRouter,
     http::{HeaderMap, Uri, header},
-    response::{AppendHeaders, IntoResponse},
+    response::IntoResponse,
     routing::{any, get},
 };
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
@@ -35,30 +35,6 @@ async fn spawn_origin() -> SocketAddr {
                     StatusCode::FOUND,
                     [(header::LOCATION, format!("http://{host}/app/landed"))],
                 )
-            }),
-        )
-        .route(
-            "/cookie",
-            get(|| async {
-                (
-                    AppendHeaders([
-                        (header::SET_COOKIE, "a=1; Domain=pkarr.localhost; Path=/"),
-                        (header::SET_COOKIE, "domain=2; Secure; domain = localhost"),
-                    ]),
-                    "cookie",
-                )
-            }),
-        )
-        .route(
-            "/origin",
-            get(|headers: HeaderMap| async move {
-                let header = |name| {
-                    headers
-                        .get(name)
-                        .map_or("-", |value| value.to_str().unwrap())
-                        .to_owned()
-                };
-                format!("{} {}", header(header::ORIGIN), header(header::REFERER))
             }),
         )
         .route(
@@ -195,40 +171,6 @@ async fn run() {
         .iter()
         .collect();
     assert_eq!(allowed, ["https://example.com"]);
-
-    for (origin, referer, expected) in [
-        (
-            site_url.clone(),
-            format!("{site_url}/page?x"),
-            format!("https://{name}.pkarr.net https://{name}.pkarr.net/page?x"),
-        ),
-        (
-            "null".to_owned(),
-            format!("{site_url}x/page"),
-            format!("null {site_url}x/page"),
-        ),
-    ] {
-        let response = client
-            .get(format!("{site_url}/origin"))
-            .header(header::ORIGIN, origin)
-            .header(header::REFERER, referer)
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(response.text().await.unwrap(), expected);
-    }
-
-    let response = client
-        .get(format!("{site_url}/cookie"))
-        .send()
-        .await
-        .unwrap();
-    let cookies: Vec<_> = response
-        .headers()
-        .get_all(header::SET_COOKIE)
-        .iter()
-        .collect();
-    assert_eq!(cookies, ["a=1; Path=/", "domain=2; Secure"]);
 
     let response = client.get(format!("{site_url}/")).send().await.unwrap();
     assert_eq!(response.text().await.unwrap(), format!("{public} / "));

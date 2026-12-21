@@ -229,12 +229,9 @@ their key's subdomain, so `/pkarr/<key>/path` redirects (`307`) to
 
 The gateway sends `X-Forwarded-Host: <key>.pkarr.net` and
 `X-Forwarded-Proto: https`, the site's public URL, and keeps its own address
-to itself. Redirects to `http://<key>/` URLs, and to `http` or `https` URLs on
-`<key>.pkarr.net`, are rewritten to paths on the key's subdomain. An `Origin`
-or `Referer` on the subdomain reaches the site as `https://<key>.pkarr.net`,
-for its CSRF checks. Cookies the site sets lose their `Domain` attribute, so
-they stay on the key's subdomain. Responses keep the origin's CORS
-headers in place of the gateway's, but preflight requests are still answered
+to itself. Redirects to `http://<key>/` URLs are rewritten to paths on the
+key's subdomain. Responses keep the origin's CORS headers in place of the
+gateway's, but preflight requests are still answered
 by the gateway. A key the endpoint does not serve returns `403`, and an
 unreachable endpoint or origin `502` or `504`.
 
