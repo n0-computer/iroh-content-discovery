@@ -31,6 +31,9 @@ struct Args {
     /// Sends the site's public name, `<key>.pkarr.net`, as `Host`.
     #[arg(long)]
     public_host: bool,
+    /// Serves the site at `iroh-<endpoint id>.localhost`, publishing no record.
+    #[arg(long)]
+    no_record: bool,
 }
 
 /// Parses `3000` or `localhost:3000` into an origin.
@@ -82,7 +85,10 @@ async fn main() -> Result<()> {
         true => OriginHost::Public,
         false => OriginHost::Origin,
     };
-    let origins = Origins::new([(public_key, origin.clone())]).with_host(host);
+    let origins = match args.no_record {
+        true => Origins::default().with_endpoint_site(endpoint.id(), None, origin.clone()),
+        false => Origins::new([(public_key, origin.clone())]).with_host(host),
+    };
     let proxy = UpstreamProxy::new(origins)?;
     let router = Router::builder(endpoint.clone())
         .accept(ALPN, proxy)
@@ -94,7 +100,9 @@ async fn main() -> Result<()> {
         .build()
         .std_context("failed to bind the Mainline socket")?;
     let publisher = PkarrPublisher::new(dht);
-    publisher.set_raw(&key, &record.to_packet()?)?;
+    if !args.no_record {
+        publisher.set_raw(&key, &record.to_packet()?)?;
+    }
     let name = pkarr_name(&public_key);
     println!("Publishing http://{origin}/");
     println!("Endpoint: {}", endpoint.id());
@@ -104,6 +112,13 @@ async fn main() -> Result<()> {
     }
     let publish = async {
         endpoint.online().await;
+        if args.no_record {
+            println!(
+                "Local gateway: http://iroh-{}.localhost:45475/",
+                endpoint.id().to_z32()
+            );
+            return std::future::pending::<Result<()>>().await;
+        }
         publisher.publish_all().await?;
         println!("Published: https://{name}.{PKARR_DOMAIN}/");
         println!("Local gateway: http://{name}.pkarr.localhost:45475/");

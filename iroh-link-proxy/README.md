@@ -42,6 +42,8 @@ Open the printed `https://<key>.pkarr.net/` URL with the extension enabled, or
 the printed `pkarr.localhost` URL directly. Pass `--key-file <path>` to keep
 the same name across runs. The endpoint's key is derived from that file, so
 the published record stays valid after a restart.
+Pass `--no-record` to publish nothing and serve the site under the endpoint
+id, at the printed `iroh-<endpoint id>.localhost` URL.
 
 The origin sees its own authority, such as `localhost:3000`, as `Host`, as
 behind nginx or Apache. Redirects to that authority are mapped back to the
