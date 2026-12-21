@@ -171,9 +171,14 @@ pub(crate) async fn redirect(
             None => path,
         };
         return match subdomain {
-            Some(_) => crate::proxy::forward(&gateway, &record, &target, request).await,
+            Some(_) => {
+                let site = record.endpoint_authority();
+                let public_host = Some(record.public_host());
+                crate::proxy::forward(&gateway, &site, public_host, &target, request).await
+            }
             None => Ok(crate::proxy::redirect_to_subdomain(
                 encoded,
+                crate::PKARR_SUFFIX,
                 &target,
                 request.headers(),
             )),

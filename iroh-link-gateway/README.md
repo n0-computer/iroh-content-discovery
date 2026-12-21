@@ -234,6 +234,13 @@ key's subdomain. Preflight requests reach the site, and the gateway adds no
 CORS headers to its responses. A key the endpoint does not serve returns
 `403`, and an unreachable endpoint or origin `502` or `504`.
 
+An endpoint can also be opened by its id, with no Pkarr record or lookup, at
+`http://[<site>.]iroh-<endpoint id>.localhost:<port>/`, with the endpoint id in
+z-base-32. Each endpoint is then its own site for cookies. The endpoint
+receives `[<site>.]<endpoint id>` as the authority, and the request carries no
+`X-Forwarded-Host`. `/iroh/[<site>.]<endpoint id>/path` redirects to that
+subdomain.
+
 Forwarding is the `proxy` feature, on by default. A gateway built without it
 skips proxy records and follows the `HTTPS` record, as older gateways do.
 

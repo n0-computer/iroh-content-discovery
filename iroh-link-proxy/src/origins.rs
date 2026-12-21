@@ -9,7 +9,7 @@ use iroh_proxy_utils::{
     upstream::{Origin, OriginResolver, Rejection, Resolution},
 };
 
-use crate::record::{PUBLIC_DOMAIN, pkarr_key_authority};
+use crate::record::{PUBLIC_DOMAIN, site_authority};
 
 /// The `Host` an origin receives with each request.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -21,7 +21,7 @@ pub enum OriginHost {
     Public,
 }
 
-/// The local origins of the sites an endpoint serves, by Pkarr public key.
+/// The local origins of the sites an endpoint serves, by Pkarr public key or endpoint id.
 ///
 /// A request for a site is forwarded to its origin. Requests for any other
 /// authority, and CONNECT tunnels, are refused with 403 Forbidden, so the
@@ -40,6 +40,7 @@ pub enum OriginHost {
 #[derive(Debug, Clone, Default)]
 pub struct Origins {
     sites: BTreeMap<Authority, Origin>,
+    endpoint_sites: BTreeMap<Authority, Origin>,
 }
 
 impl Origins {
@@ -47,9 +48,27 @@ impl Origins {
     pub fn new(sites: impl IntoIterator<Item = ([u8; 32], Authority)>) -> Self {
         let sites = sites
             .into_iter()
-            .map(|(pkarr_key, origin)| (pkarr_key_authority(&pkarr_key), Origin::new(origin)))
+            .map(|(key, origin)| (site_authority(&key, None), Origin::new(origin)))
             .collect();
-        Self { sites }
+        Self {
+            sites,
+            endpoint_sites: BTreeMap::new(),
+        }
+    }
+
+    /// Adds the site `[<site>.]<endpoint id>`, served from `origin`.
+    ///
+    /// The site has no public name, so its origin always receives its own `Host`.
+    pub fn with_endpoint_site(
+        mut self,
+        endpoint: EndpointId,
+        site: Option<&str>,
+        origin: Authority,
+    ) -> Self {
+        let site = site.map(str::to_ascii_lowercase);
+        let name = site_authority(endpoint.as_bytes(), site.as_deref());
+        self.endpoint_sites.insert(name, Origin::new(origin));
+        self
     }
 
     /// Sets the `Host` the origins receive.
@@ -78,7 +97,10 @@ impl OriginResolver for Origins {
         }
         let authority = req.kind.authority().map_err(|_| Rejection::BadRequest)?;
         let authority = Authority::new(authority.host.to_ascii_lowercase(), authority.port);
-        let origin = self.sites.get(&authority).ok_or(Rejection::Forbidden)?;
+        let origin = self.sites.get(&authority);
+        let origin = origin
+            .or_else(|| self.endpoint_sites.get(&authority))
+            .ok_or(Rejection::Forbidden)?;
         Ok(origin.clone().into())
     }
 }

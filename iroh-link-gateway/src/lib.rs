@@ -225,10 +225,15 @@ impl Gateway {
     /// A key naming content serves it, and a key naming a site served over iroh
     /// forwards every request to the site's endpoint.
     ///
-    /// Requests to `http://{z32}.blake3.localhost/{path}` and
-    /// `http://{z32}.pkarr.localhost/{path}` are handled like the matching
-    /// path, giving each hash and key its own browser origin. Responses to the
-    /// paths themselves are sandboxed, since they all share one origin.
+    /// `/iroh/{endpoint}` and `/iroh/{site}.{endpoint}` forward to a site of
+    /// the endpoint the URL names, with no Pkarr lookup.
+    ///
+    /// Requests to `http://{z32}.blake3.localhost/{path}`,
+    /// `http://{z32}.pkarr.localhost/{path}` and
+    /// `http://[{site}.]iroh-{z32}.localhost/{path}` are handled like the
+    /// matching path, giving each hash and key its own browser origin.
+    /// Responses to the paths themselves are sandboxed, since they all share
+    /// one origin.
     pub fn router(&self) -> Router {
         let routes = Router::new()
             .route("/pkarr/{key}", any(pkarr_redirect::redirect))
@@ -236,8 +241,13 @@ impl Gateway {
             .route("/pkarr/{key}/{*path}", any(pkarr_redirect::redirect))
             .route("/blake3/{hash}", get(blob))
             .route("/blake3/{hash}/", get(collection_root))
-            .route("/blake3/{hash}/{*path}", get(collection_path))
-            .with_state(self.clone());
+            .route("/blake3/{hash}/{*path}", get(collection_path));
+        #[cfg(feature = "proxy")]
+        let routes = routes
+            .route("/iroh/{name}", any(proxy::endpoint_site))
+            .route("/iroh/{name}/", any(proxy::endpoint_site))
+            .route("/iroh/{name}/{*path}", any(proxy::endpoint_site));
+        let routes = routes.with_state(self.clone());
         // The rewrite has to happen before routing, so it wraps the routes as
         // the fallback of an otherwise empty router.
         Router::new()
@@ -858,14 +868,18 @@ struct Subdomain;
 /// Host suffix of the subdomains named by Pkarr keys.
 const PKARR_SUFFIX: &str = ".pkarr.localhost";
 
+/// Prefix naming an endpoint in `[<site>.]iroh-<endpoint id>.localhost`.
+const IROH_PREFIX: &str = "iroh-";
+
 /// Subdomain suffixes and the route each one is served by.
 const SUBDOMAIN_ROUTES: [(&str, &str); 2] =
     [(".blake3.localhost", "blake3"), (PKARR_SUFFIX, "pkarr")];
 
 /// Rewrites a per-hash subdomain to the path that serves it.
 ///
-/// `{z32}.blake3.localhost` becomes `/blake3/{z32}`, and `{z32}.pkarr.localhost`
-/// becomes `/pkarr/{z32}`.
+/// `{z32}.blake3.localhost` becomes `/blake3/{z32}`, `{z32}.pkarr.localhost`
+/// becomes `/pkarr/{z32}`, and `{site}.iroh-{z32}.localhost` becomes
+/// `/iroh/{site}.{z32}`.
 async fn rewrite_subdomain(mut request: Request) -> Request {
     let host = request.uri().host().map(str::to_owned).or_else(|| {
         let host = request.headers().get(header::HOST)?.to_str().ok()?;
@@ -879,11 +893,16 @@ async fn rewrite_subdomain(mut request: Request) -> Request {
     // then canonical z-base-32, which is lower case by definition.
     let host = host.map(|host| host.to_ascii_lowercase());
     let Some((label, route)) = host.as_deref().and_then(|host| {
-        SUBDOMAIN_ROUTES.iter().find_map(|(suffix, route)| {
-            let label = host.strip_suffix(suffix)?;
-            // Hashes and keys are both 32 bytes in z-base-32.
-            parse_z32_bytes(label).ok().map(|_| (label, route))
-        })
+        SUBDOMAIN_ROUTES
+            .iter()
+            .find_map(|(suffix, route)| {
+                let label = host.strip_suffix(suffix)?;
+                // Hashes and keys are both 32 bytes in z-base-32.
+                parse_z32_bytes(label)
+                    .ok()
+                    .map(|_| (label.to_owned(), *route))
+            })
+            .or_else(|| Some((endpoint_label(host)?, "iroh")))
     }) else {
         return request;
     };
@@ -908,6 +927,22 @@ async fn rewrite_subdomain(mut request: Request) -> Request {
         request.extensions_mut().insert(Subdomain);
     }
     request
+}
+
+/// Returns `[<site>.]<endpoint id>` for the host `[<site>.]iroh-<endpoint id>.localhost`.
+fn endpoint_label(host: &str) -> Option<String> {
+    let name = host.strip_suffix(".localhost")?;
+    let (site, label) = match name.rsplit_once('.') {
+        Some((site, label)) => (Some(site), label),
+        None => (None, name),
+    };
+    let endpoint = label.strip_prefix(IROH_PREFIX)?;
+    parse_z32_bytes(endpoint).ok()?;
+    let label = match site {
+        Some(site) => format!("{site}.{endpoint}"),
+        None => endpoint.to_owned(),
+    };
+    Some(label)
 }
 
 /// Policy for responses to requests that did not come by subdomain.

@@ -13,7 +13,7 @@ use axum::{
 };
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
 use iroh_link_gateway::Gateway;
-use iroh_link_proxy::{ALPN, Authority, Origins, ProxyRecord, UpstreamProxy};
+use iroh_link_proxy::{ALPN, Authority, OriginHost, Origins, ProxyRecord, UpstreamProxy};
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, UdpClient};
 use n0_mainline::{Dht, MutableItem, SigningKey};
 use reqwest::{Client, Method, StatusCode};
@@ -49,13 +49,37 @@ async fn spawn_origin() -> SocketAddr {
         .fallback(any(
             |uri: Uri, headers: HeaderMap, body: String| async move {
                 let host = headers[header::HOST].to_str().unwrap().to_owned();
-                let forwarded = headers["x-forwarded-host"].to_str().unwrap().to_owned();
-                let proto = headers["x-forwarded-proto"].to_str().unwrap().to_owned();
+                let header = |name| {
+                    headers
+                        .get(name)
+                        .map_or("-", |value| value.to_str().unwrap())
+                };
+                let forwarded = header("x-forwarded-host").to_owned();
+                let proto = header("x-forwarded-proto").to_owned();
                 format!("{host} {forwarded} {proto} {uri} {body}").into_response()
             },
         ));
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     addr
+}
+
+async fn setup_gateway(upstream: &Endpoint, dht: Dht) -> (Endpoint, SocketAddr) {
+    let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .address_lookup(MemoryLookup::from_endpoint_info([upstream.addr()]))
+        .bind()
+        .await
+        .unwrap();
+    let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        gateway
+            .serve(listener, std::future::pending())
+            .await
+            .unwrap()
+    });
+    (endpoint, listen_addr)
 }
 
 #[tokio::test]
@@ -100,22 +124,7 @@ async fn run() {
     let item = MutableItem::new(&key, &packet.build_bytes_vec().unwrap(), timestamp, None);
     node().put_mutable(item, None).await.unwrap();
 
-    let dht = node();
-    let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
-    let endpoint = Endpoint::builder(presets::Minimal)
-        .address_lookup(MemoryLookup::from_endpoint_info([upstream.addr()]))
-        .bind()
-        .await
-        .unwrap();
-    let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let listen_addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        gateway
-            .serve(listener, std::future::pending())
-            .await
-            .unwrap()
-    });
+    let (endpoint, listen_addr) = setup_gateway(&upstream, node()).await;
 
     let name = z32::encode(&public_key);
     let port = listen_addr.port();
@@ -189,6 +198,72 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(response.text().await.unwrap(), format!("{public} /?debug "));
+
+    router.shutdown().await.unwrap();
+    endpoint.close().await;
+}
+
+#[tokio::test]
+async fn endpoint_sites_are_forwarded_without_pkarr() {
+    tokio::time::timeout(Duration::from_secs(60), run_endpoint_sites())
+        .await
+        .unwrap();
+}
+
+async fn run_endpoint_sites() {
+    let (apex, blog) = (spawn_origin().await, spawn_origin().await);
+    let upstream = Endpoint::builder(presets::Minimal)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let endpoint_id = upstream.id();
+    let origin = |addr: SocketAddr| Authority::new("127.0.0.1".to_owned(), addr.port());
+    let origins = Origins::default()
+        .with_endpoint_site(endpoint_id, None, origin(apex))
+        .with_endpoint_site(endpoint_id, Some("blog"), origin(blog))
+        .with_host(OriginHost::Public);
+    let router = Router::builder(upstream.clone())
+        .accept(ALPN, UpstreamProxy::new(origins).unwrap())
+        .spawn();
+    let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
+    let (endpoint, listen_addr) = setup_gateway(&upstream, dht).await;
+
+    let id = upstream.id().to_z32();
+    let port = listen_addr.port();
+    let response = client_builder()
+        .build()
+        .unwrap()
+        .get(format!("http://{listen_addr}/iroh/blog.{id}/a?b=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("http://blog.iroh-{id}.localhost:{port}/a?b=1")
+    );
+    for (host, origin) in [
+        (format!("iroh-{id}.localhost"), apex),
+        (format!("blog.iroh-{id}.localhost"), blog),
+    ] {
+        let client = client_builder()
+            .resolve(&host, listen_addr)
+            .build()
+            .unwrap();
+        let response = client
+            .post(format!("http://{host}:{port}/a?b=1"))
+            .body("posted")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.text().await.unwrap(),
+            format!("{origin} - - /a?b=1 posted")
+        );
+    }
 
     router.shutdown().await.unwrap();
     endpoint.close().await;

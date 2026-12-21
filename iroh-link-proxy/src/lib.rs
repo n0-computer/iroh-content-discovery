@@ -16,4 +16,7 @@ pub use iroh_proxy_utils::{ALPN, Authority};
 
 #[cfg(feature = "upstream")]
 pub use self::origins::{OriginHost, Origins};
-pub use self::{error::ProxyRecordError, record::ProxyRecord};
+pub use self::{
+    error::ProxyRecordError,
+    record::{ProxyRecord, rewrite_location, site_authority},
+};

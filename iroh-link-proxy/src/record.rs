@@ -73,7 +73,7 @@ impl ProxyRecord {
 
     /// Returns the authority naming the site at its endpoint.
     pub fn authority(&self) -> Authority {
-        pkarr_key_authority(&self.pkarr_key)
+        site_authority(&self.pkarr_key, None)
     }
 
     /// Returns the site's public name, `<pkarr key>.pkarr.net`.
@@ -85,39 +85,6 @@ impl ProxyRecord {
     #[cfg(feature = "downstream")]
     pub fn endpoint_authority(&self) -> iroh_proxy_utils::downstream::EndpointAuthority {
         iroh_proxy_utils::downstream::EndpointAuthority::new(self.endpoint, self.authority())
-    }
-
-    /// Maps a `Location` from the site to a path on the site's origin at the client.
-    ///
-    /// Returns `None` for a location outside the site, to be left as it is.
-    pub fn rewrite_location(&self, location: &str) -> Option<String> {
-        let (location, fragment) = match location.split_once('#') {
-            Some((location, fragment)) => (location, Some(fragment)),
-            None => (location, None),
-        };
-        let uri = Uri::try_from(location).ok()?;
-        if uri.authority().is_some() {
-            let authority = Authority::from_absolute_uri(&uri).ok()?;
-            let own = self.authority();
-            let is_own = uri.scheme() == Some(&Scheme::HTTP)
-                && authority.host.eq_ignore_ascii_case(&own.host)
-                && authority.port == own.port;
-            if !is_own {
-                return None;
-            }
-        } else if !location.starts_with('/') || location.starts_with("//") {
-            return None;
-        }
-        let mut local = uri.path().to_owned();
-        if let Some(query) = uri.query() {
-            local.push('?');
-            local.push_str(query);
-        }
-        if let Some(fragment) = fragment {
-            local.push('#');
-            local.push_str(fragment);
-        }
-        Some(local)
     }
 
     /// Returns a DNS packet publishing the site under its Pkarr key.
@@ -177,9 +144,48 @@ impl ProxyRecord {
     }
 }
 
-/// Returns the authority naming the site of `pkarr_key` at its endpoint.
-pub(crate) fn pkarr_key_authority(pkarr_key: &[u8; 32]) -> Authority {
-    Authority::new(z32::encode(pkarr_key), PORT)
+/// Returns the authority naming the site `[<site>.]<key>` at the endpoint serving it.
+///
+/// `key` is a Pkarr public key or an endpoint id.
+pub fn site_authority(key: &[u8; 32], site: Option<&str>) -> Authority {
+    let key = z32::encode(key);
+    let host = match site {
+        Some(site) => format!("{site}.{key}"),
+        None => key,
+    };
+    Authority::new(host, PORT)
+}
+
+/// Maps a `Location` from `site` to a path on the site's origin at the client.
+///
+/// Returns `None` for a location outside the site, to be left as it is.
+pub fn rewrite_location(site: &Authority, location: &str) -> Option<String> {
+    let (location, fragment) = match location.split_once('#') {
+        Some((location, fragment)) => (location, Some(fragment)),
+        None => (location, None),
+    };
+    let uri = Uri::try_from(location).ok()?;
+    if uri.authority().is_some() {
+        let authority = Authority::from_absolute_uri(&uri).ok()?;
+        let is_own = uri.scheme() == Some(&Scheme::HTTP)
+            && authority.host.eq_ignore_ascii_case(&site.host)
+            && authority.port == site.port;
+        if !is_own {
+            return None;
+        }
+    } else if !location.starts_with('/') || location.starts_with("//") {
+        return None;
+    }
+    let mut local = uri.path().to_owned();
+    if let Some(query) = uri.query() {
+        local.push('?');
+        local.push_str(query);
+    }
+    if let Some(fragment) = fragment {
+        local.push('#');
+        local.push_str(fragment);
+    }
+    Some(local)
 }
 
 /// Returns whether `svcb` lists the proxy ALPN.
@@ -263,7 +269,7 @@ mod tests {
             ("relative".to_owned(), None),
         ] {
             assert_eq!(
-                record.rewrite_location(&location).as_deref(),
+                rewrite_location(&record.authority(), &location).as_deref(),
                 expected,
                 "{location}"
             );

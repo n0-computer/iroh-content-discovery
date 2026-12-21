@@ -56,6 +56,8 @@ as Vite, then needs that name in its allowed hosts.
   `DownstreamProxy::send_request`.
 - `Origins` maps the keys an `UpstreamProxy` serves to their local origins.
   `OriginHost` picks the `Host` the origins receive.
+  `Origins::with_endpoint_site` adds `[<site>.]<endpoint id>`, which has no
+  public name, so its origin always receives its own `Host`.
 
 `DownstreamProxy`, `UpstreamProxy` and their errors are re-exported from
 `iroh-proxy-utils`, so the gateway and publishers use one version.
