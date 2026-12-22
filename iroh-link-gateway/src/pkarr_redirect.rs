@@ -1,10 +1,7 @@
 //! Resolves and caches signed Pkarr records through the gateway's shared DHT.
 
 use lru::LruCache;
-use std::{
-    num::NonZeroUsize,
-    time::{Duration, Instant},
-};
+use std::{borrow::Cow, num::NonZeroUsize, sync::Mutex, time::Duration};
 
 use axum::{
     Extension,
@@ -17,11 +14,12 @@ use simple_dns::{
     Packet,
     rdata::{SVCB, SVCParam},
 };
+use tokio::time::Instant;
 
 use percent_encoding::percent_decode_str;
 
 use crate::{
-    Caching, Gateway, HttpError, LOOKUP_TIMEOUT, OwnOrigin, PkarrName, Root,
+    Caching, ErrorKind, Gateway, HttpError, LOOKUP_TIMEOUT, OwnOrigin, PkarrName, Root,
     error_page::RETRY_SOON,
     mainline::{self, NOT_CONNECTED, Outcome, WARN_INTERVAL},
     parse_hash, serve_path, serve_root,
@@ -35,6 +33,10 @@ use tracing::{debug, warn};
 
 // Bound both memory use and how long changed names can remain stale.
 const MAX_CACHE_TTL: Duration = Duration::from_secs(30);
+
+// Any page can request random names of a cached key, so a name missing from
+// the cached packet looks the key up again at most this often.
+const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// How long to keep reading answers after the first one arrives.
 ///
@@ -52,7 +54,17 @@ const QUERY_BACKOFF: Duration = Duration::from_secs(1);
 /// Verified packets kept between requests for the same key.
 const PACKET_SLOTS: NonZeroUsize = NonZeroUsize::new(1024).expect("nonzero");
 
-pub(crate) struct Cache(LruCache<[u8; 32], (Instant, n0_mainline::MutableItem)>);
+const NO_TARGET: HttpError = HttpError {
+    status: StatusCode::UNPROCESSABLE_ENTITY,
+    message: Cow::Borrowed(
+        "the Pkarr packet for this key has no usable target: \
+         no supported HTTPS record for this name",
+    ),
+    retry: None,
+    kind: ErrorKind::General,
+};
+
+pub(crate) struct Cache(LruCache<[u8; 32], Entry>);
 
 impl Default for Cache {
     fn default() -> Self {
@@ -61,20 +73,26 @@ impl Default for Cache {
 }
 
 impl Cache {
-    fn get(&mut self, key: &[u8; 32], now: Instant) -> Option<n0_mainline::MutableItem> {
-        if self.0.peek(key).is_some_and(|(expires, _)| *expires <= now) {
+    fn get(&mut self, key: &[u8; 32], now: Instant) -> Option<MutableItem> {
+        if self.0.peek(key).is_some_and(|entry| entry.expires <= now) {
             self.0.pop(key);
         }
-        self.0.get(key).map(|(_, item)| item.clone())
+        self.0.get(key).map(|entry| entry.item.clone())
     }
 
-    fn insert(
-        &mut self,
-        key: [u8; 32],
-        item: n0_mainline::MutableItem,
-        packet: &Packet<'_>,
-        now: Instant,
-    ) {
+    /// Claims a lookup of a cached key, at most once per [`REFRESH_INTERVAL`].
+    fn claim_refresh(&mut self, key: &[u8; 32], now: Instant) -> bool {
+        let Some(entry) = self.0.peek_mut(key) else {
+            return true;
+        };
+        if now.duration_since(entry.looked_up) < REFRESH_INTERVAL {
+            return false;
+        }
+        entry.looked_up = now;
+        true
+    }
+
+    fn insert(&mut self, key: [u8; 32], item: MutableItem, packet: &Packet<'_>, now: Instant) {
         // Using the minimum answer TTL is conservative when a packet contains
         // multiple records. Zero TTL disables caching and drops an older entry.
         let ttl = Duration::from_secs(
@@ -90,9 +108,22 @@ impl Cache {
         if ttl.is_zero() {
             self.0.pop(&key);
         } else {
-            self.0.put(key, (now + ttl, item));
+            self.0.put(
+                key,
+                Entry {
+                    item,
+                    expires: now + ttl,
+                    looked_up: now,
+                },
+            );
         }
     }
+}
+
+struct Entry {
+    item: MutableItem,
+    expires: Instant,
+    looked_up: Instant,
 }
 
 pub(crate) async fn redirect(
@@ -122,59 +153,26 @@ pub(crate) async fn redirect(
         let origin = own_origin.map(|Extension(origin)| origin);
         return Ok(crate::debug_page::pkarr(&gateway, &name, origin).await);
     }
-    let started = std::time::Instant::now();
+    let started = Instant::now();
     debug!(name = encoded, "resolving Pkarr record");
-    let cached = gateway
-        .0
-        .pkarr
-        .lock()
-        .expect("poisoned")
-        .get(&key, Instant::now());
-    let authority = match &cached {
-        Some(item) => {
-            debug!(name = encoded, "Pkarr cache hit");
-            target(&parse_packet(item, encoded, started)?, &name)
-        }
-        None => None,
-    };
-    // A packet cached before a name was published lacks the name, so a cache
-    // hit without a target is looked up again.
-    let authority = match authority {
-        Some(authority) => authority,
-        None => {
-            let item =
-                tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
-                    .await
-                    .map_err(|_| {
-                        warn_every!(
-                            WARN_INTERVAL,
-                            name = encoded,
-                            elapsed_ms = started.elapsed().as_millis(),
-                            "Pkarr lookup timed out"
-                        );
-                        HttpError::transient(
-                            StatusCode::GATEWAY_TIMEOUT,
-                            "Pkarr lookup timed out",
-                            RETRY_SOON,
-                        )
-                    })??;
-            let packet = parse_packet(&item, encoded, started)?;
-            gateway.0.pkarr.lock().expect("poisoned").insert(
-                key,
-                item.clone(),
-                &packet,
-                Instant::now(),
-            );
-            target(&packet, &name).ok_or_else(|| {
-                debug!(name = encoded, "Pkarr packet has no usable target");
-                HttpError::new(
-                    StatusCode::UNPROCESSABLE_ENTITY,
-                    "the Pkarr packet for this key has no usable target: \
-                     no supported HTTPS record for this name",
+    let lookup = async {
+        tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
+            .await
+            .map_err(|_| {
+                warn_every!(
+                    WARN_INTERVAL,
+                    name = encoded,
+                    elapsed_ms = started.elapsed().as_millis(),
+                    "Pkarr lookup timed out"
+                );
+                HttpError::transient(
+                    StatusCode::GATEWAY_TIMEOUT,
+                    "Pkarr lookup timed out",
+                    RETRY_SOON,
                 )
             })?
-        }
     };
+    let authority = find_target(&gateway.0.pkarr, &name, encoded, started, lookup).await?;
     // A content-addressed target is served here instead of being handed back
     // to the browser, so the key stays in the address bar and the bytes stay
     // verified.
@@ -213,6 +211,43 @@ pub(crate) async fn redirect(
         ],
     )
         .into_response())
+}
+
+/// Returns the target of `name` from the cached packet, or from `lookup`.
+async fn find_target(
+    cache: &Mutex<Cache>,
+    name: &PkarrName,
+    encoded: &str,
+    started: Instant,
+    lookup: impl Future<Output = Result<MutableItem, HttpError>>,
+) -> Result<String, HttpError> {
+    let key = *name.key.as_bytes();
+    let cached = cache.lock().expect("poisoned").get(&key, Instant::now());
+    if let Some(item) = &cached {
+        debug!(name = encoded, "Pkarr cache hit");
+        if let Some(target) = target(&parse_packet(item, encoded, started)?, name) {
+            return Ok(target);
+        }
+        // A packet cached before a name was published lacks the name.
+        let is_claimed = cache
+            .lock()
+            .expect("poisoned")
+            .claim_refresh(&key, Instant::now());
+        if !is_claimed {
+            debug!(name = encoded, "cached Pkarr packet has no usable target");
+            return Err(NO_TARGET);
+        }
+    }
+    let item = lookup.await?;
+    let packet = parse_packet(&item, encoded, started)?;
+    cache
+        .lock()
+        .expect("poisoned")
+        .insert(key, item.clone(), &packet, Instant::now());
+    target(&packet, name).ok_or_else(|| {
+        debug!(name = encoded, "Pkarr packet has no usable target");
+        NO_TARGET
+    })
 }
 
 /// Returns the hash when a target names content, as `<z32>.blake3.net`.
@@ -412,6 +447,7 @@ mod tests {
         CLASS, ResourceRecord,
         rdata::{HTTPS, RData},
     };
+    use std::cell::Cell;
 
     fn signed_packet(ttl: u32) -> (n0_mainline::MutableItem, Vec<u8>) {
         signed_packet_with_sequence(ttl, 1)
@@ -542,6 +578,68 @@ mod tests {
         let runtime = tokio::runtime::Runtime::new().unwrap();
         let error = runtime.block_on(lookup(&dht, &[1; 32])).unwrap_err();
         assert_eq!(error.status, StatusCode::BAD_GATEWAY);
+    }
+
+    fn site_name(subdomain: Option<&str>) -> PkarrName {
+        PkarrName {
+            key: iroh::SecretKey::from_bytes(&[8; 32]).public(),
+            subdomain: subdomain.map(|subdomain| subdomain.parse().unwrap()),
+        }
+    }
+
+    fn site_packet(sequence: i64, records: &[(Option<&str>, &str)]) -> MutableItem {
+        let names: Vec<String> = records
+            .iter()
+            .map(|(subdomain, _)| site_name(*subdomain).record_name())
+            .collect();
+        let mut packet = Packet::new_reply(0);
+        for (name, (_, target)) in names.iter().zip(records) {
+            packet.answers.push(ResourceRecord::new(
+                name.as_str().try_into().unwrap(),
+                CLASS::IN,
+                300,
+                RData::HTTPS(HTTPS(SVCB::new(0, (*target).try_into().unwrap()))),
+            ));
+        }
+        let bytes = packet.build_bytes_vec_compressed().unwrap();
+        let key = n0_mainline::SigningKey::from_bytes(&[8; 32]);
+        MutableItem::new(&key, &bytes, sequence, None)
+    }
+
+    async fn find_and_count(
+        cache: &Mutex<Cache>,
+        name: Option<&str>,
+        fresh: &MutableItem,
+        lookups: &Cell<usize>,
+    ) -> Result<String, StatusCode> {
+        let lookup = async {
+            lookups.set(lookups.get() + 1);
+            Ok(fresh.clone())
+        };
+        find_target(cache, &site_name(name), "site", Instant::now(), lookup)
+            .await
+            .map_err(|error| error.status)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_missing_name_looks_the_key_up_once_per_interval() {
+        let cache = Mutex::new(Cache::default());
+        let lookups = Cell::new(0);
+        let apex = site_packet(1, &[(None, "apex.example")]);
+        let found = find_and_count(&cache, None, &apex, &lookups).await;
+        assert_eq!(found.as_deref(), Ok("apex.example"));
+        for name in ["missing", "other", "missing"] {
+            let found = find_and_count(&cache, Some(name), &apex, &lookups).await;
+            assert_eq!(found, Err(StatusCode::UNPROCESSABLE_ENTITY));
+        }
+        assert_eq!(lookups.get(), 1);
+        tokio::time::advance(REFRESH_INTERVAL).await;
+        let published = site_packet(2, &[(None, "apex.example"), (Some("chat"), "chat.example")]);
+        let found = find_and_count(&cache, Some("chat"), &published, &lookups).await;
+        assert_eq!(found.as_deref(), Ok("chat.example"));
+        let found = find_and_count(&cache, Some("missing"), &published, &lookups).await;
+        assert_eq!(found, Err(StatusCode::UNPROCESSABLE_ENTITY));
+        assert_eq!(lookups.get(), 2);
     }
 
     #[test]

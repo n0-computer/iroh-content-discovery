@@ -201,7 +201,8 @@ cached. Paths and queries are applied separately on each request. Cache misses
 perform a DHT lookup with a 60-second timeout. A newer packet may arrive
 after the gateway has selected and cached an answer. A cached packet without a
 target for the requested name is looked up again before the gateway answers
-`422`, so a newly published subdomain resolves at once.
+`422`, at most once every 10 seconds per key, so a newly published subdomain
+resolves within 10 seconds.
 
 An empty lookup can mean two things. Either no node has a packet for the
 key, or no node answered at all. The second case happens when outbound UDP is
