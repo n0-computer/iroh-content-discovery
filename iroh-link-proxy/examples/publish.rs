@@ -6,6 +6,7 @@ use std::{
     fs::OpenOptions,
     io::Write,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 use clap::Parser;
@@ -17,6 +18,9 @@ use n0_mainline::{Dht, SigningKey};
 
 /// Context for deriving the endpoint's key from the Pkarr key.
 const ENDPOINT_KEY_CONTEXT: &str = "iroh-link-proxy publish example 2026-12-19 endpoint key";
+
+/// Time an upload may stall between chunks before the proxy cuts it off.
+const REQUEST_BODY_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Parser)]
 #[command(about = "Publish a local website over iroh on pkarr.net until Ctrl-C")]
@@ -83,7 +87,7 @@ async fn main() -> Result<()> {
         (false, false) => Origins::new([(public_key, origin.clone())]),
         (false, true) => Origins::new([(public_key, origin.clone())]).with_host(OriginHost::Public),
     };
-    let proxy = UpstreamProxy::new(origins)?;
+    let proxy = UpstreamProxy::new(origins)?.with_request_body_timeout(Some(REQUEST_BODY_TIMEOUT));
     let router = Router::builder(endpoint.clone())
         .accept(ALPN, proxy)
         .spawn();

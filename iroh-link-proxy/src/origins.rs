@@ -26,6 +26,9 @@ pub enum OriginHost {
 /// Requests for any other authority, and CONNECT tunnels, are refused with 403
 /// Forbidden, so the endpoint cannot reach the rest of its network.
 ///
+/// Set a [request body timeout](crate::UpstreamProxy::with_request_body_timeout)
+/// on the proxy to cut off stalled uploads.
+///
 /// # Examples
 ///
 /// ```
