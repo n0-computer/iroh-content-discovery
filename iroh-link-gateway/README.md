@@ -83,8 +83,8 @@ Each of these prefixed hosts is its own browser site, with its own cookies and
 storage. Root-relative links inside a collection, such as `/style.css` in an
 HTML page, resolve within it. Listings served this way link to `/<path>`
 instead of `/blake3/<z32>/<path>`. A `blake3-` or `pkarr-` host with a
-malformed hash or key gets a `400`. Other hosts under `localhost` serve only
-the paths.
+malformed hash, key or subdomain gets a `400`. Other hosts under `localhost`
+serve only the paths.
 
 The older dotted hosts `<z32>.blake3.localhost` and
 `<public-key>.pkarr.localhost` put all hashes in one site and all keys in
