@@ -1,0 +1,45 @@
+# What n0-daemon's packaging needs to know about the gateway, beyond what the
+# binary says. Paths are relative to this file.
+name = "iroh-link-gateway"
+command = ["daemon"]
+maintainer = "n0 team <hello@n0.computer>"
+homepage = "https://github.com/n0-computer/iroh-content-discovery"
+license = "MIT OR Apache-2.0"
+description = "Local HTTP gateway for blake3.net and pkarr.net links, served from iroh peers"
+
+[linux]
+formats = ["deb", "rpm", "archlinux"]
+section = "net"
+# linux/copyright.py writes dist/copyright before the build.
+contents = [
+    { src = "../../iroh-link-gateway/README.md", dst = "/usr/share/doc/iroh-link-gateway/README.md" },
+    { src = "../../dist/copyright", dst = "/usr/share/doc/iroh-link-gateway/copyright", packager = "deb" },
+    { src = "../../iroh-link-gateway/LICENSE-APACHE", dst = "/usr/share/licenses/iroh-link-gateway/LICENSE-APACHE" },
+    { src = "../../iroh-link-gateway/LICENSE-MIT", dst = "/usr/share/licenses/iroh-link-gateway/LICENSE-MIT" },
+]
+
+[macos]
+bundle-id = "computer.n0.iroh-link-gateway"
+icon = "macos/AppIcon.icns"
+minimum = "13.0"
+start-stop = true
+welcome = "macos/resources/welcome.html"
+conclusion = "macos/resources/conclusion.html"
+hooks = { preinstall = "macos/scripts/preinstall", postinstall = "macos/scripts/postinstall" }
+
+[windows]
+# Never change the app id. Setup finds the installed version by it.
+app-id = "C56DC14F-B910-47E2-ACB3-908566548C46"
+publisher = "n0-computer"
+icon = "windows/iroh-link-gateway.ico"
+files = [
+    "../../iroh-link-gateway/README.md",
+    "../../iroh-link-gateway/LICENSE-APACHE",
+    "../../iroh-link-gateway/LICENSE-MIT",
+    "windows/iroh-link-gateway.ico",
+]
+start-stop = true
+extra = "windows/extra.iss"
+
+[smoke]
+check = "python smoke_check.py"

@@ -52,39 +52,33 @@ jobs:
           sudo apt-get update
           sudo apt-get install --yes musl-tools
           echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
-      - name: Install nfpm
-        if: runner.os == 'Linux'
-        env:
-          NFPM_VERSION: '2.47.0'
-          NFPM_ARCH: ${{ runner.arch == 'ARM64' && 'arm64' || 'x86_64' }}
-        run: |
-          archive="nfpm_${NFPM_VERSION}_Linux_${NFPM_ARCH}.tar.gz"
-          base="https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VERSION}"
-          curl --fail --silent --show-error --location --remote-name "$base/$archive" --remote-name "$base/checksums.txt"
-          grep " $archive\$" checksums.txt | sha256sum --check
-          sudo tar -xzf "$archive" -C /usr/local/bin nfpm
-          rm "$archive" checksums.txt
       - run: cargo test -p iroh-link-gateway --locked --bins --test process
       - run: cargo build --release --locked -p iroh-link-gateway --bins --target ${{ matrix.target }}
       - run: python packaging/gateway/stage.py ${{ matrix.target }}
-      - name: Build and test Windows installer
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          ./packaging/gateway/windows/build.ps1
-          ./packaging/gateway/windows/smoke.ps1
-      - name: Build and test macOS installer
-        if: runner.os == 'macOS'
-        run: |
-          python packaging/gateway/macos/build.py
-          python packaging/gateway/macos/smoke.py
-      - name: Build and test Linux archive and packages
+      - name: Build and test the Linux archive
         if: runner.os == 'Linux'
         run: |
           python packaging/gateway/linux/build.py ${{ matrix.target }}
           python packaging/gateway/linux/smoke.py
-          python packaging/gateway/linux/packages.py ${{ matrix.target }}
-          python packaging/gateway/linux/smoke_packages.py
+          python packaging/gateway/linux/copyright.py
+      - name: Read the version
+        id: version
+        shell: bash
+        run: python -c "import tomllib; print('version=' + tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])" >> "$GITHUB_OUTPUT"
+      # n0-daemon's packaging builds the packages or the installer from the
+      # staged binary, then installs, upgrades and removes each one. Its Arch
+      # Linux check needs an x86_64 container, so arm64 builds skip the checks.
+      - name: Build and test the packages
+        uses: n0-computer/n0-daemon/.github/actions/package@4cebf87011b090ec6351ee9d0fb946a621ff0275 # Frando/packaging
+        with:
+          config: packaging/gateway/package.toml
+          binaries: dist/gateway
+          version: ${{ steps.version.outputs.version }}
+          out: ${{ runner.temp }}/packages
+          smoke: ${{ matrix.target != 'aarch64-unknown-linux-musl' }}
+      - name: Collect the packages
+        shell: bash
+        run: python packaging/gateway/collect.py "$RUNNER_TEMP/packages"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gateway-${{ matrix.target }}
