@@ -4,7 +4,7 @@ name = "iroh-link-gateway"
 maintainer = "n0 team <hello@n0.computer>"
 description = "Local HTTP gateway for blake3.net and pkarr.net links, served from iroh peers"
 docs = ["../../iroh-link-gateway/README.md"]
-note = "The gateway listens on 127.0.0.1:45475. Links to blake3.net and pkarr.net also need the iroh link browser extension for Chrome, Brave or Firefox."
+note = "The gateway listens on 127.0.0.1:45475. Links to blake3.net and pkarr.net also need the iroh link browser extension. Get it for Chrome or Brave at https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd, and for Firefox see https://github.com/n0-computer/iroh-content-discovery/tree/main/iroh-link-extension#install-in-firefox."
 
 [linux]
 
