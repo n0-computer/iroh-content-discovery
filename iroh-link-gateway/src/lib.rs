@@ -812,7 +812,7 @@ impl HttpError {
 
     /// Creates the failure of a forwarded site, transient for a server error.
     #[cfg(feature = "proxy")]
-    fn site(status: StatusCode, message: String) -> Self {
+    fn site(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
         if status.is_server_error() {
             Self::transient(status, message, error_page::RETRY_SOON)
         } else {

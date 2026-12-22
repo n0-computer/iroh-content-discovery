@@ -1,5 +1,7 @@
 //! Forwarding of requests to websites served over iroh.
 
+use std::borrow::Cow;
+
 use axum::{
     Extension,
     body::Body,
@@ -14,7 +16,7 @@ use tracing::debug;
 
 use crate::{Gateway, HttpError, Subdomain, mainline::WARN_INTERVAL};
 
-/// Marks a response as a site's own, so the gateway leaves its CORS to the site.
+/// Marks a response for a site, so the gateway adds no CORS headers of its own.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SiteResponse;
 
@@ -51,7 +53,7 @@ pub(crate) async fn endpoint_site(
         .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid z-base-32 endpoint id"))?;
     let authority = site_authority(endpoint.as_bytes(), site);
     let destination = EndpointAuthority::new(endpoint, authority);
-    forward(&gateway, &destination, None, &target, request).await
+    Ok(forward(&gateway, &destination, None, &target, request).await)
 }
 
 /// Forwards `request` to `site`, at `target` relative to the site's root.
@@ -63,11 +65,12 @@ pub(crate) async fn forward(
     public_host: Option<&str>,
     target: &str,
     request: Request,
-) -> Result<Response, HttpError> {
+) -> Response {
     let (mut parts, body) = request.into_parts();
-    parts.uri = target
-        .parse()
-        .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid request target"))?;
+    let Ok(uri) = target.parse() else {
+        return fail(StatusCode::BAD_REQUEST, "invalid request target");
+    };
+    parts.uri = uri;
     // An endpoint site has no public name, so it sees the gateway's origin.
     let own_origin = parts
         .headers
@@ -80,31 +83,43 @@ pub(crate) async fn forward(
     }
     let (endpoint, authority) = (site.endpoint_id, &site.authority);
     debug!(%endpoint, %authority, target, "forwarding to a site over iroh");
-    let response = gateway
+    let sent = gateway
         .0
         .proxy
         .send_request(site, Request::from_parts(parts, body))
-        .await
-        .map_err(|error| {
+        .await;
+    let response = match sent {
+        Ok(response) => response,
+        Err(error) => {
             warn_every!(WARN_INTERVAL, %endpoint, %authority, %error, "forwarding to a site failed");
+            debug!(%endpoint, %authority, chain = %format_args!("{error:#}"), "forwarding to a site failed");
             let status = error.response_status().unwrap_or(StatusCode::BAD_GATEWAY);
             let message = match status {
-                StatusCode::GATEWAY_TIMEOUT => {
-                    "the endpoint of this site did not answer in time".to_owned()
+                StatusCode::GATEWAY_TIMEOUT => "the endpoint of this site did not answer in time",
+                status if status.is_client_error() => {
+                    "the gateway cannot forward this request to the site"
                 }
-                _ => format!("could not load the site over iroh: {error:#}"),
+                _ => "the connection to the endpoint of this site failed",
             };
-            HttpError::site(status, message)
-        })?;
+            return fail(status, message);
+        }
+    };
     let (mut parts, body) = response.into_parts();
     if let Some(error) = upstream_error(&parts.headers) {
         let status = parts.status;
         warn_every!(WARN_INTERVAL, %endpoint, %authority, %status, error, "the endpoint of a site failed a request");
         let message = format!("the endpoint of this site did not serve the request: {error}");
-        return Err(HttpError::site(status, message));
+        return fail(status, message);
     }
     parts.extensions.insert(SiteResponse);
-    Ok(Response::from_parts(parts, Body::new(body)))
+    Response::from_parts(parts, Body::new(body))
+}
+
+/// Returns a site failure as a response without CORS headers.
+fn fail(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Response {
+    let mut response = HttpError::site(status, message).into_response();
+    response.extensions_mut().insert(SiteResponse);
+    response
 }
 
 /// Returns the error type in the upstream proxy's `Proxy-Status` entry, if it failed the request.
@@ -143,5 +158,72 @@ fn rewrite_own_origin(headers: &mut HeaderMap, own: &str, public: &str) {
         if let Some(rewritten) = rewritten {
             headers.insert(name, rewritten);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{net::SocketAddr, time::Duration};
+
+    use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets};
+    use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, UdpClient};
+    use n0_mainline::Dht;
+    use tower::ServiceExt;
+
+    use super::*;
+
+    async fn setup_site() -> (Gateway, Endpoint, Endpoint) {
+        let upstream = Endpoint::builder(presets::Minimal)
+            .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+            .unwrap()
+            .alpns(vec![iroh_link_proxy::ALPN.to_vec()])
+            .bind()
+            .await
+            .unwrap();
+        let endpoint = Endpoint::builder(presets::Minimal)
+            .address_lookup(MemoryLookup::from_endpoint_info([upstream.addr()]))
+            .bind()
+            .await
+            .unwrap();
+        let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
+        let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
+        let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
+        (gateway, upstream, endpoint)
+    }
+
+    async fn request(gateway: &Gateway, upstream: &Endpoint, body: Body) -> Response {
+        let request = Request::post(format!("http://iroh-{}.localhost/", upstream.id().to_z32()))
+            .header(header::ORIGIN, "https://other.example")
+            .body(body)
+            .unwrap();
+        let response = gateway.router().oneshot(request);
+        tokio::time::timeout(Duration::from_secs(10), response)
+            .await
+            .unwrap()
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_site_failure_hides_its_cause_from_other_origins() {
+        let (gateway, upstream, endpoint) = setup_site().await;
+        let server = upstream.clone();
+        tokio::spawn(async move {
+            let connection = server.accept().await.unwrap().await.unwrap();
+            let _streams = connection.accept_bi().await.unwrap();
+            connection.close(1u32.into(), b"secret cause");
+        });
+        let response = request(&gateway, &upstream, Body::empty()).await;
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body, "the connection to the endpoint of this site failed");
+        endpoint.close().await;
+        upstream.close().await;
     }
 }
