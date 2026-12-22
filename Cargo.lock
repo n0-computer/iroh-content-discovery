@@ -1879,7 +1879,7 @@ dependencies = [
 [[package]]
 name = "iroh-proxy-utils"
 version = "0.3.0"
-source = "git+https://github.com/n0-computer/iroh-proxy-utils?rev=43800c1d2c833cec8b0126f9129385a7de6f8ebe#43800c1d2c833cec8b0126f9129385a7de6f8ebe"
+source = "git+https://github.com/n0-computer/iroh-proxy-utils?rev=23f5fb2dd71d12782c1af162e625b76abb562203#23f5fb2dd71d12782c1af162e625b76abb562203"
 dependencies = [
  "bytes",
  "derive_more",
@@ -1897,6 +1897,7 @@ dependencies = [
  "pin-project",
  "tokio",
  "tokio-util",
+ "tower-service",
  "tracing",
 ]
 
