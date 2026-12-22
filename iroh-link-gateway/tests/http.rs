@@ -11,6 +11,10 @@ use iroh_link_gateway::Gateway;
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, infohash_from_blake3};
 use n0_mainline::Dht;
 use reqwest::{Client, StatusCode};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 use udp_addr_index::{Limits, Server};
 
 mod common;
@@ -885,6 +889,24 @@ async fn run() {
             .unwrap();
         assert_eq!(res.status(), status, "{host}");
     }
+    let raw = |host: String, target: String| async move {
+        let mut stream = TcpStream::connect(listen_addr).await.unwrap();
+        let request = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8(response).unwrap()
+    };
+    let target = format!("/blake3/{website_hash}/index.html?x=");
+    let target = format!("{target}{}", "a".repeat(65534 - target.len()));
+    let text = String::from_utf8(text).unwrap();
+    let res = raw(listen_addr.to_string(), target.clone()).await;
+    assert!(res.starts_with("HTTP/1.1 200 "));
+    assert!(res.ends_with(&text));
+    let host = format!("{}:{}", subdomain(&collection_hash), listen_addr.port());
+    let res = raw(host, target).await;
+    assert!(res.starts_with("HTTP/1.1 414 "));
+    assert!(!res.contains(&text));
 
     shutdown_tx.send(()).unwrap();
     task.await.unwrap();

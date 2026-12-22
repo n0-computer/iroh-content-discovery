@@ -155,9 +155,10 @@ fn authority(request: &Request) -> Option<Authority> {
 
 /// Routes a request by its host name.
 ///
-/// `<kind>-<z32>.localhost` is rewritten to the path serving it. The dotted
-/// forms and the name with a trailing dot serve no content. They answer reads
-/// with a permanent redirect to it, and other methods with 405.
+/// `<kind>-<z32>.localhost` is rewritten to the path serving it, and gets 414
+/// if the rewritten target is too long. The dotted forms and the name with a
+/// trailing dot serve no content. They answer reads with a permanent redirect
+/// to it, and other methods with 405.
 pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     let Some(authority) = authority(&request) else {
         return next.run(request).await;
@@ -201,13 +202,20 @@ pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     } else {
         format!("/{kind}/{label}/{rest}")
     };
-    if let Ok(uri) = rewritten.parse::<Uri>() {
-        // The outer router records the original URI before this runs, so
-        // handlers reading it see the path they were routed by.
-        request.extensions_mut().insert(OriginalUri(uri.clone()));
-        *request.uri_mut() = uri;
-        request.extensions_mut().insert(Subdomain);
-    }
+    // A target near the limit of `Uri` outgrows it here. Passing it on as is
+    // would serve its path under this host.
+    let Ok(uri) = rewritten.parse::<Uri>() else {
+        let error = HttpError::new(
+            StatusCode::URI_TOO_LONG,
+            "URI too long for a gateway host name",
+        );
+        return error.into_response();
+    };
+    // The outer router records the original URI before this runs, so
+    // handlers reading it see the path they were routed by.
+    request.extensions_mut().insert(OriginalUri(uri.clone()));
+    *request.uri_mut() = uri;
+    request.extensions_mut().insert(Subdomain);
     next.run(request).await
 }
 
