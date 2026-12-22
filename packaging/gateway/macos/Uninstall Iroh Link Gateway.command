@@ -10,7 +10,7 @@ if [ "${1:-}" != '--yes' ]; then
     case "$answer" in y|Y|yes|YES) ;; *) exit 0 ;; esac
 fi
 app="$HOME/Applications/Iroh Link Gateway.app"
-"$app/Contents/MacOS/iroh-link-gateway" daemon uninstall --user --yes
+"$app/Contents/MacOS/iroh-link-gateway" daemon uninstall --user --yes --if-installed
 # Remove installed binaries, shortcuts, and extension copies from older versions; preserve settings and logs.
 /bin/rm -rf "$app" "$HOME/Applications/Iroh Link Gateway Extensions"
 /bin/rm -f "$HOME/Applications/Start Iroh Link Gateway.command" "$HOME/Applications/Stop Iroh Link Gateway.command"

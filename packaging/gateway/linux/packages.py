@@ -41,6 +41,16 @@ License: Apache-2.0
  found in /usr/share/common-licenses/Apache-2.0.
 """
 
+def units(staged, work):
+    """Writes the system and user units of the package, as n0-daemon makes them for /usr/bin."""
+    for kind in ['system', 'user']:
+        path = work / kind / 'iroh-link-gateway.service'
+        path.parent.mkdir()
+        subprocess.run([str(staged / 'iroh-link-gateway'), 'daemon', 'definition', f'--{kind}',
+                        '--binary', '/usr/bin/iroh-link-gateway', '-o', str(path)], check=True)
+        yield kind, path
+
+
 def config(target, work):
     staged = ROOT / 'dist/gateway' / target
     scripts = HERE / 'package-scripts'
@@ -50,9 +60,8 @@ def config(target, work):
         {'src': str(staged / 'README.md'), 'dst': '/usr/share/doc/iroh-link-gateway/README.md'},
         {'src': str(work / 'copyright'), 'dst': '/usr/share/doc/iroh-link-gateway/copyright', 'packager': 'deb'},
     ]
-    for kind in ['system', 'user']:
-        contents.append({'src': str(HERE / 'systemd' / kind / 'iroh-link-gateway.service'),
-                         'dst': f'/usr/lib/systemd/{kind}/iroh-link-gateway.service'})
+    for kind, unit in units(staged, work):
+        contents.append({'src': str(unit), 'dst': f'/usr/lib/systemd/{kind}/iroh-link-gateway.service'})
     for name in ['LICENSE-APACHE', 'LICENSE-MIT']:
         contents.append({'src': str(staged / name), 'dst': f'/usr/share/licenses/iroh-link-gateway/{name}'})
     return {

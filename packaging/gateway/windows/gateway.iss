@@ -66,19 +66,18 @@ begin
     Result := Code;
 end;
 
-// `daemon status` exits with 0 while the gateway runs, 3 while it is stopped, and 4 if it is not installed.
+// The binary of 0.2.1 and older has no daemon commands, so its launcher stops it.
 function StopGateway(): Boolean;
 var
   Code: Integer;
   Helper: String;
 begin
   Result := True;
-  // Versions before n0-daemon ran the gateway through a launcher.
   Helper := ExpandConstant('{app}\iroh-link-gateway-background.exe');
   if FileExists(Helper) then
-    Result := Exec(Helper, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
-  if Result and (Gateway('daemon status --user') = 0) then
-    Result := Gateway('daemon stop --user') = 0;
+    Result := Exec(Helper, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0)
+  else if FileExists(ExpandConstant('{app}\iroh-link-gateway.exe')) then
+    Result := Gateway('daemon stop --user --if-installed') = 0;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -89,13 +88,8 @@ begin
 end;
 
 function InitializeUninstall(): Boolean;
-var
-  Code: Integer;
 begin
-  Result := StopGateway();
-  Code := Gateway('daemon status --user');
-  if Result and ((Code = 0) or (Code = 3)) then
-    Result := Gateway('daemon uninstall --user --yes') = 0;
+  Result := Gateway('daemon uninstall --user --yes --if-installed') = 0;
   if not Result then
     SuppressibleMsgBox('The gateway could not be stopped. Close it and retry uninstalling. Your data has not been removed.', mbError, MB_OK, IDOK);
 end;

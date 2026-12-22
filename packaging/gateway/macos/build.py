@@ -40,7 +40,7 @@ with tempfile.TemporaryDirectory(prefix="iroh-link-gateway-pkg-") as temporary:
     shutil.copy2(root / "packaging/gateway/macos/AppIcon.icns", resources / "AppIcon.icns")
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(contents.parent)], check=True)
     # Start registers the LaunchAgent and Stop removes it, so a stopped gateway stays off at login.
-    commands = {"Start": "install --user --yes --inplace", "Stop": "uninstall --user --yes"}
+    commands = {"Start": "install --user --yes --inplace", "Stop": "uninstall --user --yes --if-installed"}
     for action, command in commands.items():
         script = applications / f"{action} Iroh Link Gateway.command"
         script.write_text('#!/bin/sh\nset -eu\n"$HOME/Applications/Iroh Link Gateway.app/Contents/MacOS/iroh-link-gateway" daemon ' + command + '\n')
