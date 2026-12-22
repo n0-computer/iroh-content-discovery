@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
 # Versions 0.2.1 and older ran the gateway through this launcher. Its
-# LaunchAgent goes before n0-daemon's install replaces it.
+# LaunchAgent goes before n0-daemon's install replaces it. Remove this script a
+# few releases after the switch to n0-daemon.
 helper="$HOME/Applications/Iroh Link Gateway.app/Contents/MacOS/iroh-link-gateway-background"
 if [ -x "$helper" ]; then
     "$helper" remove-agent

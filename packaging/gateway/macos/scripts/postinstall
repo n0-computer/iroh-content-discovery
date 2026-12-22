@@ -1,7 +1,8 @@
 #!/bin/sh
 set -eu
-# Older versions installed unpacked extension files here, and ran the gateway
-# through a launcher with its own lifecycle files.
+# Versions 0.2.1 and older installed unpacked extension files here, and ran the
+# gateway through a launcher with its own lifecycle files. Remove this script a
+# few releases after the switch to n0-daemon.
 app="$HOME/Applications/Iroh Link Gateway.app"
 /bin/rm -rf "$HOME/Applications/Iroh Link Gateway Extensions"
 /bin/rm -f "$app/Contents/MacOS/iroh-link-gateway-background"

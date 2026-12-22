@@ -18,6 +18,7 @@ resources = ["../../iroh-link-gateway/README.md"]
 start-stop = true
 welcome = "macos/resources/welcome.html"
 conclusion = "macos/resources/conclusion.html"
+# The hooks clean up after 0.2.1 and older. Remove them a few releases after the switch to n0-daemon.
 hooks = { preinstall = "macos/scripts/preinstall", postinstall = "macos/scripts/postinstall" }
 
 [windows]
@@ -30,6 +31,7 @@ start-stop = true
 shortcuts = [
     { name = "Install browser extension", file = "https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd" },
 ]
+# extra.iss upgrades from 0.2.1 and older. Remove it a few releases after the switch to n0-daemon.
 extra = "windows/extra.iss"
 
 [[windows.run]]
