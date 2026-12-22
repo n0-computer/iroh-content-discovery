@@ -67,6 +67,18 @@ impl Host {
         let Some(labels) = host.strip_suffix(LOCALHOST) else {
             return Self::Other;
         };
+        let (above, top) = match labels.rsplit_once('.') {
+            Some((above, top)) => (Some(above), top),
+            None => (None, labels),
+        };
+        // z-base-32 has no `-`, so the prefix ends at the first one.
+        let (kind, id) = match top.split_once('-') {
+            Some((prefix, id)) => (Kind::parse(prefix), Some(id)),
+            None => (Kind::parse(top), None),
+        };
+        let Some(kind) = kind else {
+            return Self::Other;
+        };
         // Browsers accept edge hyphens and long labels, DNS does not.
         let is_label = |label: &str| {
             !label.is_empty()
@@ -77,23 +89,12 @@ impl Host {
         if !labels.split('.').all(is_label) {
             return Self::Invalid;
         }
-        let (above, top) = match labels.rsplit_once('.') {
-            Some((above, top)) => (Some(above), top),
-            None => (None, labels),
-        };
-        // All names of a kind shared the site `<kind>.localhost` here.
-        if let Some(kind) = Kind::parse(top) {
+        let Some(id) = id else {
+            // All names of a kind shared the site `<kind>.localhost` here.
             return match above.and_then(|label| host_name(kind, label)) {
                 Some(to) => Self::Dotted { to },
                 None => Self::Invalid,
             };
-        }
-        // z-base-32 has no `-`, so the prefix ends at the first one.
-        let Some((kind, id)) = top
-            .split_once('-')
-            .and_then(|(prefix, id)| Some((Kind::parse(prefix)?, id)))
-        else {
-            return Self::Other;
         };
         // A path spells a site above the key as `<site>-<z32>`.
         let label = match above {
@@ -283,8 +284,21 @@ mod tests {
         let host = format!("blake3-{KEY}.localhost");
         assert_eq!(Host::parse(&host), name(Kind::Blake3, KEY));
         assert_eq!(Host::parse("localhost"), Host::Other);
-        assert_eq!(Host::parse("other.localhost"), Host::Other);
         assert_eq!(Host::parse("127.0.0.1"), Host::Other);
+    }
+
+    #[test]
+    fn other_localhost_names_are_other() {
+        for host in [
+            "other.localhost".to_owned(),
+            "my-.localhost".to_owned(),
+            "-my.localhost".to_owned(),
+            "a..b.localhost".to_owned(),
+            format!("{}.localhost", "a".repeat(64)),
+            format!("{KEY}.other.localhost"),
+        ] {
+            assert_eq!(Host::parse(&host), Host::Other, "{host}");
+        }
     }
 
     #[test]
@@ -294,10 +308,12 @@ mod tests {
             format!("site.pkarr-{KEY}.localhost"),
             format!("site.blake3-{KEY}.localhost"),
             format!("-site.pkarr-{KEY}.localhost"),
+            format!("{}.pkarr-{KEY}.localhost", "a".repeat(64)),
+            format!("a..pkarr-{KEY}.localhost"),
             "pkarr.localhost".to_owned(),
+            "pkarr-.localhost".to_owned(),
             "short.blake3.localhost".to_owned(),
-            "trailing-.localhost".to_owned(),
-            format!("{}.localhost", "a".repeat(64)),
+            format!("-{KEY}.blake3.localhost"),
         ] {
             assert_eq!(Host::parse(&host), Host::Invalid, "{host}");
         }

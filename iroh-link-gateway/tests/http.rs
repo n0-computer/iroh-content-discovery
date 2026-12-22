@@ -853,6 +853,18 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    for (host, status) in [
+        ("my-.localhost", StatusCode::NOT_FOUND),
+        ("blake3-.localhost", StatusCode::BAD_REQUEST),
+    ] {
+        let res = client
+            .get(format!("{base}/"))
+            .header("host", format!("{host}:{}", listen_addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status, "{host}");
+    }
 
     shutdown_tx.send(()).unwrap();
     task.await.unwrap();

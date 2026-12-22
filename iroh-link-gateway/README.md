@@ -83,8 +83,9 @@ The kind is a prefix of the label directly under `localhost`, so each hash
 and each key is its own browser site, with its own cookies and storage.
 Root-relative links inside a collection, such as `/style.css` in an HTML page,
 resolve within it. Listings served this way link to `/<path>` instead of
-`/blake3/<z32>/<path>`. Labels with a leading or trailing `-` or more than 63
-characters get a `400`.
+`/blake3/<z32>/<path>`. A host of these forms gets a `400` if a label starts or
+ends with `-` or has more than 63 characters. Other hosts under `localhost`
+serve only the paths.
 
 The older dotted hosts `<z32>.blake3.localhost` and
 `<public-key>.pkarr.localhost` made all hashes, and all keys, one site. They
