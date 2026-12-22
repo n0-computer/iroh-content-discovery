@@ -163,10 +163,10 @@ impl PkarrPublisher {
     pub fn set_https(
         &self,
         key: &SigningKey,
-        subdomain: Option<&Subdomain>,
+        subdomain: Option<Subdomain>,
         target: &str,
     ) -> Result<()> {
-        self.set_https_records(key, [(subdomain.copied(), target)])
+        self.set_https_records(key, [(subdomain, target)])
     }
 
     /// Updates the HTTPS records of a key together.
@@ -175,7 +175,8 @@ impl PkarrPublisher {
     ///
     /// # Errors
     ///
-    /// Leaves the packet unchanged if an update fails validation or the packet exceeds the size limit.
+    /// Leaves the packet unchanged if an update fails validation or the packet
+    /// exceeds the size limit.
     pub fn set_https_records<'a>(
         &self,
         key: &SigningKey,
@@ -242,7 +243,7 @@ impl PkarrPublisher {
     pub fn set_blake3(
         &self,
         key: &SigningKey,
-        subdomain: Option<&Subdomain>,
+        subdomain: Option<Subdomain>,
         hash: &[u8; 32],
     ) -> Result<()> {
         self.set_https(key, subdomain, &blake3_target(hash))
@@ -282,15 +283,12 @@ impl PkarrPublisher {
     pub fn remove_https(
         &self,
         public_key: &[u8; 32],
-        subdomain: Option<&Subdomain>,
+        subdomain: Option<Subdomain>,
     ) -> Result<bool> {
         let Ok(key) = PublicKey::from_bytes(public_key) else {
             return Ok(false);
         };
-        let name = PkarrName {
-            key,
-            subdomain: subdomain.copied(),
-        };
+        let name = PkarrName { key, subdomain };
         let mut packets = self
             .state
             .packets
@@ -497,7 +495,7 @@ mod tests {
         assert!(publisher.set_https(&key, None, "example.com").is_ok());
         assert!(
             publisher
-                .set_https(&key, Some(&www), "sub.example.com.")
+                .set_https(&key, Some(www), "sub.example.com.")
                 .is_ok()
         );
         assert!(publisher.set_blake3(&key, None, &[3; 32]).is_ok());
@@ -571,13 +569,13 @@ mod tests {
                 .clone()
         };
 
-        assert!(!publisher.remove_https(&public, Some(&chat)).unwrap());
+        assert!(!publisher.remove_https(&public, Some(chat)).unwrap());
         publisher
-            .set_https(&key, Some(&chat), "chat.example")
+            .set_https(&key, Some(chat), "chat.example")
             .unwrap();
         let with_chat = snapshot();
         assert_eq!(Packet::parse(&with_chat).unwrap().answers.len(), 3);
-        assert!(publisher.remove_https(&public, Some(&chat)).unwrap());
+        assert!(publisher.remove_https(&public, Some(chat)).unwrap());
         let without_chat = snapshot();
         assert_eq!(
             Packet::parse(&without_chat).unwrap().answers,
@@ -662,8 +660,8 @@ mod tests {
         };
         let chat: Subdomain = "chat".parse().unwrap();
         publisher.set_blake3(&key, None, &[1; 32]).unwrap();
-        publisher.set_blake3(&key, Some(&chat), &[2; 32]).unwrap();
-        publisher.set_blake3(&key, Some(&chat), &[3; 32]).unwrap();
+        publisher.set_blake3(&key, Some(chat), &[2; 32]).unwrap();
+        publisher.set_blake3(&key, Some(chat), &[3; 32]).unwrap();
         let mut expected = vec![
             (zone.clone(), blake3_target(&[1; 32])),
             (format!("chat.{zone}"), blake3_target(&[3; 32])),
@@ -671,10 +669,10 @@ mod tests {
         expected.sort();
         assert_eq!(records(), expected);
 
-        assert!(publisher.remove_https(&public, Some(&chat)).unwrap());
-        assert!(!publisher.remove_https(&public, Some(&chat)).unwrap());
+        assert!(publisher.remove_https(&public, Some(chat)).unwrap());
+        assert!(!publisher.remove_https(&public, Some(chat)).unwrap());
         assert_eq!(records(), [(zone.clone(), blake3_target(&[1; 32]))]);
-        publisher.set_blake3(&key, Some(&chat), &[3; 32]).unwrap();
+        publisher.set_blake3(&key, Some(chat), &[3; 32]).unwrap();
         assert_eq!(records(), expected);
 
         // The packet holds the apex and about nine subdomains. The subdomain
@@ -682,7 +680,7 @@ mod tests {
         let subdomain = |index: u8| format!("sub{index}").parse::<Subdomain>().unwrap();
         let mut added = 0;
         while publisher
-            .set_blake3(&key, Some(&subdomain(added)), &[added + 10; 32])
+            .set_blake3(&key, Some(subdomain(added)), &[added + 10; 32])
             .is_ok()
         {
             added += 1;
