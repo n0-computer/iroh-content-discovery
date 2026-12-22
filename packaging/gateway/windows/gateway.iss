@@ -43,11 +43,6 @@ Type: files; Name: "{localappdata}\iroh-link-gateway\launcher.lock"
 Type: files; Name: "{localappdata}\iroh-link-gateway\ready"
 Type: files; Name: "{localappdata}\iroh-link-gateway\stop"
 
-[Registry]
-; Versions before n0-daemon started the launcher at sign-in under this name.
-; The gateway now registers itself as "iroh-link-gateway".
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Iroh Link Gateway"; Flags: deletevalue
-
 [Icons]
 Name: "{group}\Install browser extension"; Filename: "https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd"
 Name: "{group}\Start gateway"; Filename: "{app}\iroh-link-gateway.exe"; Parameters: "daemon start --user"; WorkingDir: "{app}"; IconFilename: "{app}\iroh-link-gateway.ico"; Flags: runminimized

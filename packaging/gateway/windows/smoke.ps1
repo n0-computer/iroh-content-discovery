@@ -33,9 +33,8 @@ try {
     Status
     if (!(Test-Path "$app/iroh-link-gateway.exe")) { throw 'Missing iroh-link-gateway.exe' }
     if (Test-Path "$app/iroh-link-gateway-background.exe") { throw 'The old launcher remains' }
-    $startup = (Get-ItemProperty $run).'iroh-link-gateway'
+    $startup = (Get-ItemProperty $run).'Iroh Link Gateway'
     if ($startup -ne "`"$app\iroh-link-gateway.exe`"") { throw "Wrong login command: $startup" }
-    if (Get-ItemProperty $run -Name 'Iroh Link Gateway' -ErrorAction SilentlyContinue) { throw 'The old login entry remains' }
     Install 'upgrade'
     Status
     if ((Get-Content "$state/arguments.json" -Raw).Trim() -ne $settings) { throw 'Upgrade changed arguments' }
@@ -43,7 +42,7 @@ try {
     if (!$process.WaitForExit(120000)) { throw 'Uninstall timed out' }
     if ($process.ExitCode -ne 0) { throw 'Uninstall failed' }
     if ((Test-Path "$app/iroh-link-gateway.exe") -or (Listening 18080)) { throw 'Uninstall left gateway running or installed' }
-    if (Get-ItemProperty $run -Name 'iroh-link-gateway' -ErrorAction SilentlyContinue) { throw 'Login entry remains' }
+    if (Get-ItemProperty $run -Name 'Iroh Link Gateway' -ErrorAction SilentlyContinue) { throw 'Login entry remains' }
     if ((Get-Content "$state/arguments.json" -Raw).Trim() -ne $settings) { throw 'Uninstall removed settings' }
     Write-Host 'PASS: install, login registration, upgrade, stop, uninstall, settings retention'
 } finally {

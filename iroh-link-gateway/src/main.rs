@@ -23,6 +23,9 @@ use tracing::{info, warn};
 /// The name of the gateway's service, binary and directories.
 const NAME: &str = "iroh-link-gateway";
 
+/// The name users see, as in the Windows startup entry.
+const DISPLAY_NAME: &str = "Iroh Link Gateway";
+
 /// The launchd label, and the identifier of the macOS app bundle.
 const LABEL: &str = "computer.n0.iroh-link-gateway";
 
@@ -117,7 +120,8 @@ fn gateway_daemon() -> Daemon {
     Daemon::new(NAME)
         .label(LABEL)
         .bundle_identifier(LABEL)
-        .description("Iroh Link Gateway")
+        .display_name(DISPLAY_NAME)
+        .description(DISPLAY_NAME)
         .version(env!("CARGO_PKG_VERSION"))
         .start_record(true)
         .sandbox(true)
