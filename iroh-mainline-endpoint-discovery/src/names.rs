@@ -51,15 +51,6 @@ impl PkarrName {
         }
     }
 
-    /// Returns the hostname serving this name on the local gateway.
-    pub fn local_host(&self) -> String {
-        let key = self.key.to_z32();
-        match self.subdomain {
-            Some(subdomain) => format!("{subdomain}.pkarr-{key}.localhost"),
-            None => format!("pkarr-{key}.localhost"),
-        }
-    }
-
     /// Returns the HTTPS data of an Internet-class record matching this name.
     pub fn https_record<'a, 'packet>(
         &self,

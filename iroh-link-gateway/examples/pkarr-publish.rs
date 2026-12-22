@@ -7,6 +7,7 @@ use std::{
 };
 
 use clap::Parser;
+use iroh_link_gateway::local_host;
 use iroh_mainline_endpoint_discovery::{
     InvalidSubdomain, PKARR_DOMAIN, PkarrName, PkarrPublisher, Subdomain, pkarr_name,
 };
@@ -142,7 +143,7 @@ async fn main() -> Result<()> {
         publisher.publish_all().await?;
 
         for (name, _) in &names {
-            let host = name.local_host();
+            let host = local_host(name);
             println!("Published: https://{name}.{PKARR_DOMAIN}/");
             println!("  Local origin: http://{host}:{GATEWAY_PORT}/");
             println!("  Path: http://localhost:{GATEWAY_PORT}/pkarr/{name}/");

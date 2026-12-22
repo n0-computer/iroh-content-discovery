@@ -60,6 +60,7 @@ mod provider_cache;
 mod providers;
 mod ranges;
 use host::OwnOrigin;
+pub use host::local_host;
 pub use iroh_mainline_endpoint_discovery::{
     InvalidPkarrName, InvalidSubdomain, PkarrName, Subdomain,
 };

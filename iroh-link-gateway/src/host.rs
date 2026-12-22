@@ -69,8 +69,14 @@ impl Site {
 
     fn host(&self) -> String {
         match self {
-            Self::Blake3(hash) => format!("blake3-{hash}{LOCALHOST}"),
-            Self::Pkarr(name) => name.local_host(),
+            Self::Blake3(hash) => format!("{}-{hash}{LOCALHOST}", Kind::Blake3.as_str()),
+            Self::Pkarr(PkarrName { key, subdomain }) => {
+                let site = format!("{}-{}{LOCALHOST}", Kind::Pkarr.as_str(), key.to_z32());
+                match subdomain {
+                    Some(subdomain) => format!("{subdomain}.{site}"),
+                    None => site,
+                }
+            }
         }
     }
 
@@ -151,6 +157,11 @@ impl Host {
             None => Self::Invalid,
         }
     }
+}
+
+/// Returns the host serving `name` on the local gateway.
+pub fn local_host(name: &PkarrName) -> String {
+    Site::Pkarr(*name).host()
 }
 
 /// Returns the origin serving `label`, on `port` if one is given.
