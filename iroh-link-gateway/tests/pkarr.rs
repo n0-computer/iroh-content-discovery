@@ -362,6 +362,22 @@ async fn run() {
         "https://cached.example/other?x=1"
     );
 
+    // A subdomain published while its key's packet is cached resolves at once.
+    let site = SigningKey::from_bytes(&[45; 32]);
+    let apex = z32::encode(site.verifying_key().as_bytes());
+    publish_records(&publisher, &site, &[(&apex, "apex.example")], 300).await;
+    let response = client.get(format!("{base}/{apex}")).send().await.unwrap();
+    assert_eq!(response.headers()["location"], "https://apex.example/");
+    let chat = format!("chat.{apex}");
+    let records = [(apex.as_str(), "apex.example"), (&chat, "chat.example")];
+    publish_records(&publisher, &site, &records, 300).await;
+    let response = client
+        .get(format!("{base}/chat-{apex}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.headers()["location"], "https://chat.example/");
+
     shutdown.send(()).unwrap();
     task.await.unwrap();
     endpoint.close().await;

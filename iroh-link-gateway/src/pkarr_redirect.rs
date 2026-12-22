@@ -76,7 +76,7 @@ impl Cache {
         now: Instant,
     ) {
         // Using the minimum answer TTL is conservative when a packet contains
-        // multiple records. Zero TTL explicitly disables caching.
+        // multiple records. Zero TTL disables caching and drops an older entry.
         let ttl = Duration::from_secs(
             packet
                 .answers
@@ -87,7 +87,9 @@ impl Cache {
                 .into(),
         )
         .min(MAX_CACHE_TTL);
-        if !ttl.is_zero() {
+        if ttl.is_zero() {
+            self.0.pop(&key);
+        } else {
             self.0.put(key, (now + ttl, item));
         }
     }
@@ -128,54 +130,51 @@ pub(crate) async fn redirect(
         .lock()
         .expect("poisoned")
         .get(&key, Instant::now());
-    let cache_hit = cached.is_some();
-    let item = if let Some(item) = cached {
-        debug!(name = encoded, "Pkarr cache hit");
-        item
-    } else {
-        tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
-            .await
-            .map_err(|_| {
-                warn_every!(
-                    WARN_INTERVAL,
-                    name = encoded,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    "Pkarr lookup timed out"
-                );
-                HttpError::transient(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "Pkarr lookup timed out",
-                    RETRY_SOON,
-                )
-            })??
+    let authority = match &cached {
+        Some(item) => {
+            debug!(name = encoded, "Pkarr cache hit");
+            target(&parse_packet(item, encoded, started)?, &name)
+        }
+        None => None,
     };
-    let packet = Packet::parse(item.value()).map_err(|error| {
-        warn!(%error, "invalid Pkarr DNS packet");
-        HttpError::new(StatusCode::BAD_GATEWAY, "invalid Pkarr DNS packet")
-    })?;
-    debug!(
-        name = encoded,
-        sequence = item.seq(),
-        answers = packet.answers.len(),
-        elapsed_ms = started.elapsed().as_millis(),
-        "Pkarr DNS packet decoded"
-    );
-    if !cache_hit {
-        gateway.0.pkarr.lock().expect("poisoned").insert(
-            key,
-            item.clone(),
-            &packet,
-            Instant::now(),
-        );
-    }
-    let authority = target(&packet, &name).ok_or_else(|| {
-        debug!(name = encoded, "Pkarr packet has no usable target");
-        HttpError::new(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            "the Pkarr packet for this key has no usable target: \
-             no supported HTTPS record for this name",
-        )
-    })?;
+    // A packet cached before a name was published lacks the name, so a cache
+    // hit without a target is looked up again.
+    let authority = match authority {
+        Some(authority) => authority,
+        None => {
+            let item =
+                tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway.0.resolver.dht(), &key))
+                    .await
+                    .map_err(|_| {
+                        warn_every!(
+                            WARN_INTERVAL,
+                            name = encoded,
+                            elapsed_ms = started.elapsed().as_millis(),
+                            "Pkarr lookup timed out"
+                        );
+                        HttpError::transient(
+                            StatusCode::GATEWAY_TIMEOUT,
+                            "Pkarr lookup timed out",
+                            RETRY_SOON,
+                        )
+                    })??;
+            let packet = parse_packet(&item, encoded, started)?;
+            gateway.0.pkarr.lock().expect("poisoned").insert(
+                key,
+                item.clone(),
+                &packet,
+                Instant::now(),
+            );
+            target(&packet, &name).ok_or_else(|| {
+                debug!(name = encoded, "Pkarr packet has no usable target");
+                HttpError::new(
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    "the Pkarr packet for this key has no usable target: \
+                     no supported HTTPS record for this name",
+                )
+            })?
+        }
+    };
     // A content-addressed target is served here instead of being handed back
     // to the browser, so the key stays in the address bar and the bytes stay
     // verified.
@@ -220,6 +219,25 @@ pub(crate) async fn redirect(
 pub(crate) fn content_hash(authority: &str) -> Option<iroh_blobs::Hash> {
     let label = authority.strip_suffix(BLAKE3_DOMAIN)?.strip_suffix('.')?;
     parse_hash(label).ok()
+}
+
+fn parse_packet<'a>(
+    item: &'a MutableItem,
+    encoded: &str,
+    started: Instant,
+) -> Result<Packet<'a>, HttpError> {
+    let packet = Packet::parse(item.value()).map_err(|error| {
+        warn!(%error, "invalid Pkarr DNS packet");
+        HttpError::new(StatusCode::BAD_GATEWAY, "invalid Pkarr DNS packet")
+    })?;
+    debug!(
+        name = encoded,
+        sequence = item.seq(),
+        answers = packet.answers.len(),
+        elapsed_ms = started.elapsed().as_millis(),
+        "Pkarr DNS packet decoded"
+    );
+    Ok(packet)
 }
 
 fn parse_name(encoded: &str) -> Result<PkarrName, HttpError> {
@@ -546,9 +564,11 @@ mod tests {
                     .is_none()
             );
         }
-        let (item, bytes) = signed_packet(0);
-        let key = *item.key();
+        let (cached, bytes) = signed_packet(300);
+        let key = *cached.key();
         let mut cache = Cache::default();
+        cache.insert(key, cached, &Packet::parse(&bytes).unwrap(), now);
+        let (item, bytes) = signed_packet(0);
         cache.insert(key, item, &Packet::parse(&bytes).unwrap(), now);
         assert!(cache.get(&key, now).is_none());
     }

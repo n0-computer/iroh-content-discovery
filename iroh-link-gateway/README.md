@@ -199,7 +199,9 @@ in memory by public key (up to 1024 entries), for the minimum answer TTL capped 
 30 seconds. Cache hits do not extend expiry; zero-TTL records and errors are not
 cached. Paths and queries are applied separately on each request. Cache misses
 perform a DHT lookup with a 60-second timeout. A newer packet may arrive
-after the gateway has selected and cached an answer.
+after the gateway has selected and cached an answer. A cached packet without a
+target for the requested name is looked up again before the gateway answers
+`422`, so a newly published subdomain resolves at once.
 
 An empty lookup can mean two things. Either no node has a packet for the
 key, or no node answered at all. The second case happens when outbound UDP is
