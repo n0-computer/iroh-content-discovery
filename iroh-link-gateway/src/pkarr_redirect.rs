@@ -350,7 +350,7 @@ fn is_well_formed(item: &MutableItem, key: &[u8; 32]) -> bool {
     is_well_formed
 }
 
-/// Returns the lowest-priority supported HTTPS target for a name.
+/// Returns the supported HTTPS target with the smallest priority value.
 pub(crate) fn target(packet: &Packet<'_>, name: &PkarrName) -> Option<String> {
     packet
         .answers
@@ -555,11 +555,6 @@ mod tests {
 
     #[test]
     fn dns_targets_and_validation() {
-        use simple_dns::{
-            CLASS, ResourceRecord,
-            rdata::{HTTPS, RData},
-        };
-
         let apex = PkarrName {
             key: iroh::SecretKey::from_bytes(&[7; 32]).public(),
             subdomain: None,

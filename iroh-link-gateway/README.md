@@ -174,14 +174,14 @@ cargo run -p iroh-link-gateway --example pkarr-publish -- example.com --key-file
 The example creates the file if missing (mode `0600` on Unix), or reads its
 32-byte secret key. Restart with the same key file and a different hostname to
 update the destination. Stop the old publisher before changing the target.
-It republishes every ten minutes, retries transient failures after thirty
-seconds, and exits on Ctrl-C or a sequence conflict. Stopping does not delete
-the record immediately; the DHT eventually expires it without republication.
+Once the initial publication succeeds, the example republishes every ten
+minutes and retries failures after thirty seconds. Stop it with Ctrl-C.
+The DHT expires the record after republication stops.
 
 `/pkarr/<public-key>` and `/pkarr/<public-key>/path?query` resolve a Pkarr
 public key (canonical lowercase z-base-32) through the same Mainline node.
-On a cache miss, the gateway uses the first verified BEP44 item returned by
-Mainline; it does not wait for the full lookup to finish. `n0-mainline` verifies
+On a cache miss, the gateway starts a 300 ms window when the first verified
+BEP 44 item arrives. It uses the highest sequence number seen in that window. `n0-mainline` verifies
 the signature, and `simple-dns` decodes the value's `HTTPS` records. No
 `pkarr` client or additional DHT implementation is used. It selects the supported
 target with the lowest priority. A target of the form `<hash>.blake3.net`
@@ -198,8 +198,8 @@ signed record can change the destination. The gateway caches successful signed p
 in memory by public key (up to 1024 entries), for the minimum answer TTL capped at
 30 seconds. Cache hits do not extend expiry; zero-TTL records and errors are not
 cached. Paths and queries are applied separately on each request. Cache misses
-perform a DHT lookup with a 60-second timeout. The first response can be an older
-signed version. This favors latency over a search for the newest version.
+perform a DHT lookup with a 60-second timeout. A newer packet may arrive
+after the gateway has selected and cached an answer.
 
 An empty lookup can mean two things. Either no node has a packet for the
 key, or no node answered at all. The second case happens when outbound UDP is

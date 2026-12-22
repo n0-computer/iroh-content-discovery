@@ -32,7 +32,7 @@ use iroh_blobs::Hash;
 use iroh_mainline_endpoint_discovery::{AddrIndexError, SignedRecord, infohash_from_blake3};
 use n0_future::{BufferedStreamExt, StreamExt, stream};
 use simple_dns::{
-    Packet,
+    Label, Packet,
     rdata::{RData, SVCB, SVCParam},
 };
 use tokio::{sync::mpsc, time::Instant};
@@ -600,26 +600,28 @@ fn format_age(seconds: u64) -> String {
 fn text(key: &str, bytes: &[u8]) -> Result<String, String> {
     use std::fmt::Write;
     let packet = Packet::parse(bytes).map_err(|e| e.to_string())?;
-    let suffix = format!(".{key}");
     let mut text = String::new();
     for record in &packet.answers {
-        let name = record.name.to_string();
-        let owner = if name.eq_ignore_ascii_case(key) {
+        let (_, labels) = record
+            .name
+            .get_labels()
+            .split_last()
+            .filter(|(zone, _)| zone.as_ref().eq_ignore_ascii_case(key.as_bytes()))
+            .ok_or("record owner must be within this Pkarr key")?;
+        let owner = if labels.is_empty() {
             "@".to_owned()
         } else {
-            let cut = name.len().checked_sub(suffix.len());
-            match cut.and_then(|cut| Some((name.get(..cut)?, name.get(cut..)?))) {
-                Some((label, rest)) if !label.is_empty() && rest.eq_ignore_ascii_case(&suffix) => {
-                    label.to_owned()
-                }
-                _ => return Err("record owner must be within this pkarr name".into()),
-            }
+            dns_name(labels)
         };
+        let class = record.class;
         let ttl = record.ttl;
         let (kind, data) = match &record.rdata {
             RData::A(a) => ("A".to_owned(), Ipv4Addr::from(a.address).to_string()),
             RData::AAAA(a) => ("AAAA".to_owned(), Ipv6Addr::from(a.address).to_string()),
-            RData::CNAME(cname) => ("CNAME".to_owned(), format!("{}.", cname.0)),
+            RData::CNAME(cname) => (
+                "CNAME".to_owned(),
+                format!("{}.", dns_name(cname.0.get_labels())),
+            ),
             RData::TXT(txt) => {
                 let parts: Vec<_> = txt
                     .iter_raw()
@@ -657,14 +659,15 @@ fn text(key: &str, bytes: &[u8]) -> Result<String, String> {
             other => {
                 writeln!(
                     text,
-                    "; {owner} {ttl} IN {:?} (not shown)",
+                    "; {owner} {ttl} {class:?} {:?} (not shown)",
                     other.type_code()
                 )
-                .expect("writing to a String");
+                .map_err(|error| error.to_string())?;
                 continue;
             }
         };
-        writeln!(text, "{owner} {ttl} IN {kind} {data}").expect("writing to a String");
+        writeln!(text, "{owner} {ttl} {class:?} {kind} {data}")
+            .map_err(|error| error.to_string())?;
     }
     Ok(text)
 }
@@ -672,7 +675,7 @@ fn text(key: &str, bytes: &[u8]) -> Result<String, String> {
 /// Renders SVCB or HTTPS data as `priority target. key=value ...`.
 fn svcb(svcb: &SVCB<'_>) -> String {
     let join = |items: Vec<String>| items.join(",");
-    let mut out = format!("{} {}.", svcb.priority, svcb.target);
+    let mut out = format!("{} {}.", svcb.priority, dns_name(svcb.target.get_labels()));
     for param in svcb.iter_params() {
         out.push(' ');
         out.push_str(&match param {
@@ -710,6 +713,25 @@ fn svcb(svcb: &SVCB<'_>) -> String {
     out
 }
 
+fn dns_name(labels: &[Label<'_>]) -> String {
+    use std::fmt::Write;
+
+    let mut name = String::new();
+    for (index, label) in labels.iter().enumerate() {
+        if index != 0 {
+            name.push('.');
+        }
+        for &byte in label.as_ref() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+                name.push(char::from(byte));
+            } else {
+                let _ = write!(name, "\\{byte:03}");
+            }
+        }
+    }
+    name
+}
+
 /// Quotes a character string, escaping what the zone parser would interpret.
 fn quote(bytes: &[u8]) -> String {
     let mut quoted = String::from('"');
@@ -737,6 +759,34 @@ mod tests {
     use super::*;
 
     const KEY: &str = "5ti57aszf7kaicsncb4wgigkf9bju39kofiz8dthwdujkmz85u8y";
+
+    #[test]
+    fn zone_rendering_preserves_dns_classes_and_label_boundaries() {
+        let mut packet = Packet::new_reply(0);
+        let owner = DnsName::new_with_labels(&[
+            Label::new_unchecked(&b"chat.ops"[..]),
+            Label::new_unchecked(KEY.as_bytes()),
+        ]);
+        let data = DnsRData::TXT(TXT::new().with_string("hello").unwrap());
+        packet
+            .answers
+            .push(ResourceRecord::new(owner, CLASS::CH, 300, data.clone()));
+        let bytes = packet.build_bytes_vec().unwrap();
+        assert_eq!(
+            text(KEY, &bytes).unwrap(),
+            "chat\\046ops 300 CH TXT \"hello\"\n"
+        );
+
+        let owner = format!("chat.{KEY}");
+        packet.answers = vec![ResourceRecord::new(
+            DnsName::new_with_labels(&[Label::new_unchecked(owner.as_bytes())]),
+            CLASS::IN,
+            300,
+            data,
+        )];
+        let bytes = packet.build_bytes_vec().unwrap();
+        assert!(text(KEY, &bytes).is_err());
+    }
 
     #[test]
     fn records_render_like_the_iroh_share_gui() {
