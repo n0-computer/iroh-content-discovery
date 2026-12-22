@@ -13,8 +13,8 @@ https://<public-key>.pkarr.net/path/to/file?x=1
 
 The hash is a 52-character lowercase z-base-32 encoded BLAKE3 digest, and the
 public key has the same shape. Browsers resolve `*.localhost` to the loopback
-address, so each hash and each key is its own site, and root-relative
-links inside a collection resolve within it. A collection root shows an index
+address. Each hash and each key is its own site, and root-relative links
+inside a collection resolve within it. A collection root shows an index
 at the bare URL. Query strings and paths are retained. The apexes
 `https://blake3.net/` and `https://pkarr.net/` stay untouched so they can
 host instructions or an extension download page. Other hosts, nested

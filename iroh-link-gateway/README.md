@@ -79,33 +79,33 @@ http://blake3-<z32>.localhost:45475/<dir>/<name>
 http://pkarr-<public-key>.localhost:45475/
 ```
 
-The kind is a prefix of the label directly under `localhost`, so each hash
-and each key is its own browser site, with its own cookies and storage.
-Root-relative links inside a collection, such as `/style.css` in an HTML page,
-resolve within it. Listings served this way link to `/<path>` instead of
-`/blake3/<z32>/<path>`. A host of these forms gets a `400` if a label starts or
-ends with `-` or has more than 63 characters. Other hosts under `localhost`
-serve only the paths.
+Each of these prefixed hosts is its own browser site, with its own cookies and
+storage. Root-relative links inside a collection, such as `/style.css` in an
+HTML page, resolve within it. Listings served this way link to `/<path>`
+instead of `/blake3/<z32>/<path>`. A `blake3-` or `pkarr-` host with a
+malformed hash or key gets a `400`. Other hosts under `localhost` serve only
+the paths.
 
 The older dotted hosts `<z32>.blake3.localhost` and
-`<public-key>.pkarr.localhost` made all hashes, and all keys, one site. They
-now serve no content. GET and HEAD requests get a `301` to the prefixed host,
-with the path and query kept, and other methods get a `405`. Existing browser
-caches and service workers can keep serving a legacy origin until its site
-data is cleared. Update the gateway before updating the extension.
+`<public-key>.pkarr.localhost` put all hashes in one site and all keys in
+another. They now serve no content. GET and HEAD requests get a `301` to the
+prefixed host, with the port, path and query kept. Other methods get a `405`.
+A browser cache or service worker can keep serving pages of a dotted host
+until its site data is cleared. Update the gateway before updating the
+extension.
 
 A prefixed host with a trailing dot, such as `blake3-<z32>.localhost.`, is
-another origin to browsers. It answers like the dotted hosts, with a `301` to
-the host without the dot.
+another origin to browsers. The gateway treats it like a dotted host and
+redirects to the host without the dot.
 
 The `/blake3` and `/pkarr` paths share one origin for all content. A browser
-page load sent to `localhost`, `localhost.`, `127.0.0.1` or `[::1]` answers
-`307` to the subdomain, and one sent to any other host does not. A page load
-is a GET or HEAD request with `Sec-Fetch-Mode: navigate` and
-`Sec-Fetch-Dest: document`, without `?download`. All other responses carry
-`Content-Security-Policy: sandbox allow-downloads`: pages there render without
-scripts, forms or storage. The paths stay for downloads and for tools such as
-wget, which cannot resolve subdomains of `localhost` on every system.
+page load of a path on `localhost`, `localhost.`, `127.0.0.1` or `[::1]` gets
+a `307` to the prefixed host. A page load is a GET or HEAD request with
+`Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, without
+`?download`. Other responses on the paths, except error pages, carry
+`Content-Security-Policy: sandbox allow-downloads`, so pages there render
+without scripts, forms or storage. The paths stay for downloads and for tools
+such as wget, which cannot resolve subdomains of `localhost` on every system.
 
 `<z32>` is the canonical lowercase **z-base-32 encoding of the 32-byte BLAKE3
 hash** (52 characters), not hex or RFC 4648 base32. In Rust:

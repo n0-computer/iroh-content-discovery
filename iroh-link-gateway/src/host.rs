@@ -1,4 +1,4 @@
-//! Host names that give each hash and key its own browser site.
+//! Host names giving each hash and key its own browser site.
 
 use axum::{
     extract::{OriginalUri, Request},
@@ -17,7 +17,7 @@ const LOCALHOST: &str = ".localhost";
 pub(crate) const PAGE_LOAD_VARY: HeaderValue =
     HeaderValue::from_static("sec-fetch-mode, sec-fetch-dest");
 
-/// The longest label DNS allows. Chrome refuses longer ones, Firefox does not.
+/// The longest label DNS allows.
 const MAX_LABEL: usize = 63;
 
 /// A kind of name, written as a host label prefix and as a path segment.
@@ -84,7 +84,7 @@ impl Host {
         let Some(kind) = kind else {
             return Self::Other;
         };
-        // Browsers accept edge hyphens and long labels, DNS does not.
+        // DNS refuses edge hyphens and long labels, but browsers can send them.
         let is_label = |label: &str| {
             !label.is_empty()
                 && label.len() <= MAX_LABEL
@@ -95,7 +95,7 @@ impl Host {
             return Self::Invalid;
         }
         let Some(id) = id else {
-            // All names of a kind shared the site `<kind>.localhost` here.
+            // The dotted form put all names of a kind in the site `<kind>.localhost`.
             return match above.and_then(|label| host_name(kind, label)) {
                 Some(to) => Self::Moved { to },
                 None => Self::Invalid,
@@ -155,10 +155,10 @@ fn authority(request: &Request) -> Option<Authority> {
 
 /// Routes a request by its host name.
 ///
-/// `<kind>-<z32>.localhost` is rewritten to the path serving it, and gets 414
-/// if the rewritten target is too long. The dotted forms and the name with a
-/// trailing dot serve no content. They answer reads with a permanent redirect
-/// to it, and other methods with 405.
+/// `<kind>-<z32>.localhost` is rewritten to the path serving it. The dotted
+/// form and the name with a trailing dot answer GET and HEAD with a 301 to
+/// that host, and other methods with 405. A malformed name gets 400, and a
+/// rewritten target too long for `Uri` gets 414.
 pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     let Some(authority) = authority(&request) else {
         return next.run(request).await;
@@ -202,8 +202,8 @@ pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     } else {
         format!("/{kind}/{label}/{rest}")
     };
-    // A target near the limit of `Uri` outgrows it here. Passing it on as is
-    // would serve its path under this host.
+    // The rewritten target can exceed the length limit of `Uri`. The request
+    // must not go on unchanged, since its path can name another hash or key.
     let Ok(uri) = rewritten.parse::<Uri>() else {
         let error = HttpError::new(
             StatusCode::URI_TOO_LONG,

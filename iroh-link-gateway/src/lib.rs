@@ -208,12 +208,13 @@ impl Gateway {
     ///
     /// Requests to `http://blake3-{z32}.localhost/{path}` and
     /// `http://pkarr-{z32}.localhost/{path}` are handled like the matching
-    /// path, giving each hash and key its own browser site. Reads of the dotted
-    /// forms `{z32}.blake3.localhost` and `{z32}.pkarr.localhost`, and of any
-    /// of these hosts with a trailing dot, redirect there permanently, and
-    /// other methods get 405. Page loads of the paths redirect there too when
-    /// sent to `localhost`, `localhost.`, `127.0.0.1` or `[::1]`. Other
-    /// responses to the paths are sandboxed, since they all share one origin.
+    /// path, giving each hash and key its own browser site. The dotted hosts
+    /// `{z32}.blake3.localhost` and `{z32}.pkarr.localhost`, and these hosts
+    /// with a trailing dot, answer GET and HEAD with a 301 to the prefixed
+    /// host. Other methods get 405. Browser page loads of the paths sent to
+    /// `localhost`, `localhost.`, `127.0.0.1` or `[::1]` get a 307 to the
+    /// prefixed host. Other responses to the paths, except error pages, are
+    /// sandboxed, since the paths share one origin.
     pub fn router(&self) -> Router {
         let routes = Router::new()
             .route("/pkarr/{key}", get(pkarr_redirect::redirect))
@@ -836,7 +837,7 @@ async fn sandbox_path_routes(mut request: Request, next: Next) -> Response {
         let headers = response.headers_mut();
         headers.insert(header::CONTENT_SECURITY_POLICY, PATH_SANDBOX);
         headers.remove(header::SET_COOKIE);
-        // Page loads of the same URL get a redirect, see `host::redirect_page_loads`.
+        // A page load of the same URL can get a redirect from `host::redirect_page_loads`.
         headers.append(header::VARY, host::PAGE_LOAD_VARY);
     }
     response
