@@ -2,10 +2,12 @@
 
 use axum::{
     extract::{OriginalUri, Request},
-    http::{HeaderMap, HeaderValue, StatusCode, Uri, header, uri::Authority},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header, uri::Authority},
     middleware::Next,
     response::{IntoResponse, Response},
 };
+
+use percent_encoding::percent_decode_str;
 
 use crate::{HttpError, has_flag, parse_z32_bytes};
 
@@ -163,6 +165,13 @@ pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
             return error.into_response();
         }
         Host::Dotted { to } => {
+            if !is_read(request.method()) {
+                return (
+                    StatusCode::METHOD_NOT_ALLOWED,
+                    [(header::ALLOW, "GET, HEAD")],
+                )
+                    .into_response();
+            }
             let location = match authority.port_u16() {
                 Some(port) => format!("http://{to}:{port}{path_and_query}"),
                 None => format!("http://{to}{path_and_query}"),
@@ -192,12 +201,10 @@ pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     next.run(request).await
 }
 
-/// Redirects browser page loads of `/<kind>/<label>/...` to the name's own origin.
-///
-/// Tools, downloads and subresources still get the bytes. Many clients
-/// outside browsers cannot resolve subdomains of `localhost`.
+/// Redirects browser page loads from standard loopback hosts to the name's own origin.
 pub(crate) async fn redirect_page_loads(request: Request, next: Next) -> Response {
     if request.extensions().get::<Subdomain>().is_some()
+        || !is_read(request.method())
         || !is_page_load(request.headers())
         || has_flag(request.uri().query(), "download")
     {
@@ -213,8 +220,23 @@ pub(crate) async fn redirect_page_loads(request: Request, next: Next) -> Respons
         return next.run(request).await;
     };
     let (label, path) = rest.split_once('/').unwrap_or((rest, ""));
-    let port = authority(&request).and_then(|authority| authority.port_u16());
-    let Some(origin) = origin(kind, label, port) else {
+    let Some(authority) = authority(&request) else {
+        return next.run(request).await;
+    };
+    if !matches!(
+        authority.host().to_ascii_lowercase().as_str(),
+        "localhost" | "localhost." | "127.0.0.1" | "[::1]"
+    ) {
+        return next.run(request).await;
+    }
+    let label = match kind {
+        Kind::Blake3 => match percent_decode_str(label).decode_utf8() {
+            Ok(label) => label,
+            Err(_) => return next.run(request).await,
+        },
+        Kind::Pkarr => label.into(),
+    };
+    let Some(origin) = origin(kind, &label, authority.port_u16()) else {
         return next.run(request).await;
     };
     let mut location = format!("{origin}/{path}");
@@ -229,6 +251,10 @@ pub(crate) async fn redirect_page_loads(request: Request, next: Next) -> Respons
         .into_response();
     response.headers_mut().insert(header::VARY, PAGE_LOAD_VARY);
     response
+}
+
+fn is_read(method: &Method) -> bool {
+    matches!(*method, Method::GET | Method::HEAD)
 }
 
 /// Returns whether `headers` belong to a browser loading a top-level page.

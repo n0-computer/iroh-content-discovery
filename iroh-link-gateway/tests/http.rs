@@ -683,6 +683,32 @@ async fn run() {
             listen_addr.port()
         )
     );
+    let first = collection_hash.as_bytes()[0];
+    let encoded = format!("%{first:02X}{}", &collection_hash[1..]);
+    let res = page_load(format!("{base}/blake3/{encoded}/notes/?sizes"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+    let res = page_load(format!("{collection_url}/notes/?sizes"))
+        .header("host", format!("127.0.0.2:{}", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()["content-security-policy"],
+        "sandbox allow-downloads"
+    );
+    let res = no_redirect
+        .post(format!("{collection_url}/notes/"))
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
     let res = page_load(format!("{collection_url}/notes/hello%20world.txt?download"))
         .send()
         .await
