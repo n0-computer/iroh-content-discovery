@@ -102,10 +102,11 @@ The `/blake3` and `/pkarr` paths share one origin for all content. A browser
 page load of a path on `localhost`, `localhost.`, `127.0.0.1` or `[::1]` gets
 a `307` to the prefixed host. A page load is a GET or HEAD request with
 `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, without
-`?download`. Other responses on the paths, except error pages, carry
-`Content-Security-Policy: sandbox allow-downloads`, so pages there render
-without scripts, forms or storage. The paths stay for downloads and for tools
-such as wget, which cannot resolve subdomains of `localhost` on every system.
+`?download`, and on `/pkarr` without `?debug`. Other responses on the paths,
+except error pages, carry `Content-Security-Policy: sandbox allow-downloads`,
+so pages there render without scripts, forms or storage. The paths stay for
+downloads and for tools such as wget, which cannot resolve subdomains of
+`localhost` on every system.
 
 `<z32>` is the canonical lowercase **z-base-32 encoding of the 32-byte BLAKE3
 hash** (52 characters), not hex or RFC 4648 base32. In Rust:

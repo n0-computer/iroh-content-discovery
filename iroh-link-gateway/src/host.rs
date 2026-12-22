@@ -296,6 +296,10 @@ pub(crate) async fn redirect_page_loads(request: Request, next: Next) -> Respons
             Ok(label) => label,
             Err(_) => return next.run(request).await,
         },
+        // On the key's host the flag goes to the site, so the Pkarr page stays on the path.
+        Kind::Pkarr if has_flag(request.uri().query(), "debug") => {
+            return next.run(request).await;
+        }
         Kind::Pkarr => label.into(),
         // An endpoint site has no path form.
         Kind::Iroh => return next.run(request).await,

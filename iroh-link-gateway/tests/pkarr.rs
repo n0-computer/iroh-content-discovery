@@ -153,8 +153,34 @@ async fn run() {
         );
         assert_eq!(response.headers()["cache-control"], "no-store");
     }
-    // The per-key origin resolves the same record as the path route.
     let encoded_key = z32::encode(key.verifying_key().as_bytes());
+    let page_load = |url: String| {
+        client
+            .get(url)
+            .header("host", format!("localhost:{}", listen_addr.port()))
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document")
+    };
+    let response = page_load(format!("{url}/a?b")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(
+        response.headers()["location"],
+        format!(
+            "http://pkarr-{encoded_key}.localhost:{}/a?b",
+            listen_addr.port()
+        )
+    );
+    let mut response = page_load(format!("{url}/?debug")).send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()["content-security-policy"],
+        "sandbox allow-downloads"
+    );
+    let head = response.chunk().await.unwrap().unwrap();
+    let title = format!("<title>Pkarr {encoded_key}</title>");
+    assert!(String::from_utf8_lossy(&head).contains(&title));
+    drop(response);
+    // The per-key origin resolves the same record as the path route.
     let host = format!("pkarr-{encoded_key}.localhost");
     let dotted = format!("{encoded_key}.pkarr.localhost");
     let origin_client = client_builder()
