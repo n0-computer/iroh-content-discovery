@@ -208,10 +208,12 @@ impl Gateway {
     ///
     /// Requests to `http://blake3-{z32}.localhost/{path}` and
     /// `http://pkarr-{z32}.localhost/{path}` are handled like the matching
-    /// path, giving each hash and key its own browser site. The dotted forms
-    /// `{z32}.blake3.localhost` and `{z32}.pkarr.localhost` redirect there
-    /// permanently. Page loads of the paths redirect there too, and other
-    /// responses to the paths are sandboxed, since they all share one origin.
+    /// path, giving each hash and key its own browser site. Reads of the dotted
+    /// forms `{z32}.blake3.localhost` and `{z32}.pkarr.localhost` redirect
+    /// there permanently, and other methods get 405. Page loads of the paths
+    /// redirect there too when sent to `localhost`, `localhost.`, `127.0.0.1`
+    /// or `[::1]`. Other responses to the paths are sandboxed, since they all
+    /// share one origin.
     pub fn router(&self) -> Router {
         let routes = Router::new()
             .route("/pkarr/{key}", get(pkarr_redirect::redirect))

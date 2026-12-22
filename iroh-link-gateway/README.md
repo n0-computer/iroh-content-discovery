@@ -38,8 +38,9 @@ temporary disk-backed store cleaned up on normal shutdown. The example may use
 additional disk space roughly equal to the file size.
 
 Omit the file argument for a quick text greeting. Use `--port 8081` if needed,
-and set the same port in the extension. The printed loopback URLs also work without the extension. Stop any other gateway on that port first.
-Ctrl-C stops the demo.
+and set the same port in the extension. The printed loopback URLs also work
+without the extension. Stop any other gateway on that port first. Ctrl-C stops
+the demo.
 
 For an isolated run without public DHT or relay services, opt in explicitly:
 
@@ -87,18 +88,19 @@ characters get a `400`.
 
 The older dotted hosts `<z32>.blake3.localhost` and
 `<public-key>.pkarr.localhost` made all hashes, and all keys, one site. They
-now answer `301` to the prefixed host, with the path and query kept, and serve
-no content. Existing browser caches and service workers can keep serving a legacy
-origin until its site data is cleared. Update the gateway before updating the
-extension.
+now serve no content. GET and HEAD requests get a `301` to the prefixed host,
+with the path and query kept, and other methods get a `405`. Existing browser
+caches and service workers can keep serving a legacy origin until its site
+data is cleared. Update the gateway before updating the extension.
 
 The `/blake3` and `/pkarr` paths share one origin for all content. A browser
-page load via `localhost`, `127.0.0.1`, or `::1` answers `307` to the subdomain. It is a GET or HEAD request with
-`Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, without
-`?download`. All other responses carry `Content-Security-Policy: sandbox allow-downloads`: pages
-there render without scripts, forms or storage. The paths stay for downloads
-and for tools such as wget, which cannot resolve subdomains of `localhost` on
-every system.
+page load sent to `localhost`, `localhost.`, `127.0.0.1` or `[::1]` answers
+`307` to the subdomain, and one sent to any other host does not. A page load
+is a GET or HEAD request with `Sec-Fetch-Mode: navigate` and
+`Sec-Fetch-Dest: document`, without `?download`. All other responses carry
+`Content-Security-Policy: sandbox allow-downloads`: pages there render without
+scripts, forms or storage. The paths stay for downloads and for tools such as
+wget, which cannot resolve subdomains of `localhost` on every system.
 
 `<z32>` is the canonical lowercase **z-base-32 encoding of the 32-byte BLAKE3
 hash** (52 characters), not hex or RFC 4648 base32. In Rust:

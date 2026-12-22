@@ -146,8 +146,9 @@ fn authority(request: &Request) -> Option<Authority> {
 
 /// Routes a request by its host name.
 ///
-/// `<kind>-<z32>.localhost` is rewritten to the path serving it.
-/// The dotted forms answer a permanent redirect to it and serve no content.
+/// `<kind>-<z32>.localhost` is rewritten to the path serving it. The dotted
+/// forms serve no content. They answer reads with a permanent redirect to it,
+/// and other methods with 405.
 pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     let Some(authority) = authority(&request) else {
         return next.run(request).await;
@@ -223,6 +224,8 @@ pub(crate) async fn redirect_page_loads(request: Request, next: Next) -> Respons
     let Some(authority) = authority(&request) else {
         return next.run(request).await;
     };
+    // Subdomains of `localhost` reach only 127.0.0.1 and ::1, so this list
+    // must not become `IpAddr::is_loopback`.
     if !matches!(
         authority.host().to_ascii_lowercase().as_str(),
         "localhost" | "localhost." | "127.0.0.1" | "[::1]"
