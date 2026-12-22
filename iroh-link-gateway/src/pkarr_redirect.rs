@@ -92,7 +92,21 @@ impl Cache {
         true
     }
 
-    fn insert(&mut self, key: [u8; 32], item: MutableItem, packet: &Packet<'_>, now: Instant) {
+    /// Caches `item`, or returns the cached packet if it is newer.
+    fn insert(
+        &mut self,
+        key: [u8; 32],
+        item: MutableItem,
+        packet: &Packet<'_>,
+        now: Instant,
+    ) -> Option<MutableItem> {
+        // An older packet still verifies, so it must not roll the name back.
+        // Equal sequences keep the larger value, as the signed index list does.
+        if let Some(entry) = self.0.peek(&key)
+            && (entry.item.seq(), entry.item.value()) > (item.seq(), item.value())
+        {
+            return Some(entry.item.clone());
+        }
         // Using the minimum answer TTL is conservative when a packet contains
         // multiple records. Zero TTL disables caching and drops an older entry.
         let ttl = Duration::from_secs(
@@ -117,6 +131,7 @@ impl Cache {
                 },
             );
         }
+        None
     }
 }
 
@@ -240,10 +255,14 @@ async fn find_target(
     }
     let item = lookup.await?;
     let packet = parse_packet(&item, encoded, started)?;
-    cache
+    let newer = cache
         .lock()
         .expect("poisoned")
         .insert(key, item.clone(), &packet, Instant::now());
+    let packet = match &newer {
+        Some(newer) => parse_packet(newer, encoded, started)?,
+        None => packet,
+    };
     target(&packet, name).ok_or_else(|| {
         debug!(name = encoded, "Pkarr packet has no usable target");
         NO_TARGET
@@ -642,6 +661,25 @@ mod tests {
         assert_eq!(lookups.get(), 2);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn an_older_answer_does_not_replace_a_newer_cached_packet() {
+        let cache = Mutex::new(Cache::default());
+        let lookups = Cell::new(0);
+        let current = site_packet(2, &[(None, "current.example")]);
+        let found = find_and_count(&cache, None, &current, &lookups).await;
+        assert_eq!(found.as_deref(), Ok("current.example"));
+        tokio::time::advance(REFRESH_INTERVAL).await;
+        let stale = site_packet(
+            1,
+            &[(None, "stale.example"), (Some("chat"), "chat.example")],
+        );
+        let found = find_and_count(&cache, Some("chat"), &stale, &lookups).await;
+        assert_eq!(found, Err(StatusCode::UNPROCESSABLE_ENTITY));
+        let found = find_and_count(&cache, None, &stale, &lookups).await;
+        assert_eq!(found.as_deref(), Ok("current.example"));
+        assert_eq!(lookups.get(), 2);
+    }
+
     #[test]
     fn cache_expires_without_sliding_and_respects_dns_ttl() {
         let now = Instant::now();
@@ -666,7 +704,7 @@ mod tests {
         let key = *cached.key();
         let mut cache = Cache::default();
         cache.insert(key, cached, &Packet::parse(&bytes).unwrap(), now);
-        let (item, bytes) = signed_packet(0);
+        let (item, bytes) = signed_packet_with_sequence(0, 2);
         cache.insert(key, item, &Packet::parse(&bytes).unwrap(), now);
         assert!(cache.get(&key, now).is_none());
     }

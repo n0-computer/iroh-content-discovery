@@ -202,7 +202,8 @@ perform a DHT lookup with a 60-second timeout. A newer packet may arrive
 after the gateway has selected and cached an answer. A cached packet without a
 target for the requested name is looked up again before the gateway answers
 `422`, at most once every 10 seconds per key, so a newly published subdomain
-resolves within 10 seconds.
+resolves within 10 seconds. A lookup never replaces a cached packet with one of
+a lower sequence number.
 
 An empty lookup can mean two things. Either no node has a packet for the
 key, or no node answered at all. The second case happens when outbound UDP is
