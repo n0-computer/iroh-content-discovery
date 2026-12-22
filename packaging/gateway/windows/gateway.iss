@@ -33,10 +33,12 @@ Source: "{#BuildDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs c
 Source: "iroh-link-gateway.ico"; DestDir: "{app}"; Flags: ignoreversion
 
 [InstallDelete]
-; Older versions bundled unpacked extension files and a local instructions page.
+; Versions 0.2.0 and older bundled unpacked extension files and a local
+; instructions page. Remove these lines a few releases after the switch to n0-daemon.
 Type: filesandordirs; Name: "{app}\extensions"
 Type: files; Name: "{group}\Install browser extensions.lnk"
-; Versions before n0-daemon ran the gateway through a launcher with its own lifecycle files.
+; Versions 0.2.1 and older ran the gateway through a launcher with its own
+; lifecycle files. Remove these lines a few releases after the switch to n0-daemon.
 Type: files; Name: "{app}\iroh-link-gateway-background.exe"
 Type: files; Name: "{localappdata}\iroh-link-gateway\gateway.lock"
 Type: files; Name: "{localappdata}\iroh-link-gateway\launcher.lock"
@@ -67,6 +69,7 @@ begin
 end;
 
 // The binary of 0.2.1 and older has no daemon commands, so its launcher stops it.
+// Remove the launcher's part a few releases after the switch to n0-daemon.
 function StopGateway(): Boolean;
 var
   Code: Integer;

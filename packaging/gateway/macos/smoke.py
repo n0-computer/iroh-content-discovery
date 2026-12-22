@@ -11,6 +11,8 @@ root = Path(__file__).resolve().parents[3]
 home = Path.home()
 app = home / 'Applications/Iroh Link Gateway.app'
 gateway = app / 'Contents/MacOS/iroh-link-gateway'
+# Versions 0.2.0 and older installed this. Remove its checks a few releases after
+# the switch to n0-daemon.
 extensions = home / 'Applications/Iroh Link Gateway Extensions'
 state = home / 'Library/Application Support/iroh-link-gateway'
 agent = home / 'Library/LaunchAgents/computer.n0.iroh-link-gateway.plist'
@@ -59,6 +61,7 @@ try:
     assert agent.is_file()
     assert app.stat().st_uid == os.getuid()
     assert not extensions.exists()
+    # The launcher of 0.2.1 and older. Remove this check a few releases after the switch to n0-daemon.
     assert not (gateway.parent / 'iroh-link-gateway-background').exists()
     install('upgrade')
     status()

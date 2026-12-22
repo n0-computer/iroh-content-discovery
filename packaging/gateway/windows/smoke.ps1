@@ -32,6 +32,7 @@ try {
     Install 'install'
     Status
     if (!(Test-Path "$app/iroh-link-gateway.exe")) { throw 'Missing iroh-link-gateway.exe' }
+    # The launcher of 0.2.1 and older. Remove this check a few releases after the switch to n0-daemon.
     if (Test-Path "$app/iroh-link-gateway-background.exe") { throw 'The old launcher remains' }
     $startup = (Get-ItemProperty $run).'Iroh Link Gateway'
     if ($startup -ne "`"$app\iroh-link-gateway.exe`"") { throw "Wrong login command: $startup" }

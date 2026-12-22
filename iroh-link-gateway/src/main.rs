@@ -126,7 +126,8 @@ fn gateway_daemon() -> Daemon {
         .start_record(true)
         .sandbox(true)
         .dynamic_user(true)
-        // The services of 0.2.1 and older all pass --state-dir.
+        // The services of 0.2.1 and older all pass --state-dir, and upgrades from them
+        // need this. Remove it a few releases after the switch to n0-daemon.
         .legacy_marker("--state-dir")
 }
 

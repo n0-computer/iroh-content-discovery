@@ -11,7 +11,9 @@ if [ "${1:-}" != '--yes' ]; then
 fi
 app="$HOME/Applications/Iroh Link Gateway.app"
 "$app/Contents/MacOS/iroh-link-gateway" daemon uninstall --user --yes --if-installed
-# Remove installed binaries, shortcuts, and extension copies from older versions; preserve settings and logs.
+# Remove the app and its commands, and keep the settings and logs. The extension
+# copies come from 0.2.0 and older. Remove that path a few releases after the
+# switch to n0-daemon.
 /bin/rm -rf "$app" "$HOME/Applications/Iroh Link Gateway Extensions"
 /bin/rm -f "$HOME/Applications/Start Iroh Link Gateway.command" "$HOME/Applications/Stop Iroh Link Gateway.command"
 /bin/rm -f "$HOME/Applications/Uninstall Iroh Link Gateway.command"
