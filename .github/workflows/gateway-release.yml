@@ -66,16 +66,15 @@ jobs:
         shell: bash
         run: python -c "import tomllib; print('version=' + tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])" >> "$GITHUB_OUTPUT"
       # n0-daemon's packaging builds the packages or the installer from the
-      # staged binary, then installs, upgrades and removes each one. Its Arch
-      # Linux check needs an x86_64 container, so arm64 builds skip the checks.
+      # staged binary, then installs, upgrades and removes each one.
       - name: Build and test the packages
-        uses: n0-computer/n0-daemon/.github/actions/package@4cebf87011b090ec6351ee9d0fb946a621ff0275 # Frando/packaging
+        uses: n0-computer/n0-daemon/.github/actions/package@f0bf67a5d67eb577acdede8e8059698bb30b8de2 # Frando/packaging
         with:
           config: packaging/gateway/package.toml
           binaries: dist/gateway
           version: ${{ steps.version.outputs.version }}
           out: ${{ runner.temp }}/packages
-          smoke: ${{ matrix.target != 'aarch64-unknown-linux-musl' }}
+          smoke: true
       - name: Collect the packages
         shell: bash
         run: python packaging/gateway/collect.py "$RUNNER_TEMP/packages"

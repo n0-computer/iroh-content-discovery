@@ -21,6 +21,11 @@ contents = [
 [macos]
 bundle-id = "computer.n0.iroh-link-gateway"
 icon = "macos/AppIcon.icns"
+resources = [
+    "../../iroh-link-gateway/README.md",
+    "../../iroh-link-gateway/LICENSE-APACHE",
+    "../../iroh-link-gateway/LICENSE-MIT",
+]
 minimum = "13.0"
 start-stop = true
 welcome = "macos/resources/welcome.html"
@@ -36,9 +41,12 @@ files = [
     "../../iroh-link-gateway/README.md",
     "../../iroh-link-gateway/LICENSE-APACHE",
     "../../iroh-link-gateway/LICENSE-MIT",
-    "windows/iroh-link-gateway.ico",
 ]
 start-stop = true
+shortcuts = [
+    { name = "Install browser extension", file = "https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd" },
+]
+# The Firefox entry of the installer's last page starts unchecked, so both entries are in extra.iss.
 extra = "windows/extra.iss"
 
 [smoke]

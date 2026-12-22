@@ -1,4 +1,4 @@
-"""Checks the gateway after n0-daemon's packaging installs or upgrades it.
+"""Checks the gateway after n0-daemon's packaging installs, upgrades or uninstalls it.
 
 After the install, the service listens on its default port, and the check saves
 arguments that move it to another port. After the upgrade, the service listens
@@ -75,4 +75,8 @@ elif phase == 'upgrade':
         wait(lambda: not agent.exists() and not listening(18080), 'Stop did not remove the service')
         subprocess.run(['/usr/bin/open', str(binary.parents[2])], check=True)
         wait(lambda: agent.exists() and listening(18080), 'opening the app did not start the service')
+elif phase == 'uninstall' and not sudo:
+    # The uninstallers of macOS and Windows keep the data. On Linux, the check
+    # runs after a purge, which removes it.
+    assert saved() == SAVED, 'the uninstall removed arguments.json'
 print(f'ok: the gateway after the {phase}')
