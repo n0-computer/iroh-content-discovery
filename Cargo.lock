@@ -1758,6 +1758,7 @@ dependencies = [
  "iroh-blobs",
  "iroh-link-proxy",
  "iroh-mainline-endpoint-discovery",
+ "iroh-proxy-utils",
  "lru 0.19.0",
  "mime_classifier",
  "mime_guess",

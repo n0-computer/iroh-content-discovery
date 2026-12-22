@@ -87,6 +87,7 @@ windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation
 
 [dev-dependencies]
 iroh-link-proxy = { version = "0.2.1", path = "../iroh-link-proxy", features = ["upstream"] }
+iroh-proxy-utils = { git = "https://github.com/n0-computer/iroh-proxy-utils", branch = "refactor/share-code-paths", default-features = false, features = ["upstream"] }
 tempfile = "3"
 udp-addr-index = { version = "0.2.1", path = "../udp-addr-index" }
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }

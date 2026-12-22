@@ -15,6 +15,7 @@ use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, pr
 use iroh_link_gateway::Gateway;
 use iroh_link_proxy::{ALPN, Authority, OriginHost, Origins, ProxyRecord, UpstreamProxy};
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, UdpClient};
+use iroh_proxy_utils::upstream::ForwardedHeaders;
 use n0_mainline::{Dht, MutableItem, SigningKey};
 use reqwest::{Client, Method, StatusCode};
 
@@ -326,6 +327,51 @@ async fn run_endpoint_sites() {
             .unwrap();
         assert_eq!(response.text().await.unwrap(), format!("{site_url} -"));
     }
+
+    router.shutdown().await.unwrap();
+    endpoint.close().await;
+}
+
+#[tokio::test]
+async fn publishers_never_see_the_gateway_host() {
+    tokio::time::timeout(Duration::from_secs(60), run_gateway_host())
+        .await
+        .unwrap();
+}
+
+async fn run_gateway_host() {
+    let origin = spawn_origin().await;
+    let upstream = Endpoint::builder(presets::Minimal)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let authority = Authority::new("127.0.0.1".to_owned(), origin.port());
+    let origins = Origins::default().with_endpoint_site(upstream.id(), None, authority);
+    let proxy = UpstreamProxy::new(origins)
+        .unwrap()
+        .with_forwarded_headers(ForwardedHeaders::PassThrough);
+    let router = Router::builder(upstream.clone())
+        .accept(ALPN, proxy)
+        .spawn();
+    let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
+    let (endpoint, listen_addr) = setup_gateway(&upstream, dht).await;
+
+    let host = format!("iroh-{}.localhost", upstream.id().to_z32());
+    let response = client_builder()
+        .resolve(&host, listen_addr)
+        .build()
+        .unwrap()
+        .get(format!("http://{host}:{}/a", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.text().await.unwrap(),
+        format!("{origin} - - - /a ")
+    );
 
     router.shutdown().await.unwrap();
     endpoint.close().await;
