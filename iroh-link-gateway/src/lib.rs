@@ -7,6 +7,8 @@
 use std::{
     borrow::Cow,
     collections::{BTreeSet, HashMap},
+    convert::Infallible,
+    future::ready,
     net::SocketAddr,
     num::NonZeroUsize,
     ops::Range,
@@ -22,9 +24,9 @@ use axum::{
     body::Body,
     extract::{Path, RawQuery, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
-    middleware::{Next, from_fn},
+    middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
 };
 use bao_tree::{ChunkNum, ChunkRanges, io::fsm::BaoContentItem};
 use bytes::Bytes;
@@ -47,6 +49,7 @@ use n0_future::{BufferedStreamExt, StreamExt, stream};
 use n0_mainline::{ActorShutdown, Node};
 use percent_encoding::{AsciiSet, CONTROLS, NON_ALPHANUMERIC, utf8_percent_encode};
 use throttled_tracing::warn_every;
+use tower::{Layer, ServiceExt, service_fn};
 use tower_http::cors::{Any, CorsLayer};
 use tracing::{Instrument, debug, debug_span, warn};
 
@@ -58,6 +61,8 @@ mod mainline;
 mod pkarr_redirect;
 mod provider_cache;
 mod providers;
+#[cfg(feature = "proxy")]
+mod proxy;
 mod ranges;
 use host::Subdomain;
 pub use providers::filter_verified_providers;
@@ -82,6 +87,12 @@ const PROVIDER_RETRY: Duration = Duration::from_secs(10);
 /// Pause before the second provider lookup. It doubles before each later one.
 const PROVIDER_BACKOFF: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an idle connection to a site's endpoint stays open for the next page load.
+#[cfg(feature = "proxy")]
+const SITE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the endpoint of a site may stay silent before the response head.
+#[cfg(feature = "proxy")]
+const SITE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 const SNIFF_BYTES: u64 = 8192;
 /// Maximum HashSeq size: one metadata hash and at most 32,767 file hashes.
 const MAX_COLLECTION_ROOT_BYTES: u64 = 1024 * 1024;
@@ -151,6 +162,11 @@ struct Inner {
     resolver: Resolver,
     classifier: MimeClassifier,
     pkarr: Mutex<pkarr_redirect::Cache>,
+    /// Connections to the endpoints of sites served over iroh.
+    #[cfg(feature = "proxy")]
+    proxy: iroh_link_proxy::DownstreamProxy,
+    #[cfg(feature = "proxy")]
+    site_head_timeout: Duration,
     /// Recently verified providers and recently failed lookups, per hash.
     providers: Arc<provider_cache::ProviderCache>,
     /// Providers that links named, per hash, asked before Mainline.
@@ -180,6 +196,18 @@ impl Gateway {
     /// The endpoint is used to dial resolved endpoint IDs.
     pub fn new(endpoint: Endpoint, resolver: Resolver) -> Self {
         Self(Arc::new(Inner {
+            #[cfg(feature = "proxy")]
+            proxy: iroh_link_proxy::DownstreamProxy::new(
+                endpoint.clone(),
+                iroh_link_proxy::PoolOpts {
+                    idle_timeout: SITE_IDLE_TIMEOUT,
+                    ..Default::default()
+                },
+            )
+            // The gateway's own host must not reach the publishers of sites.
+            .with_forwarded_host(false),
+            #[cfg(feature = "proxy")]
+            site_head_timeout: SITE_HEAD_TIMEOUT,
             endpoint,
             resolver,
             classifier: MimeClassifier::new(),
@@ -205,6 +233,8 @@ impl Gateway {
     /// requests without the query, like a page's subresources, use them too.
     ///
     /// `/pkarr/{key}` resolves a signed HTTPS target and temporarily redirects.
+    /// A key naming content serves it, and a key naming a site served over iroh
+    /// forwards every request to the site's endpoint.
     ///
     /// Requests to `http://blake3-{z32}.localhost/{path}` and
     /// `http://pkarr-{z32}.localhost/{path}` are handled like the matching
@@ -215,15 +245,23 @@ impl Gateway {
     /// `localhost`, `localhost.`, `127.0.0.1` or `[::1]` get a 307 to the
     /// prefixed host. Other responses to the paths, except error pages, are
     /// sandboxed, since the paths share one origin.
+    ///
+    /// `http://[{site}.]iroh-{z32}.localhost/{path}` forwards to a site of the
+    /// endpoint the host names, with no Pkarr lookup. It has no path form.
     pub fn router(&self) -> Router {
         let routes = Router::new()
-            .route("/pkarr/{key}", get(pkarr_redirect::redirect))
-            .route("/pkarr/{key}/", get(pkarr_redirect::redirect))
-            .route("/pkarr/{key}/{*path}", get(pkarr_redirect::redirect))
+            .route("/pkarr/{key}", any(pkarr_redirect::redirect))
+            .route("/pkarr/{key}/", any(pkarr_redirect::redirect))
+            .route("/pkarr/{key}/{*path}", any(pkarr_redirect::redirect))
             .route("/blake3/{hash}", get(blob))
             .route("/blake3/{hash}/", get(collection_root))
-            .route("/blake3/{hash}/{*path}", get(collection_path))
-            .with_state(self.clone());
+            .route("/blake3/{hash}/{*path}", get(collection_path));
+        #[cfg(feature = "proxy")]
+        let routes = routes
+            .route("/iroh/{name}", any(proxy::endpoint_site))
+            .route("/iroh/{name}/", any(proxy::endpoint_site))
+            .route("/iroh/{name}/{*path}", any(proxy::endpoint_site));
+        let routes = routes.with_state(self.clone());
         // The rewrite has to happen before routing, so it wraps the routes as
         // the fallback of an otherwise empty router.
         Router::new()
@@ -235,7 +273,7 @@ impl Gateway {
             .layer(from_fn(error_page::render_failures))
             .layer(from_fn(host::redirect_page_loads))
             .layer(from_fn(host::rewrite))
-            .layer(
+            .layer(from_fn_with_state(
                 CorsLayer::new()
                     .allow_origin(Any)
                     .allow_methods([Method::GET, Method::HEAD, Method::OPTIONS])
@@ -246,7 +284,8 @@ impl Gateway {
                         header::CONTENT_LENGTH,
                         header::ETAG,
                     ]),
-            )
+                allow_any_origin,
+            ))
             .layer(axum::middleware::from_fn(log_request))
     }
 
@@ -565,6 +604,27 @@ async fn log_request(request: axum::extract::Request, next: axum::middleware::Ne
     }.instrument(span).await
 }
 
+/// Lets any origin read content, and leaves the CORS of forwarded sites to the sites.
+///
+/// Preflights reach the routes too, since a Pkarr name names a site or content
+/// only once it is resolved.
+async fn allow_any_origin(State(cors): State<CorsLayer>, request: Request, next: Next) -> Response {
+    let mut copy = Request::new(Body::empty());
+    *copy.method_mut() = request.method().clone();
+    *copy.headers_mut() = request.headers().clone();
+    let response = next.run(request).await;
+    #[cfg(feature = "proxy")]
+    if response.extensions().get::<proxy::SiteResponse>().is_some() {
+        return response;
+    }
+    // The CORS layer calls the service at most once.
+    let mut response = Some(response);
+    let respond =
+        service_fn(move |_| ready(Ok::<_, Infallible>(response.take().unwrap_or_default())));
+    let Ok(response) = cors.layer(respond).oneshot(copy).await;
+    response
+}
+
 /// Rejects HTTP listeners that are not bound to a loopback address.
 ///
 /// # Errors
@@ -762,6 +822,16 @@ impl HttpError {
                 ),
                 error_page::RETRY_SOON,
             )
+        }
+    }
+
+    /// Creates the failure of a forwarded site, transient for a server error.
+    #[cfg(feature = "proxy")]
+    fn site(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Self {
+        if status.is_server_error() {
+            Self::transient(status, message, error_page::RETRY_SOON)
+        } else {
+            Self::new(status, message)
         }
     }
 

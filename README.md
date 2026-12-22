@@ -53,6 +53,8 @@ your content and names announced. Run it on a box that's on all the time.
 - [`udp-addr-index`][server] and [`udp-addr-index-proto`][proto]: the address
   index server and its wire protocol.
 - [`iroh-link-gateway`][gateway-readme]: the local HTTP gateway.
+- [`iroh-link-proxy`](iroh-link-proxy/README.md): websites served over iroh,
+  named by `pkarr.net` links, with an example that publishes a local site.
 - [`iroh-link-extension`][extension-readme]: the browser extension.
 
 To see the whole thing work in one process, discovery and all:

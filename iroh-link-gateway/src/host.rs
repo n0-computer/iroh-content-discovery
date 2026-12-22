@@ -1,4 +1,4 @@
-//! Host names giving each hash and key its own browser site.
+//! Host names giving each hash, key and endpoint its own browser site.
 
 use axum::{
     extract::{OriginalUri, Request},
@@ -7,6 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+use iroh::EndpointId;
 use percent_encoding::percent_decode_str;
 
 use crate::{HttpError, has_flag, parse_z32_bytes};
@@ -27,15 +28,18 @@ pub(crate) enum Kind {
     Blake3,
     /// A Pkarr public key.
     Pkarr,
+    /// An iroh endpoint id, or a site of the endpoint.
+    Iroh,
 }
 
 impl Kind {
-    const ALL: [Self; 2] = [Self::Blake3, Self::Pkarr];
+    const ALL: [Self; 3] = [Self::Blake3, Self::Pkarr, Self::Iroh];
 
     fn as_str(self) -> &'static str {
         match self {
             Self::Blake3 => "blake3",
             Self::Pkarr => "pkarr",
+            Self::Iroh => "iroh",
         }
     }
 
@@ -44,14 +48,14 @@ impl Kind {
     }
 }
 
-/// Marks a request naming its hash or key in its host.
+/// Marks a request naming its hash, key or endpoint in its host.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Subdomain;
 
 /// What the host of a request names.
 #[derive(Debug, PartialEq, Eq)]
 enum Host {
-    /// `<kind>-<z32>.localhost`, served at `/<kind>/<label>`.
+    /// `[<site>.]<kind>-<z32>.localhost`, served at `/<kind>/<label>`.
     Name { kind: Kind, label: String },
     /// A host moved to `to`, such as `<z32>.blake3.localhost` or a name with a trailing dot.
     Moved { to: String },
@@ -107,6 +111,9 @@ impl Host {
             None => id.to_owned(),
         };
         match host_name(kind, &label) {
+            // `iroh-<site>-<z32>` parses to the label of `<site>.iroh-<z32>`, but
+            // only that host serves it.
+            Some(name) if name != host => Self::Invalid,
             Some(_) if is_absolute => Self::Moved {
                 to: host.to_owned(),
             },
@@ -118,9 +125,42 @@ impl Host {
 
 /// Returns the host name serving `label`, as `/<kind>/<label>` spells it.
 fn host_name(kind: Kind, label: &str) -> Option<String> {
-    // No kind has sites yet, so every label is 32 bytes.
-    parse_z32_bytes(label).ok()?;
-    Some(format!("{}-{label}{LOCALHOST}", kind.as_str()))
+    let (site, id) = match kind {
+        // Hashes and keys have no sites yet, so their labels are 32 bytes.
+        Kind::Blake3 | Kind::Pkarr => {
+            parse_z32_bytes(label).ok()?;
+            (None, label.to_owned())
+        }
+        Kind::Iroh => {
+            let (site, endpoint) = split_endpoint_label(label)?;
+            (site, endpoint.to_z32())
+        }
+    };
+    let host = format!("{}-{id}{LOCALHOST}", kind.as_str());
+    Some(match site {
+        Some(site) => format!("{site}.{host}"),
+        None => host,
+    })
+}
+
+/// Splits `[<site>-]<z32>`, the label of an endpoint site, into the site and the endpoint id.
+pub(crate) fn split_endpoint_label(label: &str) -> Option<(Option<&str>, EndpointId)> {
+    // z-base-32 has no `-`, so the endpoint id follows the last one.
+    let (site, id) = match label.rsplit_once('-') {
+        Some((site, id)) => (Some(site), id),
+        None => (None, label),
+    };
+    let is_site = |site: &str| {
+        !site.is_empty()
+            && site
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    if site.is_some_and(|site| !is_site(site)) {
+        return None;
+    }
+    let endpoint = EndpointId::from_z32(id).ok()?;
+    Some((site, endpoint))
 }
 
 /// Returns the origin serving `label`, on `port` if one is given.
@@ -135,6 +175,7 @@ pub(crate) fn origin(kind: Kind, label: &str, port: Option<u16>) -> Option<Strin
 }
 
 /// Returns the port of `authority`, a `Host` header value.
+#[cfg(feature = "proxy")]
 pub(crate) fn port(authority: &str) -> Option<u16> {
     authority.parse::<Authority>().ok()?.port_u16()
 }
@@ -155,9 +196,9 @@ fn authority(request: &Request) -> Option<Authority> {
 
 /// Routes a request by its host name.
 ///
-/// `<kind>-<z32>.localhost` is rewritten to the path serving it. The dotted
-/// form and the name with a trailing dot answer GET and HEAD with a 301 to
-/// that host, and other methods with 405. A malformed name gets 400, and a
+/// `[<site>.]<kind>-<z32>.localhost` is rewritten to the path serving it. The
+/// dotted form and the name with a trailing dot answer GET and HEAD with a 301
+/// to that host, and other methods with 405. A malformed name gets 400, and a
 /// rewritten target too long for `Uri` gets 414.
 pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     let Some(authority) = authority(&request) else {
@@ -203,7 +244,8 @@ pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
         format!("/{kind}/{label}/{rest}")
     };
     // The rewritten target can exceed the length limit of `Uri`. The request
-    // must not go on unchanged, since its path can name another hash or key.
+    // must not go on unchanged, since its path can name another hash, key or
+    // endpoint.
     let Ok(uri) = rewritten.parse::<Uri>() else {
         let error = HttpError::new(
             StatusCode::URI_TOO_LONG,
@@ -254,7 +296,13 @@ pub(crate) async fn redirect_page_loads(request: Request, next: Next) -> Respons
             Ok(label) => label,
             Err(_) => return next.run(request).await,
         },
+        // On the key's host the flag goes to the site, so the Pkarr page stays on the path.
+        Kind::Pkarr if has_flag(request.uri().query(), "debug") => {
+            return next.run(request).await;
+        }
         Kind::Pkarr => label.into(),
+        // An endpoint site has no path form.
+        Kind::Iroh => return next.run(request).await,
     };
     let Some(origin) = origin(kind, &label, authority.port_u16()) else {
         return next.run(request).await;
@@ -299,6 +347,11 @@ mod tests {
         assert_eq!(Host::parse(&host), name(Kind::Pkarr, KEY));
         let host = format!("blake3-{KEY}.localhost");
         assert_eq!(Host::parse(&host), name(Kind::Blake3, KEY));
+        let host = format!("iroh-{KEY}.localhost");
+        assert_eq!(Host::parse(&host), name(Kind::Iroh, KEY));
+        let host = format!("my-blog.iroh-{KEY}.localhost");
+        let label = format!("my-blog-{KEY}");
+        assert_eq!(Host::parse(&host), name(Kind::Iroh, &label));
         assert_eq!(Host::parse("localhost"), Host::Other);
         assert_eq!(Host::parse("127.0.0.1"), Host::Other);
     }
@@ -323,6 +376,9 @@ mod tests {
         let moved = Host::Moved { to: host.clone() };
         assert_eq!(Host::parse(&format!("{host}.")), moved);
         assert_eq!(Host::parse(&format!("{KEY}.blake3.localhost.")), moved);
+        let blog = format!("blog.iroh-{KEY}.localhost");
+        let blog_moved = Host::Moved { to: blog.clone() };
+        assert_eq!(Host::parse(&format!("{blog}.")), blog_moved);
         assert_eq!(Host::parse("localhost."), Host::Other);
         assert_eq!(Host::parse("other.localhost."), Host::Other);
         assert_eq!(
@@ -338,6 +394,12 @@ mod tests {
             format!("site.pkarr-{KEY}.localhost"),
             format!("site.blake3-{KEY}.localhost"),
             format!("-site.pkarr-{KEY}.localhost"),
+            format!("iroh-{KEY}x.localhost"),
+            format!("iroh-blog-{KEY}.localhost"),
+            format!("a.b.iroh-{KEY}.localhost"),
+            format!("my_blog.iroh-{KEY}.localhost"),
+            format!("-blog.iroh-{KEY}.localhost"),
+            "iroh.localhost".to_owned(),
             format!("{}.pkarr-{KEY}.localhost", "a".repeat(64)),
             format!("a..pkarr-{KEY}.localhost"),
             "pkarr.localhost".to_owned(),

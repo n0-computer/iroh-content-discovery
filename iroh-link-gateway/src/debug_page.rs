@@ -29,6 +29,7 @@ use axum::{
 use bytes::Bytes;
 use iroh::{Endpoint, EndpointId};
 use iroh_blobs::Hash;
+use iroh_link_proxy::ProxyRecord;
 use iroh_mainline_endpoint_discovery::{AddrIndexError, SignedRecord, infohash_from_blake3};
 use n0_future::{BufferedStreamExt, StreamExt, stream};
 use simple_dns::{
@@ -37,11 +38,7 @@ use simple_dns::{
 };
 use tokio::{sync::mpsc, time::Instant};
 
-use crate::{
-    Gateway, LISTING_CSS,
-    host::{self, Kind},
-    html_escape, pkarr_redirect,
-};
+use crate::{Gateway, LISTING_CSS, html_escape, pkarr_redirect};
 
 /// How long to keep collecting answers from Mainline.
 const MAINLINE_TIMEOUT: Duration = Duration::from_secs(15);
@@ -118,19 +115,10 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
 }
 
 /// Renders the Pkarr page for `key`, linking to its content target's debug page.
-///
-/// `host` is the request's `Host` header when it came in on a Pkarr
-/// subdomain, used to link to the content's debug page on the same port.
-pub(crate) async fn pkarr(
-    gateway: &Gateway,
-    key: &[u8; 32],
-    encoded: &str,
-    host: Option<&str>,
-) -> Response {
+pub(crate) async fn pkarr(gateway: &Gateway, key: &[u8; 32], encoded: &str) -> Response {
     let gateway = gateway.clone();
     let key = *key;
     let encoded = encoded.to_owned();
-    let host = host.map(str::to_owned);
     streamed_page(
         &format!("Pkarr {encoded}"),
         move |mut snapshots| async move {
@@ -154,7 +142,6 @@ pub(crate) async fn pkarr(
                             let page = PkarrPage {
                                 key: &key,
                                 encoded: &encoded,
-                                host: host.as_deref(),
                                 items: &items,
                             };
                             page.render(None, started.elapsed())
@@ -167,7 +154,6 @@ pub(crate) async fn pkarr(
             let page = PkarrPage {
                 key: &key,
                 encoded: &encoded,
-                host: host.as_deref(),
                 items: &items,
             };
             let body = page.render(note.as_deref(), started.elapsed());
@@ -180,8 +166,6 @@ pub(crate) async fn pkarr(
 struct PkarrPage<'a> {
     key: &'a [u8; 32],
     encoded: &'a str,
-    /// The request's `Host` header when it came in on a Pkarr subdomain.
-    host: Option<&'a str>,
     items: &'a [n0_mainline::MutableItem],
 }
 
@@ -191,7 +175,6 @@ impl PkarrPage<'_> {
         let Self {
             key,
             encoded,
-            host,
             items,
         } = *self;
         let mut body = format!(
@@ -238,21 +221,24 @@ impl PkarrPage<'_> {
                         html_escape(&error)
                     )),
                 }
-                content = Packet::parse(item.value())
-                    .ok()
+                let packet = Packet::parse(item.value()).ok();
+                if let Some(record) = packet
+                    .as_ref()
+                    .and_then(|packet| ProxyRecord::from_packet(packet, key))
+                {
+                    body.push_str(&format!(
+                        "<p>A site served over iroh by endpoint <code>{}</code>.</p>\n",
+                        record.endpoint(),
+                    ));
+                }
+                content = packet
                     .and_then(|packet| pkarr_redirect::target(&packet, encoded))
                     .and_then(|authority| pkarr_redirect::content_hash(&authority));
             }
         }
         if let Some(hash) = content {
             let hash = z32::encode(hash.as_bytes());
-            // A subdomain request links to the content's own origin on the same
-            // port; a path request stays on this origin.
-            let port = host.and_then(host::port);
-            let link = match host.and_then(|_| host::origin(Kind::Blake3, &hash, port)) {
-                Some(origin) => format!("{origin}/?debug"),
-                None => format!("/blake3/{hash}/?debug"),
-            };
+            let link = format!("/blake3/{hash}/?debug");
             body.push_str(&format!(
                 "<p><a href=\"{}\">Providers of {hash}</a></p>\n",
                 html_escape(&link)

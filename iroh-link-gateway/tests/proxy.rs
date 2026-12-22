@@ -1,0 +1,373 @@
+//! Websites named by Pkarr keys and forwarded over iroh.
+
+use std::{
+    net::SocketAddr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
+
+use axum::{
+    Router as HttpRouter,
+    http::{HeaderMap, HeaderName, Uri, header},
+    response::IntoResponse,
+    routing::{any, get},
+};
+use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
+use iroh_link_gateway::Gateway;
+use iroh_link_proxy::{ALPN, Authority, OriginHost, Origins, ProxyRecord, UpstreamProxy};
+use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, UdpClient};
+use n0_mainline::{Dht, MutableItem, SigningKey};
+use reqwest::{Client, Method, StatusCode};
+
+const SITE_CORS: [(HeaderName, &str); 2] = [
+    (header::ACCESS_CONTROL_ALLOW_METHODS, "PUT"),
+    (header::ACCESS_CONTROL_ALLOW_ORIGIN, "https://example.com"),
+];
+
+fn client_builder() -> reqwest::ClientBuilder {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    Client::builder().redirect(reqwest::redirect::Policy::none())
+}
+
+async fn spawn_origin() -> SocketAddr {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let app = HttpRouter::new()
+        .route(
+            "/moved",
+            get(|headers: HeaderMap| async move {
+                let host = headers[header::HOST].to_str().unwrap().to_owned();
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, format!("http://{host}/app/landed"))],
+                )
+            }),
+        )
+        .route(
+            "/moved-public",
+            get(|headers: HeaderMap| async move {
+                let host = headers["x-forwarded-host"].to_str().unwrap().to_owned();
+                (
+                    StatusCode::FOUND,
+                    [(header::LOCATION, format!("https://{host}/app/landed"))],
+                )
+            }),
+        )
+        .route(
+            "/origin",
+            get(|headers: HeaderMap| async move {
+                let header = |name| {
+                    headers
+                        .get(name)
+                        .map_or("-", |value| value.to_str().unwrap())
+                        .to_owned()
+                };
+                format!("{} {}", header(header::ORIGIN), header(header::REFERER))
+            }),
+        )
+        .route(
+            "/cors",
+            get(|| async { (SITE_CORS, "cors") }).options(|| async { SITE_CORS }),
+        )
+        .fallback(any(
+            |uri: Uri, headers: HeaderMap, body: String| async move {
+                let host = headers[header::HOST].to_str().unwrap().to_owned();
+                let header = |name| {
+                    headers
+                        .get(name)
+                        .map_or("-", |value| value.to_str().unwrap())
+                };
+                let forwarded = header("x-forwarded-host").to_owned();
+                let proto = header("x-forwarded-proto").to_owned();
+                let element = header("forwarded").to_owned();
+                format!("{host} {forwarded} {proto} {element} {uri} {body}").into_response()
+            },
+        ));
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    addr
+}
+
+async fn setup_gateway(upstream: &Endpoint, dht: Dht) -> (Endpoint, SocketAddr) {
+    let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
+    let endpoint = Endpoint::builder(presets::Minimal)
+        .address_lookup(MemoryLookup::from_endpoint_info([upstream.addr()]))
+        .bind()
+        .await
+        .unwrap();
+    let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let listen_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        gateway
+            .serve(listener, std::future::pending())
+            .await
+            .unwrap()
+    });
+    (endpoint, listen_addr)
+}
+
+#[tokio::test]
+async fn sites_are_forwarded_over_iroh() {
+    tokio::time::timeout(Duration::from_secs(60), run())
+        .await
+        .unwrap();
+}
+
+async fn run() {
+    let network = n0_mainline::Testnet::new(3).await.unwrap();
+    let node = || {
+        Dht::builder()
+            .bootstrap(&network.bootstrap)
+            .port(0)
+            .build()
+            .unwrap()
+    };
+    let origin = spawn_origin().await;
+    let upstream = Endpoint::builder(presets::Minimal)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let key = SigningKey::from_bytes(&[43; 32]);
+    let public_key = key.verifying_key().to_bytes();
+    let authority = Authority::new("127.0.0.1".to_owned(), origin.port());
+    let router = Router::builder(upstream.clone())
+        .accept(
+            ALPN,
+            UpstreamProxy::new(Origins::new([(public_key, authority)])).unwrap(),
+        )
+        .spawn();
+    let packet = ProxyRecord::new(public_key, upstream.id())
+        .to_packet()
+        .unwrap();
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_micros() as i64;
+    let item = MutableItem::new(&key, &packet.build_bytes_vec().unwrap(), timestamp, None);
+    node().put_mutable(item, None).await.unwrap();
+
+    let (endpoint, listen_addr) = setup_gateway(&upstream, node()).await;
+
+    let name = z32::encode(&public_key);
+    let port = listen_addr.port();
+    let host = format!("pkarr-{name}.localhost");
+    let dotted = format!("{name}.pkarr.localhost");
+    let site_url = format!("http://{host}:{port}");
+    let public = format!(
+        "{origin} {name}.pkarr.net https for=\"_{}\";host={name}.pkarr.net;proto=https",
+        endpoint.id()
+    );
+    let client = client_builder()
+        .resolve(&host, listen_addr)
+        .resolve(&dotted, listen_addr)
+        .build()
+        .unwrap();
+    for (path, location) in [("", "/"), ("/a?b=1", "/a?b=1")] {
+        let response = client
+            .post(format!("http://{listen_addr}/pkarr/{name}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("{site_url}{location}")
+        );
+    }
+
+    let response = client
+        .get(format!("http://{dotted}:{port}/a?b=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("{site_url}/a?b=1")
+    );
+    let response = client
+        .post(format!("http://{dotted}:{port}/a?b=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let response = client
+        .post(format!("{site_url}/a?b=1"))
+        .header("x-forwarded-host", "other.example")
+        .body("posted")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.text().await.unwrap(),
+        format!("{public} /a?b=1 posted")
+    );
+
+    for path in ["/moved", "/moved-public"] {
+        let response = client
+            .get(format!("{site_url}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], "/app/landed");
+    }
+
+    for method in [Method::GET, Method::OPTIONS] {
+        let response = client
+            .request(method, format!("{site_url}/cors"))
+            .header(header::ORIGIN, "https://other.example")
+            .header(header::ACCESS_CONTROL_REQUEST_METHOD, "PUT")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut cors: Vec<_> = response
+            .headers()
+            .iter()
+            .filter(|(name, _)| {
+                name.as_str().starts_with("access-control-") || *name == header::VARY
+            })
+            .map(|(name, value)| (name.clone(), value.to_str().unwrap()))
+            .collect();
+        cors.sort_by(|a, b| a.0.as_str().cmp(b.0.as_str()));
+        assert_eq!(cors, SITE_CORS);
+    }
+
+    for (origin, referer, expected) in [
+        (
+            site_url.clone(),
+            format!("{site_url}/page?x"),
+            format!("https://{name}.pkarr.net https://{name}.pkarr.net/page?x"),
+        ),
+        (
+            "null".to_owned(),
+            format!("{site_url}x/page"),
+            format!("null {site_url}x/page"),
+        ),
+    ] {
+        let response = client
+            .get(format!("{site_url}/origin"))
+            .header(header::ORIGIN, origin)
+            .header(header::REFERER, referer)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), expected);
+    }
+
+    let response = client.get(format!("{site_url}/")).send().await.unwrap();
+    assert_eq!(response.text().await.unwrap(), format!("{public} / "));
+
+    let response = client
+        .get(format!("{site_url}/?debug"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.text().await.unwrap(), format!("{public} /?debug "));
+
+    router.shutdown().await.unwrap();
+    endpoint.close().await;
+}
+
+#[tokio::test]
+async fn endpoint_sites_are_forwarded_without_pkarr() {
+    tokio::time::timeout(Duration::from_secs(60), run_endpoint_sites())
+        .await
+        .unwrap();
+}
+
+async fn run_endpoint_sites() {
+    let (apex, blog) = (spawn_origin().await, spawn_origin().await);
+    let upstream = Endpoint::builder(presets::Minimal)
+        .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
+        .unwrap()
+        .bind()
+        .await
+        .unwrap();
+    let endpoint_id = upstream.id();
+    let origin = |addr: SocketAddr| Authority::new("127.0.0.1".to_owned(), addr.port());
+    let origins = Origins::default()
+        .with_endpoint_site(endpoint_id, None, origin(apex))
+        .with_endpoint_site(endpoint_id, Some("blog"), origin(blog))
+        .with_host(OriginHost::Public);
+    let router = Router::builder(upstream.clone())
+        .accept(ALPN, UpstreamProxy::new(origins).unwrap())
+        .spawn();
+    let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
+    let (endpoint, listen_addr) = setup_gateway(&upstream, dht).await;
+
+    let id = upstream.id().to_z32();
+    let port = listen_addr.port();
+    let client = client_builder().build().unwrap();
+    for path in [format!("/iroh/{id}/a"), format!("/iroh/blog-{id}/a?b=1")] {
+        let response = client
+            .post(format!("http://{listen_addr}{path}"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = client
+            .get(format!("http://{listen_addr}{path}"))
+            .header(header::HOST, format!("localhost:{port}"))
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    }
+    let response = client
+        .get(format!("http://{listen_addr}/a?b=1"))
+        .header(header::HOST, format!("blog.iroh-{id}.localhost.:{port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("http://blog.iroh-{id}.localhost:{port}/a?b=1")
+    );
+    let response = client
+        .get(format!("http://{listen_addr}/a?b=1"))
+        .header(header::HOST, format!("iroh-blog-{id}.localhost:{port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    for (host, origin) in [
+        (format!("iroh-{id}.localhost"), apex),
+        (format!("blog.iroh-{id}.localhost"), blog),
+    ] {
+        let client = client_builder()
+            .resolve(&host, listen_addr)
+            .build()
+            .unwrap();
+        let response = client
+            .post(format!("http://{host}:{port}/a?b=1"))
+            .header("x-forwarded-proto", "https")
+            .body("posted")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.text().await.unwrap(),
+            format!("{origin} - - for=\"_{}\" /a?b=1 posted", endpoint.id())
+        );
+        let site_url = format!("http://{host}:{port}");
+        let response = client
+            .get(format!("{site_url}/origin"))
+            .header(header::ORIGIN, &site_url)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.text().await.unwrap(), format!("{site_url} -"));
+    }
+
+    router.shutdown().await.unwrap();
+    endpoint.close().await;
+}

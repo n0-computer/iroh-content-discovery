@@ -8,8 +8,8 @@ use std::{
 
 use axum::{
     Extension,
-    extract::{OriginalUri, State},
-    http::{HeaderMap, Method, StatusCode, header},
+    extract::{OriginalUri, Request, State},
+    http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use n0_future::StreamExt;
@@ -97,8 +97,7 @@ pub(crate) async fn redirect(
     State(gateway): State<Gateway>,
     OriginalUri(uri): OriginalUri,
     subdomain: Option<Extension<Subdomain>>,
-    method: Method,
-    headers: HeaderMap,
+    request: Request,
 ) -> Result<Response, HttpError> {
     // Keep the original escaping, including encoded slashes and query values.
     let rest = uri
@@ -111,11 +110,9 @@ pub(crate) async fn redirect(
             (key, format!("/{path}"))
         });
     let key = parse_key(encoded)?;
-    if crate::has_flag(uri.query(), "debug") {
-        let host = subdomain
-            .as_ref()
-            .and_then(|_| headers.get(header::HOST)?.to_str().ok());
-        return Ok(crate::debug_page::pkarr(&gateway, &key, encoded, host).await);
+    // On a subdomain the query belongs to the site.
+    if subdomain.is_none() && crate::has_flag(uri.query(), "debug") {
+        return Ok(crate::debug_page::pkarr(&gateway, &key, encoded).await);
     }
     let started = std::time::Instant::now();
     debug!(key = encoded, "resolving Pkarr record");
@@ -165,21 +162,56 @@ pub(crate) async fn redirect(
             Instant::now(),
         );
     }
+    // A site served over iroh takes precedence, so a publisher can keep an
+    // HTTPS target for gateways that cannot forward.
+    #[cfg(feature = "proxy")]
+    if let Some(record) = iroh_link_proxy::ProxyRecord::from_packet(&packet, &key) {
+        let target = match uri.query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        };
+        return match subdomain {
+            Some(_) => {
+                let site = record.endpoint_authority();
+                let public_host = record.public_host();
+                let forwarded =
+                    crate::proxy::forward(&gateway, &site, Some(&public_host), &target, request);
+                Ok(forwarded.await)
+            }
+            None => redirect_to_subdomain(encoded, &target, request.headers()),
+        };
+    }
+    let base = match subdomain {
+        Some(_) => String::new(),
+        None => format!("/pkarr/{encoded}"),
+    };
+    // `/pkarr/{key}` has no slash, and a subdomain's root is always `/`.
+    let slash = subdomain.is_some() || rest.contains('/');
     let authority = target(&packet, encoded).ok_or_else(|| {
         debug!(key = encoded, "Pkarr packet has no usable target");
         HttpError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
-            "the Pkarr packet for this key has no usable target: no supported apex HTTPS record",
+            "the Pkarr packet for this key has no usable target: \
+             no supported apex HTTPS record or _http._tcp SVCB proxy record",
         )
     })?;
     // A content-addressed target is served here instead of being handed back
     // to the browser, so the key stays in the address bar and the bytes stay
     // verified.
     if let Some(hash) = content_hash(&authority) {
-        let base = match subdomain {
-            Some(_) => String::new(),
-            None => format!("/pkarr/{encoded}"),
-        };
+        let (parts, _) = request.into_parts();
+        let (method, headers) = (parts.method, parts.headers);
+        if method != Method::GET && method != Method::HEAD {
+            let mut response = HttpError::new(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "content named by a Pkarr key can only be read",
+            )
+            .into_response();
+            response
+                .headers_mut()
+                .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+            return Ok(response);
+        }
         // The key names content that changes, so responses must revalidate.
         let root = Root::at(encoded.to_owned(), base, Caching::Revalidate);
         let query = uri.query().map(str::to_owned);
@@ -188,8 +220,6 @@ pub(crate) async fn redirect(
             .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "path is not valid UTF-8"))?
             .into_owned();
         return if path.is_empty() {
-            // `/pkarr/{key}` has no slash; a subdomain's root is always `/`.
-            let slash = subdomain.is_some() || rest.contains('/');
             serve_root(&gateway, root, hash, slash, query, method, headers).await
         } else {
             serve_path(gateway, root, hash, path, query, method, headers).await
@@ -201,14 +231,37 @@ pub(crate) async fn redirect(
         location.push_str(query);
     }
     debug!(key = encoded, %location, "redirecting Pkarr request");
-    Ok((
-        StatusCode::TEMPORARY_REDIRECT,
-        [
-            (header::LOCATION, location),
-            (header::CACHE_CONTROL, "no-store".to_owned()),
-        ],
-    )
-        .into_response())
+    Ok(temporary_redirect(location))
+}
+
+/// Redirects a request for a site by path to the key's own host.
+///
+/// A site needs an origin of its own, for its storage and its absolute links.
+#[cfg(feature = "proxy")]
+fn redirect_to_subdomain(
+    encoded: &str,
+    target: &str,
+    headers: &axum::http::HeaderMap,
+) -> Result<Response, HttpError> {
+    let port = headers
+        .get(header::HOST)
+        .and_then(|host| crate::host::port(host.to_str().ok()?));
+    let origin = crate::host::origin(crate::host::Kind::Pkarr, encoded, port).ok_or_else(|| {
+        HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid z-base-32 Pkarr public key",
+        )
+    })?;
+    Ok(temporary_redirect(format!("{origin}{target}")))
+}
+
+/// Returns an uncached `307` to `location`.
+fn temporary_redirect(location: String) -> Response {
+    let headers = [
+        (header::LOCATION, location),
+        (header::CACHE_CONTROL, "no-store".to_owned()),
+    ];
+    (StatusCode::TEMPORARY_REDIRECT, headers).into_response()
 }
 
 /// Returns the hash when a target names content, as `<z32>.blake3.net`.

@@ -102,10 +102,11 @@ The `/blake3` and `/pkarr` paths share one origin for all content. A browser
 page load of a path on `localhost`, `localhost.`, `127.0.0.1` or `[::1]` gets
 a `307` to the prefixed host. A page load is a GET or HEAD request with
 `Sec-Fetch-Mode: navigate` and `Sec-Fetch-Dest: document`, without
-`?download`. Other responses on the paths, except error pages, carry
-`Content-Security-Policy: sandbox allow-downloads`, so pages there render
-without scripts, forms or storage. The paths stay for downloads and for tools
-such as wget, which cannot resolve subdomains of `localhost` on every system.
+`?download`, and on `/pkarr` without `?debug`. Other responses on the paths,
+except error pages, carry `Content-Security-Policy: sandbox allow-downloads`,
+so pages there render without scripts, forms or storage. The paths stay for
+downloads and for tools such as wget, which cannot resolve subdomains of
+`localhost` on every system.
 
 `<z32>` is the canonical lowercase **z-base-32 encoding of the 32-byte BLAKE3
 hash** (52 characters), not hex or RFC 4648 base32. In Rust:
@@ -230,6 +231,36 @@ localhost; the extension also routes
 `https://<public-key>.pkarr.net/path?query` to
 `http://pkarr-<public-key>.localhost:<port>/path?query`.
 
+## Websites over iroh
+
+A Pkarr key can also name a website served over iroh, with a
+`_http._tcp SVCB 1 <endpoint>. alpn=iroh-http-proxy/1` record. See
+[`iroh-link-proxy`](../iroh-link-proxy/README.md) for the format and for an
+example that publishes a local site. The gateway forwards every request for the
+key to the endpoint, with any method and with WebSocket upgrades. A proxy record
+takes precedence over an `HTTPS` record under the same key. Sites are served
+only on their key's host, so `/pkarr/<key>/path` redirects (`307`) to
+`http://pkarr-<key>.localhost:<port>/path`.
+
+The site sees its public origin, `https://<key>.pkarr.net`, and never the
+gateway's address. It gets that origin in `X-Forwarded-Host`,
+`X-Forwarded-Proto` and `Forwarded`, and in an `Origin` or `Referer` on the
+subdomain, for its CSRF checks. The endpoint turns redirects to the site's own
+URLs into paths, so they stay on the subdomain.
+The gateway adds no CORS headers to site responses. A key the endpoint does not
+serve returns `403`, and an unreachable endpoint or origin `502` or `504`.
+
+An endpoint can also be opened by its id, with no Pkarr record, at
+`http://[<site>.]iroh-<endpoint id>.localhost:<port>/`. The endpoint receives
+`[<site>.]<endpoint id>` as the authority, with no `X-Forwarded-Host`, and
+`Origin` and `Referer` keep the gateway's origin. The id is z-base-32, and
+`<site>` is a single label of lowercase letters, digits and hyphens. A
+malformed host gets a `400`. There is no path form, so `/iroh/...` gets a
+`404`.
+
+Forwarding is the `proxy` feature, on by default. A gateway built without it
+skips proxy records and follows the `HTTPS` record.
+
 ## Discovery
 
 The gateway computes `SHA-1(blake3_hash_bytes)`, queries Mainline for content
@@ -341,11 +372,12 @@ Query flags:
 - `?debug` on any URL of a hash shows a diagnostic page instead of the
   content: every peer Mainline returns for the root hash (IP and port), the
   endpoint the address index has for it or why there is none, and how long a
-  probe of that endpoint took or why it failed. On a Pkarr URL it shows every
-  answer for the key, the newest record in the zone format the iroh-share GUI
-  uses, and a link to the debug page of the content it points to. It bypasses all caches
-  and takes up to about half a minute. Providers that links named for the hash
-  are listed and probed first.
+  probe of that endpoint took or why it failed. On a `/pkarr/<key>/` URL it
+  shows every answer for the key, the newest record in the zone format the
+  iroh-share GUI uses, and a link to the debug page of the content it points
+  to. On `pkarr-<key>.localhost` the flag goes to the site. It
+  bypasses all caches and takes up to about half a minute. Providers that
+  links named for the hash are listed and probed first.
 
 The gateway discovers the provider
 using the **root hash** and fetches files from that same provider, so child
