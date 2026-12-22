@@ -4,6 +4,7 @@ if [ "$(id -u)" -eq 0 ]; then
     echo 'Install Iroh Link Gateway for your own user account, without sudo.' >&2
     exit 1
 fi
+# Versions before n0-daemon ran the gateway through this launcher.
 helper="$HOME/Applications/Iroh Link Gateway.app/Contents/MacOS/iroh-link-gateway-background"
 if [ -x "$helper" ]; then
     "$helper" remove-agent

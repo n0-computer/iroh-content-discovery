@@ -35,54 +35,55 @@ def user_manager():
 
 def portable(app, work):
     state = work / 'state'
+    state.mkdir()
     gateway = app / 'iroh-link-gateway'
     # The binary must run on any distribution, so nothing may be linked dynamically.
     linkage = subprocess.run(['file', str(gateway)], capture_output=True, text=True, check=True).stdout
     assert 'dynamically linked' not in linkage and 'interpreter' not in linkage, linkage
-    assert not (app / 'iroh-link-gateway-background').exists()
-    for name in ['README.md', 'LICENSE-APACHE', 'LICENSE-MIT', 'install.sh',
-                 'systemd/system/iroh-link-gateway.service', 'systemd/user/iroh-link-gateway.service']:
+    for name in ['README.md', 'LICENSE-APACHE', 'LICENSE-MIT']:
         assert (app / name).is_file(), name
-    assert os.access(app / 'install.sh', os.X_OK)
-    # Run the gateway as the systemd units do. Avoid public discovery dependencies in the test.
+    unit = subprocess.run([str(gateway), 'daemon', 'definition', '--system'], capture_output=True, text=True,
+                          check=True).stdout
+    assert 'ExecStart=' in unit, unit
+    # Run the gateway as its service does. Avoid public discovery dependencies in the test.
     with (logs / 'gateway.log').open('w') as log:
         process = subprocess.Popen([str(gateway), '--state-dir', str(state), '--listen', '127.0.0.1:18080',
                                     '--index-server', '127.0.0.1:9'], stdout=log, stderr=log)
         try:
-            wait(lambda: (state / 'ready').exists() and listening(18080), 'gateway did not become ready')
+            wait(lambda: listening(18080), 'gateway did not listen')
             process.send_signal(signal.SIGTERM)
             assert process.wait(timeout=30) == 0
-            assert not (state / 'ready').exists()
         finally:
             if process.poll() is None:
                 process.kill()
 
-def installed(app, label, prefix, systemctl, bin, share, unit):
-    """Install, upgrade, and uninstall with install.sh, checking the systemd service."""
+def installed(app, label, prefix, systemctl, unit):
+    """Install, upgrade, and uninstall with the gateway's daemon commands, checking the systemd service."""
     service = 'iroh-link-gateway.service'
-    arguments = ['--user'] if label == 'user' else []
+    scope = f'--{label}'
 
-    def run(step, *extra):
-        result = subprocess.run([*prefix, str(app / 'install.sh'), *arguments, *extra],
+    def run(step, command, *extra):
+        result = subprocess.run([*prefix, str(app / 'iroh-link-gateway'), 'daemon', command, scope, *extra],
                                 capture_output=True, text=True, timeout=120)
         (logs / f'{label}-{step}.log').write_text(result.stdout + result.stderr)
         assert result.returncode == 0, result.stdout + result.stderr
+        return result.stdout
 
-    if (bin / 'iroh-link-gateway').exists() or unit.exists():
+    if unit.exists():
         raise SystemExit('Refusing to replace an existing installation')
     try:
         for step in ['install', 'upgrade']:
-            run(step)
+            run(step, 'install', '--yes')
             wait(lambda: listening(45475), f'{label} service is not listening after {step}')
             subprocess.run([*systemctl, 'is-active', '--quiet', service], check=True)
             subprocess.run([*systemctl, 'is-enabled', '--quiet', service], check=True)
-        if label == 'user':
-            assert 'ExecStart=%h/.local/bin/iroh-link-gateway ' in unit.read_text()
-        for path in [bin / 'iroh-link-gateway', unit]:
+        status = run('status', 'status')
+        binary = Path(next(line.split(':', 1)[1].strip() for line in status.splitlines()
+                           if line.strip().startswith('Binary:')))
+        for path in [binary, unit]:
             assert path.is_file(), path
-        run('uninstall', '--uninstall')
-        assert not (bin / 'iroh-link-gateway').exists()
-        assert not unit.exists() and not (share / 'extensions').exists()
+        run('uninstall', 'uninstall', '--yes')
+        assert not binary.exists() and not unit.exists()
         assert subprocess.run([*systemctl, 'is-active', '--quiet', service]).returncode != 0
         wait(lambda: not listening(45475), f'{label} service still listens after uninstall')
     finally:
@@ -102,13 +103,13 @@ if __name__ == '__main__':
         passed = 'static binary, start, stop'
         # Installing changes the machine, so it runs only on an ephemeral CI runner.
         if os.environ.get('CI') == 'true':
-            home = Path.home()
-            installed(app, 'system', ['sudo'], ['systemctl'], Path('/usr/local/bin'),
-                      Path('/usr/local/share/iroh-link-gateway'),
+            # The Ubuntu runner image lets every user change /opt and /usr/local/bin.
+            # A system install needs a directory only root can change.
+            subprocess.run(['sudo', 'chmod', '755', '/opt'], check=True)
+            installed(app, 'system', ['sudo'], ['systemctl'],
                       Path('/etc/systemd/system/iroh-link-gateway.service'))
             user_manager()
-            installed(app, 'user', [], ['systemctl', '--user'], home / '.local/bin',
-                      home / '.local/share/iroh-link-gateway',
-                      home / '.config/systemd/user/iroh-link-gateway.service')
+            installed(app, 'user', [], ['systemctl', '--user'],
+                      Path.home() / '.config/systemd/user/iroh-link-gateway.service')
             passed += ', system and user install, upgrade, uninstall'
         print('PASS: ' + passed)

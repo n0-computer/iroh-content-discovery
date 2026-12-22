@@ -20,11 +20,10 @@ with tempfile.TemporaryDirectory(prefix="iroh-link-gateway-pkg-") as temporary:
     contents = applications / "Iroh Link Gateway.app/Contents"
     binaries = contents / "MacOS"
     binaries.mkdir(parents=True)
-    for binary in ["iroh-link-gateway", "iroh-link-gateway-background"]:
-        shutil.copy2(staged / binary, binaries / binary)
+    shutil.copy2(staged / "iroh-link-gateway", binaries / "iroh-link-gateway")
     with (contents / "Info.plist").open("wb") as file:
         plistlib.dump({
-            "CFBundleExecutable": "iroh-link-gateway-background",
+            "CFBundleExecutable": "iroh-link-gateway",
             "CFBundleIdentifier": "computer.n0.iroh-link-gateway",
             "CFBundleName": "Iroh Link Gateway",
             "CFBundlePackageType": "APPL",
@@ -40,10 +39,11 @@ with tempfile.TemporaryDirectory(prefix="iroh-link-gateway-pkg-") as temporary:
         shutil.copy2(staged / name, resources / name)
     shutil.copy2(root / "packaging/gateway/macos/AppIcon.icns", resources / "AppIcon.icns")
     subprocess.run(["codesign", "--force", "--deep", "--sign", "-", str(contents.parent)], check=True)
-    for action in ["Start", "Stop"]:
+    # Start registers the LaunchAgent and Stop removes it, so a stopped gateway stays off at login.
+    commands = {"Start": "install --user --yes --inplace", "Stop": "uninstall --user --yes"}
+    for action, command in commands.items():
         script = applications / f"{action} Iroh Link Gateway.command"
-        command = "install-agent" if action == "Start" else "remove-agent"
-        script.write_text('#!/bin/sh\nset -eu\n"$HOME/Applications/Iroh Link Gateway.app/Contents/MacOS/iroh-link-gateway-background" ' + command + '\n')
+        script.write_text('#!/bin/sh\nset -eu\n"$HOME/Applications/Iroh Link Gateway.app/Contents/MacOS/iroh-link-gateway" daemon ' + command + '\n')
         script.chmod(0o755)
     uninstaller = applications / "Uninstall Iroh Link Gateway.command"
     shutil.copy2(root / "packaging/gateway/macos/Uninstall Iroh Link Gateway.command", uninstaller)

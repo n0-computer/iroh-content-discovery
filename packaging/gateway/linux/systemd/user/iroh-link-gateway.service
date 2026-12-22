@@ -3,12 +3,14 @@ Description=Iroh Link Gateway
 Documentation=https://github.com/n0-computer/iroh-content-discovery
 
 [Service]
+ExecStart=/usr/bin/iroh-link-gateway
+# The gateway keeps its state in the user data directory n0-daemon names,
+# ~/.local/state/iroh-link-gateway.
+Environment=N0_DAEMON_SCOPE=user
 # Extra gateway arguments, for example "--listen 127.0.0.1:8081". Set them in a
-# drop-in created with `systemctl --user edit iroh-link-gateway`.
+# drop-in created with `systemctl --user edit iroh-link-gateway`, or in
+# ~/.local/state/iroh-link-gateway/arguments.json.
 Environment=IROH_GATEWAY_ARGS=
-# systemd looks the gateway up in /usr/local/bin and /usr/bin; install.sh --user
-# points this at ~/.local/bin instead.
-ExecStart=iroh-link-gateway --state-dir %S/iroh-link-gateway $IROH_GATEWAY_ARGS
 StateDirectory=iroh-link-gateway
 Restart=on-failure
 RestartSec=10

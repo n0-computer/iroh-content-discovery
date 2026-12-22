@@ -36,14 +36,22 @@ Source: "iroh-link-gateway.ico"; DestDir: "{app}"; Flags: ignoreversion
 ; Older versions bundled unpacked extension files and a local instructions page.
 Type: filesandordirs; Name: "{app}\extensions"
 Type: files; Name: "{group}\Install browser extensions.lnk"
+; Versions before n0-daemon ran the gateway through a launcher with its own lifecycle files.
+Type: files; Name: "{app}\iroh-link-gateway-background.exe"
+Type: files; Name: "{localappdata}\iroh-link-gateway\gateway.lock"
+Type: files; Name: "{localappdata}\iroh-link-gateway\launcher.lock"
+Type: files; Name: "{localappdata}\iroh-link-gateway\ready"
+Type: files; Name: "{localappdata}\iroh-link-gateway\stop"
 
 [Registry]
-Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: string; ValueName: "Iroh Link Gateway"; ValueData: """{app}\iroh-link-gateway-background.exe"""; Flags: uninsdeletevalue
+; Versions before n0-daemon started the launcher at sign-in under this name.
+; The gateway now registers itself as "iroh-link-gateway".
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: none; ValueName: "Iroh Link Gateway"; Flags: deletevalue
 
 [Icons]
 Name: "{group}\Install browser extension"; Filename: "https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd"
-Name: "{group}\Start gateway"; Filename: "{app}\iroh-link-gateway-background.exe"; WorkingDir: "{app}"; IconFilename: "{app}\iroh-link-gateway.ico"
-Name: "{group}\Stop gateway"; Filename: "{app}\iroh-link-gateway-background.exe"; Parameters: "stop"; WorkingDir: "{app}"; IconFilename: "{app}\iroh-link-gateway.ico"
+Name: "{group}\Start gateway"; Filename: "{app}\iroh-link-gateway.exe"; Parameters: "daemon start --user"; WorkingDir: "{app}"; IconFilename: "{app}\iroh-link-gateway.ico"; Flags: runminimized
+Name: "{group}\Stop gateway"; Filename: "{app}\iroh-link-gateway.exe"; Parameters: "daemon stop --user"; WorkingDir: "{app}"; IconFilename: "{app}\iroh-link-gateway.ico"; Flags: runminimized
 Name: "{group}\Uninstall Iroh Link Gateway"; Filename: "{uninstallexe}"
 
 [Run]
@@ -51,38 +59,57 @@ Filename: "https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhni
 Filename: "https://github.com/n0-computer/iroh-content-discovery/tree/main/iroh-link-extension#install-in-firefox"; Description: "Show Firefox extension instructions"; Flags: shellexec nowait postinstall skipifsilent unchecked
 
 [Code]
+// Runs the installed gateway hidden, and returns its exit code, or -1 if it did not run.
+function Gateway(Parameters: String): Integer;
+var
+  Code: Integer;
+  Binary: String;
+begin
+  Result := -1;
+  Binary := ExpandConstant('{app}\iroh-link-gateway.exe');
+  if FileExists(Binary) and Exec(Binary, Parameters, '', SW_HIDE, ewWaitUntilTerminated, Code) then
+    Result := Code;
+end;
+
+// `daemon status` exits with 0 while the gateway runs, 3 while it is stopped, and 4 if it is not installed.
 function StopGateway(): Boolean;
 var
   Code: Integer;
   Helper: String;
 begin
-  Helper := ExpandConstant('{app}\iroh-link-gateway-background.exe');
   Result := True;
+  // Versions before n0-daemon ran the gateway through a launcher.
+  Helper := ExpandConstant('{app}\iroh-link-gateway-background.exe');
   if FileExists(Helper) then
     Result := Exec(Helper, 'stop', '', SW_HIDE, ewWaitUntilTerminated, Code) and (Code = 0);
+  if Result and (Gateway('daemon status --user') = 0) then
+    Result := Gateway('daemon stop --user') = 0;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
 begin
   Result := '';
   if not StopGateway() then
-    Result := 'The gateway could not be stopped. Close it and retry. Details are in %LOCALAPPDATA%\iroh-link-gateway\launcher.log.';
+    Result := 'The gateway could not be stopped. Close it and retry. Details are in %LOCALAPPDATA%\iroh-link-gateway\iroh-link-gateway.log.';
 end;
 
 function InitializeUninstall(): Boolean;
+var
+  Code: Integer;
 begin
   Result := StopGateway();
+  Code := Gateway('daemon status --user');
+  if Result and ((Code = 0) or (Code = 3)) then
+    Result := Gateway('daemon uninstall --user --yes') = 0;
   if not Result then
     SuppressibleMsgBox('The gateway could not be stopped. Close it and retry uninstalling. Your data has not been removed.', mbError, MB_OK, IDOK);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
-var
-  Code: Integer;
 begin
   if CurStep = ssPostInstall then
   begin
-    if not Exec(ExpandConstant('{app}\iroh-link-gateway-background.exe'), '', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then
-      SuppressibleMsgBox('Iroh Link Gateway is installed, but gateway startup failed (port 45475 may already be in use). See %LOCALAPPDATA%\iroh-link-gateway\launcher.log, then run iroh-link-gateway-background.exe to retry.', mbError, MB_OK, IDOK);
+    if Gateway('daemon install --user --yes --inplace') <> 0 then
+      SuppressibleMsgBox('Iroh Link Gateway is installed, but gateway startup failed (port 45475 may already be in use). See %LOCALAPPDATA%\iroh-link-gateway\iroh-link-gateway.log, then use Start gateway in the Start menu to retry.', mbError, MB_OK, IDOK);
   end;
 end;
