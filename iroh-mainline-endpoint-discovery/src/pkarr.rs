@@ -208,11 +208,7 @@ impl PkarrPublisher {
             return Ok(());
         }
         let public_key = *key_id.as_bytes();
-        let mut packets = self
-            .state
-            .packets
-            .lock()
-            .map_err(|_| n0_error::anyerr!("Pkarr packet store poisoned"))?;
+        let mut packets = self.state.packets.lock().expect("poisoned");
         let mut packet = match packets.get(&public_key) {
             Some(entry) => Packet::parse(&entry.packet).anyerr()?,
             None => Packet::new_reply(0),
@@ -289,11 +285,7 @@ impl PkarrPublisher {
             return Ok(false);
         };
         let name = PkarrName { key, subdomain };
-        let mut packets = self
-            .state
-            .packets
-            .lock()
-            .map_err(|_| n0_error::anyerr!("Pkarr packet store poisoned"))?;
+        let mut packets = self.state.packets.lock().expect("poisoned");
         let Some(entry) = packets.get_mut(public_key) else {
             return Ok(false);
         };
