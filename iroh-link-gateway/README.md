@@ -503,32 +503,36 @@ instances and testing.
 
 ### Building installers
 
-Build the `iroh-link-gateway` package's binaries for
+[n0-daemon]'s packaging builds the deb, rpm, and Arch Linux packages, the macOS
+pkg, and the Windows installer from the gateway's binary.
+`packaging/gateway/package.toml` describes them, with the gateway's own installer
+steps and its own checks. Build the `iroh-link-gateway` package's binaries for
 `x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, or
 `aarch64-unknown-linux-musl` in release mode, then run:
 
 ```sh
 python packaging/gateway/stage.py <target>
-# On Windows (PowerShell):
-./packaging/gateway/windows/build.ps1
-# On macOS:
-python packaging/gateway/macos/build.py
-# On Linux, with nfpm (https://nfpm.goreleaser.com) for the packages:
+# On Linux, the archive and the Debian copyright file of the packages:
 python packaging/gateway/linux/build.py <target>
-python packaging/gateway/linux/packages.py <target>
+python packaging/gateway/linux/copyright.py
+# The packages or the installer for this system, with a checkout of n0-daemon,
+# and nfpm on Linux or Inno Setup on Windows:
+python <n0-daemon>/.github/actions/package/build.py --config packaging/gateway/package.toml \
+    --binaries dist/gateway --version <version> --out dist/packages
+python packaging/gateway/collect.py dist/packages
 ```
 
 Installers, Linux archives and packages, and SHA-256 files are written to
-`dist/`. The macOS app is ad-hoc signed; the installer is not Developer ID signed
-or notarized. Windows installers are unsigned. Native install/upgrade/uninstall smoke tests run on ephemeral CI runners;
-the Linux smoke test also starts and stops the gateway from the unpacked archive
-in a temporary directory, and the package smoke test installs, upgrades, and
-removes each package in a Debian, Fedora, and Arch Linux container. Those parts
-also run outside CI.
-The `Gateway installers` workflow builds PR artifacts and supports manual runs;
-only `gateway-v*` tags publish GitHub release assets. The Linux packages are
-release assets only; there is no APT, DNF, or pacman repository. No Intel macOS
-binary is built.
+`dist/`. The macOS app is ad-hoc signed. The installer is not Developer ID signed
+or notarized, and Windows installers are unsigned. On CI, n0-daemon's packaging
+installs, upgrades, and removes each package, and
+`packaging/gateway/smoke_check.py` checks the gateway after the install and the
+upgrade. The Linux smoke test also starts and stops the gateway from the unpacked
+archive in a temporary directory, and that part also runs outside CI. The
+`Gateway installers` workflow builds PR artifacts and supports manual runs. Only
+`gateway-v*` tags publish GitHub release assets. The Linux packages are release
+assets only: there is no APT, DNF, or pacman repository. No Intel macOS binary is
+built.
 
 [chrome-store]: https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd
 [n0-daemon]: https://github.com/n0-computer/n0-daemon
