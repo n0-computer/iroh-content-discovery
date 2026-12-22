@@ -1,20 +1,27 @@
 //! Forwarding of requests to websites served over iroh.
 
-use std::borrow::Cow;
+use std::{borrow::Cow, pin::pin, sync::Arc};
 
 use axum::{
     Extension,
     body::Body,
     extract::{OriginalUri, Request, State},
-    http::{HeaderMap, HeaderValue, StatusCode, header},
+    http::{HeaderMap, HeaderName, HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
 };
+use http_body_util::BodyExt;
 use iroh::EndpointId;
-use iroh_link_proxy::{EndpointAuthority, UPSTREAM_PROXY_NAME, site_authority};
+use iroh_link_proxy::{
+    DOWNSTREAM_PROXY_NAME, EndpointAuthority, ProxyError, UPSTREAM_PROXY_NAME, site_authority,
+};
 use throttled_tracing::warn_every;
+use tokio::{sync::Notify, time::Instant};
 use tracing::debug;
 
 use crate::{Gateway, HttpError, Subdomain, mainline::WARN_INTERVAL};
+
+const PROXY_STATUS: HeaderName = HeaderName::from_static("proxy-status");
+const TIMEOUT_MESSAGE: &str = "the endpoint of this site did not answer in time";
 
 /// Marks a response for a site, so the gateway adds no CORS headers of its own.
 #[derive(Debug, Clone, Copy)]
@@ -83,25 +90,30 @@ pub(crate) async fn forward(
     }
     let (endpoint, authority) = (site.endpoint_id, &site.authority);
     debug!(%endpoint, %authority, target, "forwarding to a site over iroh");
-    let sent = gateway
-        .0
-        .proxy
-        .send_request(site, Request::from_parts(parts, body))
-        .await;
+    let sent = send_with_deadline(gateway, site, Request::from_parts(parts, body)).await;
     let response = match sent {
-        Ok(response) => response,
-        Err(error) => {
+        Some(Ok(response)) => response,
+        Some(Err(error)) => {
             warn_every!(WARN_INTERVAL, %endpoint, %authority, %error, "forwarding to a site failed");
             debug!(%endpoint, %authority, chain = %format_args!("{error:#}"), "forwarding to a site failed");
             let status = error.response_status().unwrap_or(StatusCode::BAD_GATEWAY);
             let message = match status {
-                StatusCode::GATEWAY_TIMEOUT => "the endpoint of this site did not answer in time",
+                StatusCode::GATEWAY_TIMEOUT => TIMEOUT_MESSAGE,
                 status if status.is_client_error() => {
                     "the gateway cannot forward this request to the site"
                 }
                 _ => "the connection to the endpoint of this site failed",
             };
             return fail(status, message);
+        }
+        None => {
+            warn_every!(WARN_INTERVAL, %endpoint, %authority, "the endpoint of a site did not answer in time");
+            let mut response = fail(StatusCode::GATEWAY_TIMEOUT, TIMEOUT_MESSAGE);
+            let status = format!("{DOWNSTREAM_PROXY_NAME}; error=http_response_timeout");
+            if let Ok(status) = HeaderValue::try_from(status) {
+                response.headers_mut().insert(PROXY_STATUS, status);
+            }
+            return response;
         }
     };
     let (mut parts, body) = response.into_parts();
@@ -112,7 +124,35 @@ pub(crate) async fn forward(
         return fail(status, message);
     }
     parts.extensions.insert(SiteResponse);
-    Response::from_parts(parts, Body::new(body))
+    Response::from_parts(parts, body)
+}
+
+/// Sends `request` to `site`, or returns `None` if its endpoint stays silent past the timeout.
+///
+/// Each frame of the request body restarts the timeout, so long uploads pass.
+async fn send_with_deadline(
+    gateway: &Gateway,
+    site: &EndpointAuthority,
+    request: Request,
+) -> Option<Result<Response, ProxyError>> {
+    let timeout = gateway.0.site_head_timeout;
+    let progress = Arc::new(Notify::new());
+    let request = request.map(|body| {
+        let progress = progress.clone();
+        body.map_frame(move |frame| {
+            progress.notify_one();
+            frame
+        })
+    });
+    let mut sent = pin!(gateway.0.proxy.send_request(site, request));
+    let mut deadline = pin!(tokio::time::sleep(timeout));
+    loop {
+        tokio::select! {
+            result = &mut sent => return Some(result.map(|response| response.map(Body::new))),
+            () = progress.notified() => deadline.as_mut().reset(Instant::now() + timeout),
+            () = &mut deadline => return None,
+        }
+    }
 }
 
 /// Returns a site failure as a response without CORS headers.
@@ -125,7 +165,7 @@ fn fail(status: StatusCode, message: impl Into<Cow<'static, str>>) -> Response {
 /// Returns the error type in the upstream proxy's `Proxy-Status` entry, if it failed the request.
 fn upstream_error(headers: &HeaderMap) -> Option<&str> {
     headers
-        .get_all("proxy-status")
+        .get_all(PROXY_STATUS)
         .iter()
         .filter_map(|value| value.to_str().ok())
         .flat_map(|value| value.split(','))
@@ -172,7 +212,7 @@ mod tests {
 
     use super::*;
 
-    async fn setup_site() -> (Gateway, Endpoint, Endpoint) {
+    async fn setup_site(timeout: Duration) -> (Gateway, Endpoint, Endpoint) {
         let upstream = Endpoint::builder(presets::Minimal)
             .bind_addr("127.0.0.1:0".parse::<SocketAddr>().unwrap())
             .unwrap()
@@ -187,11 +227,12 @@ mod tests {
             .unwrap();
         let dht = Dht::builder().no_bootstrap().port(0).build().unwrap();
         let index = AddrIndex::from_udp(UdpClient::attach(dht.clone()).await.unwrap());
-        let gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
+        let mut gateway = Gateway::new(endpoint.clone(), Resolver::new(dht, index));
+        Arc::get_mut(&mut gateway.0).unwrap().site_head_timeout = timeout;
         (gateway, upstream, endpoint)
     }
 
-    async fn request(gateway: &Gateway, upstream: &Endpoint, body: Body) -> Response {
+    async fn post(gateway: &Gateway, upstream: &Endpoint, body: Body) -> Response {
         let request = Request::post(format!("http://iroh-{}.localhost/", upstream.id().to_z32()))
             .header(header::ORIGIN, "https://other.example")
             .body(body)
@@ -205,14 +246,14 @@ mod tests {
 
     #[tokio::test]
     async fn a_site_failure_hides_its_cause_from_other_origins() {
-        let (gateway, upstream, endpoint) = setup_site().await;
+        let (gateway, upstream, endpoint) = setup_site(crate::SITE_HEAD_TIMEOUT).await;
         let server = upstream.clone();
         tokio::spawn(async move {
             let connection = server.accept().await.unwrap().await.unwrap();
             let _streams = connection.accept_bi().await.unwrap();
             connection.close(1u32.into(), b"secret cause");
         });
-        let response = request(&gateway, &upstream, Body::empty()).await;
+        let response = post(&gateway, &upstream, Body::empty()).await;
         assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
         assert!(
             !response
@@ -223,6 +264,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, "the connection to the endpoint of this site failed");
+        endpoint.close().await;
+        upstream.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_endpoint_times_out() {
+        let timeout = Duration::from_millis(300);
+        let (gateway, upstream, endpoint) = setup_site(timeout).await;
+        let server = upstream.clone();
+        tokio::spawn(async move {
+            let connection = server.accept().await.unwrap().await.unwrap();
+            let _streams = connection.accept_bi().await.unwrap();
+            connection.closed().await;
+        });
+        let started = Instant::now();
+        let response = post(&gateway, &upstream, Body::empty()).await;
+        assert!(started.elapsed() >= timeout);
+        assert_eq!(response.status(), StatusCode::GATEWAY_TIMEOUT);
+        assert_eq!(
+            response.headers()[PROXY_STATUS],
+            "iroh-proxy-downstream; error=http_response_timeout"
+        );
+        assert!(
+            !response
+                .headers()
+                .contains_key(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+        );
+        endpoint.close().await;
+        upstream.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_upload_longer_than_the_timeout_passes() {
+        let timeout = Duration::from_millis(600);
+        let (gateway, upstream, endpoint) = setup_site(timeout).await;
+        let server = upstream.clone();
+        tokio::spawn(async move {
+            let connection = server.accept().await.unwrap().await.unwrap();
+            let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+            recv.read_to_end(1 << 16).await.unwrap();
+            send.write_all(b"HTTP/1.1 204 No Content\r\n\r\n")
+                .await
+                .unwrap();
+            send.finish().unwrap();
+            connection.closed().await;
+        });
+        let chunks = async_stream::stream! {
+            for _ in 0..4 {
+                tokio::time::sleep(timeout / 3).await;
+                yield Ok::<_, std::io::Error>(&b"chunk"[..]);
+            }
+        };
+        let started = Instant::now();
+        let response = post(&gateway, &upstream, Body::from_stream(chunks)).await;
+        assert!(started.elapsed() > timeout);
+        assert_eq!(response.status(), StatusCode::NO_CONTENT);
         endpoint.close().await;
         upstream.close().await;
     }

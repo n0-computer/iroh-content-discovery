@@ -88,6 +88,9 @@ const READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long an idle connection to a site's endpoint stays open for the next page load.
 #[cfg(feature = "proxy")]
 const SITE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long the endpoint of a site may stay silent before the response head.
+#[cfg(feature = "proxy")]
+const SITE_HEAD_TIMEOUT: Duration = Duration::from_secs(60);
 const SNIFF_BYTES: u64 = 8192;
 /// Maximum HashSeq size: one metadata hash and at most 32,767 file hashes.
 const MAX_COLLECTION_ROOT_BYTES: u64 = 1024 * 1024;
@@ -160,6 +163,8 @@ struct Inner {
     /// Connections to the endpoints of sites served over iroh.
     #[cfg(feature = "proxy")]
     proxy: iroh_link_proxy::DownstreamProxy,
+    #[cfg(feature = "proxy")]
+    site_head_timeout: Duration,
     /// Recently verified providers and recently failed lookups, per hash.
     providers: Arc<provider_cache::ProviderCache>,
     /// Providers that links named, per hash, asked before Mainline.
@@ -199,6 +204,8 @@ impl Gateway {
             )
             // The gateway's own host must not reach the publishers of sites.
             .with_forwarded_host(false),
+            #[cfg(feature = "proxy")]
+            site_head_timeout: SITE_HEAD_TIMEOUT,
             endpoint,
             resolver,
             classifier: MimeClassifier::new(),

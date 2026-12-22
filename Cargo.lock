@@ -1754,6 +1754,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "dirs",
+ "http-body-util",
  "iroh",
  "iroh-blobs",
  "iroh-link-proxy",

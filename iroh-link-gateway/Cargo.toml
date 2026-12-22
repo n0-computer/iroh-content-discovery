@@ -17,7 +17,7 @@ default = ["cli", "proxy"]
 cli = ["dep:clap", "dep:data-encoding", "dep:tracing-subscriber", "dep:dirs", "dep:serde_json", "dep:plist", "dep:windows-sys"]
 # Forwarding to websites served over iroh, named by Pkarr proxy records.
 # Without it, the gateway skips proxy records like an older gateway.
-proxy = ["iroh-link-proxy/downstream"]
+proxy = ["iroh-link-proxy/downstream", "dep:http-body-util"]
 
 [[bin]]
 name = "iroh-link-gateway"
@@ -57,6 +57,7 @@ blake3.workspace = true
 bytes = "1"
 clap = { workspace = true, optional = true }
 data-encoding = { workspace = true, optional = true }
+http-body-util = { version = "0.1", optional = true }
 iroh.workspace = true
 iroh-blobs.workspace = true
 iroh-link-proxy = { version = "0.2.1", path = "../iroh-link-proxy", default-features = false }

@@ -9,7 +9,7 @@ mod record;
 pub use iroh_proxy_utils::downstream::{DownstreamProxy, EndpointAuthority, PoolOpts, ProxyError};
 #[cfg(feature = "upstream")]
 pub use iroh_proxy_utils::upstream::UpstreamProxy;
-pub use iroh_proxy_utils::{ALPN, Authority, UPSTREAM_PROXY_NAME};
+pub use iroh_proxy_utils::{ALPN, Authority, DOWNSTREAM_PROXY_NAME, UPSTREAM_PROXY_NAME};
 
 #[cfg(feature = "upstream")]
 pub use self::origins::{OriginHost, Origins};
