@@ -11,6 +11,10 @@ use iroh_link_gateway::Gateway;
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver, infohash_from_blake3};
 use n0_mainline::Dht;
 use reqwest::{Client, StatusCode};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+};
 use udp_addr_index::{Limits, Server};
 
 mod common;
@@ -665,12 +669,85 @@ async fn run() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::UNPROCESSABLE_ENTITY);
 
-    // `{z32}.blake3.localhost` serves the same content with its own origin.
+    let page_load = |url: String| {
+        no_redirect
+            .get(url)
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document")
+    };
+    let notes = format!(
+        "http://blake3-{collection_hash}.localhost:{}/notes/?sizes",
+        listen_addr.port()
+    );
+    let res = page_load(format!("{collection_url}/notes/?sizes"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(res.headers()["location"], notes);
+    let res = no_redirect
+        .head(format!("{collection_url}/notes/?sizes"))
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(res.headers()["location"], notes);
+    for host in ["[::1]", "localhost.", "LOCALHOST"] {
+        let res = page_load(format!("{collection_url}/notes/?sizes"))
+            .header("host", format!("{host}:{}", listen_addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT, "{host}");
+        assert_eq!(res.headers()["location"], notes, "{host}");
+    }
+    let first = collection_hash.as_bytes()[0];
+    let encoded = format!("%{first:02X}{}", &collection_hash[1..]);
+    let res = page_load(format!("{base}/blake3/{encoded}/notes/?sizes"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(res.headers()["location"], notes);
+    let res = page_load(format!("{collection_url}/notes/?sizes"))
+        .header("host", format!("127.0.0.2:{}", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()["content-security-policy"],
+        "sandbox allow-downloads"
+    );
+    let res = no_redirect
+        .post(format!("{collection_url}/notes/"))
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let res = page_load(format!("{collection_url}/notes/hello%20world.txt?download"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()["content-security-policy"],
+        "sandbox allow-downloads"
+    );
+
+    // `blake3-{z32}.localhost` serves the same content with its own origin.
     let video_hash = z32::encode(video_tag.hash.as_bytes());
-    let subdomain = |hash: &str| format!("{hash}.blake3.localhost");
+    let subdomain = |hash: &str| format!("blake3-{hash}.localhost");
+    let dotted = format!("{video_hash}.blake3.localhost");
     let client = client_builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))
+        .resolve(&dotted, listen_addr)
         .resolve(&subdomain(&collection_hash), listen_addr)
         .resolve(&subdomain(&video_hash), listen_addr)
         .resolve(&subdomain(&website_hash), listen_addr)
@@ -756,6 +833,43 @@ async fn run() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::OK);
     assert_eq!(res.headers()["content-type"], "video/mp4");
+    let res = client
+        .get(format!("http://{dotted}:{}/a?b", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        res.headers()["location"],
+        format!("{}/a?b", origin(&video_hash))
+    );
+    let res = client
+        .post(format!("http://{dotted}:{}/a?b", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(res.headers()["allow"], "GET, HEAD");
+    let absolute = format!("{}.:{}", subdomain(&video_hash), listen_addr.port());
+    let res = client
+        .get(format!("{base}/a?b"))
+        .header("host", &absolute)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        res.headers()["location"],
+        format!("{}/a?b", origin(&video_hash))
+    );
+    let res = client
+        .post(format!("{base}/a?b"))
+        .header("host", &absolute)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(res.headers()["allow"], "GET, HEAD");
     // Other hosts are not rewritten.
     let res = client
         .get(format!("http://other.localhost:{}/", listen_addr.port()))
@@ -763,6 +877,36 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    for (host, status) in [
+        ("my-.localhost", StatusCode::NOT_FOUND),
+        ("blake3-.localhost", StatusCode::BAD_REQUEST),
+    ] {
+        let res = client
+            .get(format!("{base}/"))
+            .header("host", format!("{host}:{}", listen_addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), status, "{host}");
+    }
+    let raw = |host: String, target: String| async move {
+        let mut stream = TcpStream::connect(listen_addr).await.unwrap();
+        let request = format!("GET {target} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).await.unwrap();
+        String::from_utf8(response).unwrap()
+    };
+    let target = format!("/blake3/{website_hash}/index.html?x=");
+    let target = format!("{target}{}", "a".repeat(65534 - target.len()));
+    let text = String::from_utf8(text).unwrap();
+    let res = raw(listen_addr.to_string(), target.clone()).await;
+    assert!(res.starts_with("HTTP/1.1 200 "));
+    assert!(res.ends_with(&text));
+    let host = format!("{}:{}", subdomain(&collection_hash), listen_addr.port());
+    let res = raw(host, target).await;
+    assert!(res.starts_with("HTTP/1.1 414 "));
+    assert!(!res.contains(&text));
 
     shutdown_tx.send(()).unwrap();
     task.await.unwrap();

@@ -21,8 +21,8 @@ use axum::{
     Extension, Router,
     body::Body,
     extract::{Path, RawQuery, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
-    middleware::{Next, from_fn, map_request},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{Next, from_fn},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -53,11 +53,13 @@ use tracing::{Instrument, debug, debug_span, warn};
 mod debug_page;
 mod error_page;
 mod hints;
+mod host;
 mod mainline;
 mod pkarr_redirect;
 mod provider_cache;
 mod providers;
 mod ranges;
+use host::Subdomain;
 pub use providers::filter_verified_providers;
 use ranges::Selection;
 
@@ -204,10 +206,15 @@ impl Gateway {
     ///
     /// `/pkarr/{key}` resolves a signed HTTPS target and temporarily redirects.
     ///
-    /// Requests to `http://{z32}.blake3.localhost/{path}` and
-    /// `http://{z32}.pkarr.localhost/{path}` are handled like the matching
-    /// path, giving each hash and key its own browser origin. Responses to the
-    /// paths themselves are sandboxed, since they all share one origin.
+    /// Requests to `http://blake3-{z32}.localhost/{path}` and
+    /// `http://pkarr-{z32}.localhost/{path}` are handled like the matching
+    /// path, giving each hash and key its own browser site. The dotted hosts
+    /// `{z32}.blake3.localhost` and `{z32}.pkarr.localhost`, and these hosts
+    /// with a trailing dot, answer GET and HEAD with a 301 to the prefixed
+    /// host. Other methods get 405. Browser page loads of the paths sent to
+    /// `localhost`, `localhost.`, `127.0.0.1` or `[::1]` get a 307 to the
+    /// prefixed host. Other responses to the paths, except error pages, are
+    /// sandboxed, since the paths share one origin.
     pub fn router(&self) -> Router {
         let routes = Router::new()
             .route("/pkarr/{key}", get(pkarr_redirect::redirect))
@@ -226,7 +233,8 @@ impl Gateway {
             // Error pages sit outside the sandbox, since it would stop their
             // reload script.
             .layer(from_fn(error_page::render_failures))
-            .layer(map_request(rewrite_subdomain))
+            .layer(from_fn(host::redirect_page_loads))
+            .layer(from_fn(host::rewrite))
             .layer(
                 CorsLayer::new()
                     .allow_origin(Any)
@@ -808,82 +816,29 @@ enum ErrorKind {
     Unavailable,
 }
 
-/// Marks a request that named its hash or key as a subdomain of `localhost`.
-#[derive(Debug, Clone, Copy)]
-struct Subdomain;
-
-/// Subdomain suffixes and the route each one is served by.
-const SUBDOMAIN_ROUTES: [(&str, &str); 2] = [
-    (".blake3.localhost", "blake3"),
-    (".pkarr.localhost", "pkarr"),
-];
-
-/// Rewrites a per-hash subdomain to the path that serves it.
-///
-/// `{z32}.blake3.localhost` becomes `/blake3/{z32}`, and `{z32}.pkarr.localhost`
-/// becomes `/pkarr/{z32}`.
-async fn rewrite_subdomain(mut request: Request) -> Request {
-    let host = request.uri().host().map(str::to_owned).or_else(|| {
-        let host = request.headers().get(header::HOST)?.to_str().ok()?;
-        Some(
-            host.rsplit_once(':')
-                .map_or(host, |(host, _)| host)
-                .to_owned(),
-        )
-    });
-    // Host names are case-insensitive, so compare in lower case. The label is
-    // then canonical z-base-32, which is lower case by definition.
-    let host = host.map(|host| host.to_ascii_lowercase());
-    let Some((label, route)) = host.as_deref().and_then(|host| {
-        SUBDOMAIN_ROUTES.iter().find_map(|(suffix, route)| {
-            let label = host.strip_suffix(suffix)?;
-            // Hashes and keys are both 32 bytes in z-base-32.
-            parse_z32_bytes(label).ok().map(|_| (label, route))
-        })
-    }) else {
-        return request;
-    };
-    let path_and_query = request
-        .uri()
-        .path_and_query()
-        .map_or("/", |value| value.as_str());
-    // `/` maps to the bare route, which also detects collections.
-    let rest = path_and_query.strip_prefix('/').unwrap_or(path_and_query);
-    let rewritten = if rest.is_empty() || rest.starts_with('?') {
-        format!("/{route}/{label}{rest}")
-    } else {
-        format!("/{route}/{label}/{rest}")
-    };
-    if let Ok(uri) = rewritten.parse::<Uri>() {
-        // The outer router records the original URI before this runs, so
-        // handlers reading it see the path they were routed by.
-        request
-            .extensions_mut()
-            .insert(axum::extract::OriginalUri(uri.clone()));
-        *request.uri_mut() = uri;
-        request.extensions_mut().insert(Subdomain);
-    }
-    request
-}
-
 /// Policy for responses to requests that did not come by subdomain.
 ///
 /// Downloads stay allowed so listings' `?download` links keep working.
 const PATH_SANDBOX: HeaderValue = HeaderValue::from_static("sandbox allow-downloads");
 
-/// Sandboxes responses to requests that did not come by subdomain.
+/// Sandboxes responses to requests that did not come by subdomain, and drops cookies.
 ///
 /// The `/blake3` and `/pkarr` paths serve every hash and key from one origin,
 /// where pages would share storage and could script each other. The paths
 /// stay for downloads and tools like wget, which cannot resolve subdomains of
 /// `localhost` everywhere; pages that need scripts get their own origin.
-async fn sandbox_path_routes(request: Request, next: Next) -> Response {
+async fn sandbox_path_routes(mut request: Request, next: Next) -> Response {
     let subdomain = request.extensions().get::<Subdomain>().is_some();
+    if !subdomain {
+        request.headers_mut().remove(header::COOKIE);
+    }
     let mut response = next.run(request).await;
     if !subdomain {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_SECURITY_POLICY, PATH_SANDBOX);
+        let headers = response.headers_mut();
+        headers.insert(header::CONTENT_SECURITY_POLICY, PATH_SANDBOX);
+        headers.remove(header::SET_COOKIE);
+        // A page load of the same URL can get a redirect from `host::redirect_page_loads`.
+        headers.append(header::VARY, host::PAGE_LOAD_VARY);
     }
     response
 }
@@ -2086,6 +2041,35 @@ mod tests {
         let root = Root::at("root".into(), "/blake3/root".into(), Caching::Immutable);
         assert_eq!(root.link(""), "/blake3/root/");
         assert_eq!(root.link("/evil.com/"), "/blake3/root//evil.com/");
+    }
+
+    #[tokio::test]
+    async fn cookies_stay_off_the_path_origin() {
+        let app = Router::new()
+            .route(
+                "/",
+                get(|headers: HeaderMap| async move {
+                    let status = if headers.contains_key(header::COOKIE) {
+                        StatusCode::BAD_REQUEST
+                    } else {
+                        StatusCode::OK
+                    };
+                    (status, [(header::SET_COOKIE, "id=1")])
+                }),
+            )
+            .layer(from_fn(sandbox_path_routes));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let response = reqwest::Client::new()
+            .get(format!("http://{addr}/"))
+            .header(header::COOKIE, "id=1")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
     }
 
     #[test]
