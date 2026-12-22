@@ -151,7 +151,8 @@ async fn run() {
 
     let name = z32::encode(&public_key);
     let port = listen_addr.port();
-    let host = format!("{name}.pkarr.localhost");
+    let host = format!("pkarr-{name}.localhost");
+    let dotted = format!("{name}.pkarr.localhost");
     let site_url = format!("http://{host}:{port}");
     let public = format!(
         "{origin} {name}.pkarr.net https for=\"_{}\";host={name}.pkarr.net;proto=https",
@@ -159,6 +160,7 @@ async fn run() {
     );
     let client = client_builder()
         .resolve(&host, listen_addr)
+        .resolve(&dotted, listen_addr)
         .build()
         .unwrap();
     for (path, location) in [("", "/"), ("/a?b=1", "/a?b=1")] {
@@ -173,6 +175,23 @@ async fn run() {
             format!("{site_url}{location}")
         );
     }
+
+    let response = client
+        .get(format!("http://{dotted}:{port}/a?b=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("{site_url}/a?b=1")
+    );
+    let response = client
+        .post(format!("http://{dotted}:{port}/a?b=1"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
 
     let response = client
         .post(format!("{site_url}/a?b=1"))

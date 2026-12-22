@@ -238,8 +238,8 @@ A Pkarr key can also name a website served over iroh, with a
 example that publishes a local site. The gateway forwards every request for the
 key to the endpoint, with any method and with WebSocket upgrades. A proxy record
 takes precedence over an `HTTPS` record under the same key. Sites are served
-only on their key's subdomain, so `/pkarr/<key>/path` redirects (`307`) to
-`http://<key>.pkarr.localhost:<port>/path`.
+only on their key's host, so `/pkarr/<key>/path` redirects (`307`) to
+`http://pkarr-<key>.localhost:<port>/path`.
 
 The site sees its public origin, `https://<key>.pkarr.net`, and never the
 gateway's address. It gets that origin in `X-Forwarded-Host`,
@@ -371,7 +371,7 @@ Query flags:
   probe of that endpoint took or why it failed. On a `/pkarr/<key>/` URL it
   shows every answer for the key, the newest record in the zone format the
   iroh-share GUI uses, and a link to the debug page of the content it points
-  to. On a `<key>.pkarr.localhost` subdomain the flag goes to the site. It
+  to. On `pkarr-<key>.localhost` the flag goes to the site. It
   bypasses all caches and takes up to about half a minute. Providers that
   links named for the hash are listed and probed first.
 

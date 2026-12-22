@@ -135,6 +135,7 @@ pub(crate) fn origin(kind: Kind, label: &str, port: Option<u16>) -> Option<Strin
 }
 
 /// Returns the port of `authority`, a `Host` header value.
+#[cfg(feature = "proxy")]
 pub(crate) fn port(authority: &str) -> Option<u16> {
     authority.parse::<Authority>().ok()?.port_u16()
 }

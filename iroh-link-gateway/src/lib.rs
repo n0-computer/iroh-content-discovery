@@ -887,9 +887,6 @@ enum ErrorKind {
     Unavailable,
 }
 
-/// Host suffix of the subdomains named by Pkarr keys.
-const PKARR_SUFFIX: &str = ".pkarr.localhost";
-
 /// Prefix naming an endpoint in `[<site>.]iroh-<endpoint id>.localhost`.
 const IROH_PREFIX: &str = "iroh-";
 

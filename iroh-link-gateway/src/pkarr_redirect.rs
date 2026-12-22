@@ -178,7 +178,7 @@ pub(crate) async fn redirect(
                     crate::proxy::forward(&gateway, &site, Some(&public_host), &target, request);
                 Ok(forwarded.await)
             }
-            None => Ok(redirect_to_subdomain(encoded, &target, request.headers())),
+            None => redirect_to_subdomain(encoded, &target, request.headers()),
         };
     }
     let base = match subdomain {
@@ -234,19 +234,25 @@ pub(crate) async fn redirect(
     Ok(temporary_redirect(location))
 }
 
-/// Redirects a request for a site by path to the site's subdomain.
+/// Redirects a request for a site by path to the key's own host.
 ///
 /// A site needs an origin of its own, for its storage and its absolute links.
 #[cfg(feature = "proxy")]
-fn redirect_to_subdomain(encoded: &str, target: &str, headers: &axum::http::HeaderMap) -> Response {
+fn redirect_to_subdomain(
+    encoded: &str,
+    target: &str,
+    headers: &axum::http::HeaderMap,
+) -> Result<Response, HttpError> {
     let port = headers
         .get(header::HOST)
-        .and_then(|host| host.to_str().ok()?.rsplit_once(':'))
-        .and_then(|(_, port)| port.parse::<u16>().ok())
-        .map_or(String::new(), |port| format!(":{port}"));
-    let label = encoded.to_ascii_lowercase();
-    let location = format!("http://{label}{}{port}{target}", crate::PKARR_SUFFIX);
-    temporary_redirect(location)
+        .and_then(|host| crate::host::port(host.to_str().ok()?));
+    let origin = crate::host::origin(crate::host::Kind::Pkarr, encoded, port).ok_or_else(|| {
+        HttpError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid z-base-32 Pkarr public key",
+        )
+    })?;
+    Ok(temporary_redirect(format!("{origin}{target}")))
 }
 
 /// Returns an uncached `307` to `location`.

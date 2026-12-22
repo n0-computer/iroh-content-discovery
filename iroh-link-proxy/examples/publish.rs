@@ -116,7 +116,7 @@ async fn main() -> Result<()> {
         } else {
             publisher.publish_all().await?;
             println!("Published: https://{name}.{PKARR_DOMAIN}/");
-            println!("Local gateway: http://{name}.pkarr.localhost:45475/");
+            println!("Local gateway: http://pkarr-{name}.localhost:45475/");
             println!("Republishing every ten minutes. Press Ctrl-C to stop.");
         }
         std::future::pending::<Result<()>>().await
