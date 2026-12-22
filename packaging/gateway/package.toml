@@ -1,23 +1,16 @@
 # What n0-daemon's packaging needs to know about the gateway, beyond what the
-# binary says. Paths are relative to this file.
+# binary and Cargo.toml say. Paths are relative to this file.
 name = "iroh-link-gateway"
 maintainer = "n0 team <hello@n0.computer>"
-homepage = "https://github.com/n0-computer/iroh-content-discovery"
-license = "MIT OR Apache-2.0"
-license-files = ["../../iroh-link-gateway/LICENSE-MIT", "../../iroh-link-gateway/LICENSE-APACHE"]
 description = "Local HTTP gateway for blake3.net and pkarr.net links, served from iroh peers"
+docs = ["../../iroh-link-gateway/README.md"]
+note = "The gateway listens on 127.0.0.1:45475. Links to blake3.net and pkarr.net also need the iroh link browser extension for Chrome, Brave or Firefox."
 
 [linux]
-contents = [
-    { src = "../../iroh-link-gateway/README.md", dst = "/usr/share/doc/iroh-link-gateway/README.md" },
-]
 
 [macos]
 icon = "macos/AppIcon.icns"
-resources = ["../../iroh-link-gateway/README.md"]
 start-stop = true
-welcome = "macos/resources/welcome.html"
-conclusion = "macos/resources/conclusion.html"
 # The hooks clean up after 0.2.1 and older. Remove them a few releases after the switch to n0-daemon.
 hooks = { preinstall = "macos/scripts/preinstall", postinstall = "macos/scripts/postinstall" }
 
@@ -26,7 +19,6 @@ hooks = { preinstall = "macos/scripts/preinstall", postinstall = "macos/scripts/
 app-id = "C56DC14F-B910-47E2-ACB3-908566548C46"
 publisher = "n0-computer"
 icon = "windows/iroh-link-gateway.ico"
-files = ["../../iroh-link-gateway/README.md"]
 start-stop = true
 shortcuts = [
     { name = "Install browser extension", file = "https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd" },
@@ -45,13 +37,3 @@ unchecked = true
 
 [archive]
 systems = ["linux"]
-files = ["../../iroh-link-gateway/README.md"]
-
-[release]
-notes = "release-notes.md"
-# The names the gateway's releases have always had.
-file-name = { default = "{name}-{version}-{system}-{arch}.{ext}", setup = "{name}-{version}-{system}-{arch}-setup.{ext}" }
-arches = { x86_64 = "x64", aarch64 = "arm64" }
-
-[smoke]
-check = "python smoke_check.py"

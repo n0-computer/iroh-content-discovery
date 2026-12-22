@@ -49,17 +49,11 @@ jobs:
       # n0-daemon's packaging builds the packages, the installer and the Linux
       # archive from the binary, then installs, upgrades and removes each one.
       - name: Build and test the packages
-        uses: n0-computer/n0-daemon/.github/actions/package@efef8f5abfb68ec19dc29f4956d93a8c100dcc0e # Frando/packaging
+        uses: n0-computer/n0-daemon/.github/actions/package@7a3e22a5a5eab334acec7f308b7397575b62e656 # Frando/packaging
         with:
           config: packaging/gateway/package.toml
           binaries: target
-          out: dist
           smoke: true
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: gateway-${{ matrix.target }}
-          path: dist/
-          if-no-files-found: error
   publish:
     if: startsWith(github.ref, 'refs/tags/gateway-v')
     needs: build
@@ -67,20 +61,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          sparse-checkout: |
-            packaging/gateway/package.toml
-            packaging/gateway/release-notes.md
-          sparse-checkout-cone-mode: false
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          pattern: gateway-*
-          merge-multiple: true
-          path: dist
-      # It writes SHA256SUMS, and notes since the last gateway-v release.
-      - uses: n0-computer/n0-daemon/.github/actions/release@efef8f5abfb68ec19dc29f4956d93a8c100dcc0e # Frando/packaging
+      # It fetches the packages, writes SHA256SUMS, and notes since the last gateway-v release.
+      - uses: n0-computer/n0-daemon/.github/actions/release@7a3e22a5a5eab334acec7f308b7397575b62e656 # Frando/packaging
         with:
           config: packaging/gateway/package.toml
-          directory: dist
