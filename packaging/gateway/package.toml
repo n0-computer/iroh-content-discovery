@@ -46,8 +46,29 @@ start-stop = true
 shortcuts = [
     { name = "Install browser extension", file = "https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd" },
 ]
-# The Firefox entry of the installer's last page starts unchecked, so both entries are in extra.iss.
 extra = "windows/extra.iss"
+
+[[windows.run]]
+file = "https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd"
+description = "Install the browser extension from the Chrome Web Store"
+
+[[windows.run]]
+file = "https://github.com/n0-computer/iroh-content-discovery/tree/main/iroh-link-extension#install-in-firefox"
+description = "Show Firefox extension instructions"
+unchecked = true
+
+[archive]
+systems = ["linux"]
+files = [
+    "../../iroh-link-gateway/README.md",
+    "../../iroh-link-gateway/LICENSE-APACHE",
+    "../../iroh-link-gateway/LICENSE-MIT",
+]
+
+[release]
+# The names the gateway's releases have always had.
+file-name = { default = "{name}-{version}-{system}-{arch}.{ext}", setup = "{name}-{version}-{system}-{arch}-setup.{ext}" }
+arches = { x86_64 = "x64", aarch64 = "arm64" }
 
 [smoke]
 check = "python smoke_check.py"

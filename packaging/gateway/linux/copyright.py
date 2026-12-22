@@ -3,11 +3,8 @@
 n0-daemon's packaging ships it, as package.toml says.
 """
 import pathlib
-import sys
 
-sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1]))
-from stage import ROOT
-
+ROOT = pathlib.Path(__file__).resolve().parents[3]
 MAINTAINER = 'n0 team <hello@n0.computer>'
 
 def copyright():

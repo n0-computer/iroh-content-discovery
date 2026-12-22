@@ -54,30 +54,38 @@ jobs:
           echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo test -p iroh-link-gateway --locked --bins --test process
       - run: cargo build --release --locked -p iroh-link-gateway --bins --target ${{ matrix.target }}
-      - run: python packaging/gateway/stage.py ${{ matrix.target }}
-      - name: Build and test the Linux archive
-        if: runner.os == 'Linux'
+      - name: Put the binary where n0-daemon's packaging looks for it
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
-          python packaging/gateway/linux/build.py ${{ matrix.target }}
-          python packaging/gateway/linux/smoke.py
-          python packaging/gateway/linux/copyright.py
+          suffix=
+          if [[ $TARGET == *windows* ]]; then suffix=.exe; fi
+          mkdir -p "dist/binaries/$TARGET"
+          cp "target/$TARGET/release/iroh-link-gateway$suffix" "dist/binaries/$TARGET/"
+      - name: Write the Debian copyright file of the packages
+        if: runner.os == 'Linux'
+        run: python packaging/gateway/linux/copyright.py
       - name: Read the version
         id: version
         shell: bash
         run: python -c "import tomllib; print('version=' + tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])" >> "$GITHUB_OUTPUT"
-      # n0-daemon's packaging builds the packages or the installer from the
-      # staged binary, then installs, upgrades and removes each one.
+      # n0-daemon's packaging builds the packages, the installer and the Linux
+      # archive from the binary, then installs, upgrades and removes each package.
       - name: Build and test the packages
-        uses: n0-computer/n0-daemon/.github/actions/package@f0bf67a5d67eb577acdede8e8059698bb30b8de2 # Frando/packaging
+        uses: n0-computer/n0-daemon/.github/actions/package@fc82db74f37ea735aca947e9c70e8f16d1239751 # Frando/packaging
         with:
           config: packaging/gateway/package.toml
-          binaries: dist/gateway
+          binaries: dist/binaries
           version: ${{ steps.version.outputs.version }}
           out: ${{ runner.temp }}/packages
           smoke: true
       - name: Collect the packages
         shell: bash
-        run: python packaging/gateway/collect.py "$RUNNER_TEMP/packages"
+        run: find "$RUNNER_TEMP/packages" -type f -exec mv {} dist/ \;
+      - name: Test the Linux archive
+        if: runner.os == 'Linux'
+        run: python packaging/gateway/linux/smoke.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gateway-${{ matrix.target }}
@@ -88,7 +96,6 @@ jobs:
             dist/*.pkg.tar.zst
             dist/*-setup.exe
             dist/*.pkg
-            dist/*.sha256
           if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()
@@ -112,15 +119,16 @@ jobs:
           pattern: gateway-*
           merge-multiple: true
           path: dist
+      # One checksum file keeps the release's file list short.
+      - uses: n0-computer/n0-daemon/.github/actions/checksums@fc82db74f37ea735aca947e9c70e8f16d1239751 # Frando/packaging
+        with:
+          directory: dist
       - name: Publish installers
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ github.ref_name }}
         run: |
-          # One checksum file keeps the release's file list short.
-          cat dist/*.sha256 > dist/SHA256SUMS
-          rm dist/*.sha256
           python3 packaging/gateway/release_notes.py "$GH_REPO" "$RELEASE_TAG" dist > notes.md
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" dist/* --clobber
