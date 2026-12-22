@@ -36,14 +36,6 @@ jobs:
         with:
           toolchain: stable
           targets: ${{ matrix.target }}
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
-      - name: Check release tag matches crate version
-        if: startsWith(github.ref, 'refs/tags/gateway-v')
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: python -c "import os,tomllib; v=tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version']; assert os.environ['RELEASE_TAG'] == 'gateway-v'+v, 'Tag must match workspace version'"
       - name: Install musl toolchain
         if: runner.os == 'Linux'
         env:
@@ -54,54 +46,24 @@ jobs:
           echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo test -p iroh-link-gateway --locked --bins --test process
       - run: cargo build --release --locked -p iroh-link-gateway --bins --target ${{ matrix.target }}
-      - name: Put the binary where n0-daemon's packaging looks for it
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          suffix=
-          if [[ $TARGET == *windows* ]]; then suffix=.exe; fi
-          mkdir -p "dist/binaries/$TARGET"
-          cp "target/$TARGET/release/iroh-link-gateway$suffix" "dist/binaries/$TARGET/"
-      - name: Write the Debian copyright file of the packages
-        if: runner.os == 'Linux'
-        run: python packaging/gateway/linux/copyright.py
-      - name: Read the version
-        id: version
-        shell: bash
-        run: python -c "import tomllib; print('version=' + tomllib.load(open('Cargo.toml','rb'))['workspace']['package']['version'])" >> "$GITHUB_OUTPUT"
+      # The gateway's own check in package.toml runs python.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
       # n0-daemon's packaging builds the packages, the installer and the Linux
-      # archive from the binary, then installs, upgrades and removes each package.
+      # archive from the binary, then installs, upgrades and removes each one.
       - name: Build and test the packages
-        uses: n0-computer/n0-daemon/.github/actions/package@fc82db74f37ea735aca947e9c70e8f16d1239751 # Frando/packaging
+        uses: n0-computer/n0-daemon/.github/actions/package@1577432e461072fca143808f564112bf60d82f05 # Frando/packaging
         with:
           config: packaging/gateway/package.toml
-          binaries: dist/binaries
-          version: ${{ steps.version.outputs.version }}
-          out: ${{ runner.temp }}/packages
+          binaries: target
+          out: dist
           smoke: true
-      - name: Collect the packages
-        shell: bash
-        run: find "$RUNNER_TEMP/packages" -type f -exec mv {} dist/ \;
-      - name: Test the Linux archive
-        if: runner.os == 'Linux'
-        run: python packaging/gateway/linux/smoke.py
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: gateway-${{ matrix.target }}
-          path: |
-            dist/*.tar.gz
-            dist/*.deb
-            dist/*.rpm
-            dist/*.pkg.tar.zst
-            dist/*-setup.exe
-            dist/*.pkg
+          path: dist/
           if-no-files-found: error
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: failure()
-        with:
-          name: gateway-installer-logs-${{ matrix.target }}
-          path: installer-test-logs/
   publish:
     if: startsWith(github.ref, 'refs/tags/gateway-v')
     needs: build
@@ -112,34 +74,17 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          sparse-checkout: packaging/gateway/release_notes.py
+          sparse-checkout: |
+            packaging/gateway/package.toml
+            packaging/gateway/release-notes.md
           sparse-checkout-cone-mode: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: gateway-*
           merge-multiple: true
           path: dist
-      # One checksum file keeps the release's file list short.
-      - uses: n0-computer/n0-daemon/.github/actions/checksums@fc82db74f37ea735aca947e9c70e8f16d1239751 # Frando/packaging
+      # It writes SHA256SUMS, and notes since the last gateway-v release.
+      - uses: n0-computer/n0-daemon/.github/actions/release@1577432e461072fca143808f564112bf60d82f05 # Frando/packaging
         with:
+          config: packaging/gateway/package.toml
           directory: dist
-      - name: Publish installers
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          python3 packaging/gateway/release_notes.py "$GH_REPO" "$RELEASE_TAG" dist > notes.md
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            gh release upload "$RELEASE_TAG" dist/* --clobber
-          else
-            # Compare with the previous gateway release, not the newest tag,
-            # which may be an extension release.
-            previous=$(gh release list --limit 100 --json tagName \
-              --jq '[.[].tagName | select(startswith("gateway-v") and . != $ENV.RELEASE_TAG)][0] // empty')
-            start=()
-            if [ -n "$previous" ]; then
-              start=(--notes-start-tag "$previous")
-            fi
-            gh release create "$RELEASE_TAG" dist/* --verify-tag --notes-file notes.md --generate-notes "${start[@]}" --title "$RELEASE_TAG"
-          fi

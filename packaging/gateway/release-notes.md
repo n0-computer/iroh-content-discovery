@@ -1,0 +1,1 @@
+Links to blake3.net and pkarr.net also need the iroh link browser extension: [Chrome Web Store](https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd) for Chrome or Brave, or [load it in Firefox](https://github.com/n0-computer/iroh-content-discovery/tree/main/iroh-link-extension#install-in-firefox) until the Firefox version is listed.
