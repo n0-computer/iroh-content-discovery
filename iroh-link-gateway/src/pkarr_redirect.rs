@@ -355,7 +355,7 @@ pub(crate) fn target(packet: &Packet<'_>, name: &PkarrName) -> Option<String> {
     packet
         .answers
         .iter()
-        .filter_map(|record| name.https_record(record))
+        .filter_map(|record| name.match_https(record))
         .filter_map(|https| authority(https).map(|target| (https.priority, target)))
         .min()
         .map(|(_, target)| target)
@@ -602,7 +602,7 @@ mod tests {
         let mut packet = packet;
         packet
             .answers
-            .retain(|record| chat.https_record(record).is_none());
+            .retain(|record| chat.match_https(record).is_none());
         let label = simple_dns::Label::new_unchecked(chat_record.as_bytes());
         packet.answers.push(ResourceRecord::new(
             simple_dns::Name::new_with_labels(&[label]),

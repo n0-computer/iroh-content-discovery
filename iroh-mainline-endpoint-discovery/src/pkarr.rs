@@ -215,7 +215,7 @@ impl PkarrPublisher {
         };
         packet
             .answers
-            .retain(|answer| !names.iter().any(|name| name.https_record(answer).is_some()));
+            .retain(|answer| !names.iter().any(|name| name.match_https(answer).is_some()));
         packet.answers.extend(answers);
         let entry = Entry {
             key: key.clone(),
@@ -293,7 +293,7 @@ impl PkarrPublisher {
         let before = packet.answers.len();
         packet
             .answers
-            .retain(|answer| name.https_record(answer).is_none());
+            .retain(|answer| name.match_https(answer).is_none());
         if packet.answers.len() == before {
             return Ok(false);
         }

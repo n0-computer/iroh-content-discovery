@@ -52,7 +52,7 @@ impl PkarrName {
     }
 
     /// Returns the HTTPS data of an Internet-class record matching this name.
-    pub fn https_record<'a, 'packet>(
+    pub fn match_https<'a, 'packet>(
         &self,
         record: &'a ResourceRecord<'packet>,
     ) -> Option<&'a SVCB<'packet>> {
