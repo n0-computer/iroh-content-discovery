@@ -251,10 +251,14 @@ is always the last 52 characters. The local subdomains of a key share its
 site, and each has its own origin.
 
 All subdomains of a key share its one signed packet, so one lookup serves them
-all. A packet has at most 1000 bytes, enough for the apex and about nine
+all. A DNS packet has at most 996 bytes within the 1000-byte BEP 44 encoded value,
+enough for the apex and about nine
 subdomains that point at content. A record that does not fit makes
 `set_https` or `set_blake3` fail, and the packet stays as it was. A name
 without a record of its own answers `422`, with no fallback to the apex.
+
+Use `PkarrPublisher::set_https_records` to validate and install several
+HTTPS records in a single update. Duplicate names reject the entire update.
 
 Publish content at a subdomain with `PkarrPublisher::set_blake3`, or with the
 example. It publishes the apex and each `--subdomain <subdomain>=<target>` in

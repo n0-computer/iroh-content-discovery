@@ -50,6 +50,12 @@ test("single labels are forwarded for gateway validation", () => {
   }
   assert.equal(redirect("https://not-z32.blake3.net/"), "http://blake3-not-z32.localhost:45475/");
   assert.equal(redirect("https://not-z32.pkarr.net/"), "http://not.pkarr-z32.localhost:45475/");
+  for (const label of ["a-", "-a", "a-b-", "-"]) {
+    assert.equal(
+      redirect("https://" + label + ".pkarr.net/path?x=1"),
+      "http://pkarr.localhost:45475/path?x=1",
+    );
+  }
 });
 
 test("apex, lookalikes, nested subdomains, and localhost are untouched", () => {
@@ -85,6 +91,6 @@ test("ports are bounded, settings are optional only through defaults", () => {
   }
   // Older versions stored an `enabled` flag; it is ignored and dropped.
   assert.deepEqual(validateSettings({ port: 8080, enabled: false }), { port: 8080 });
-  assert.equal(makeRules({ port: 8080, enabled: false }).length, 3);
+  assert.equal(makeRules({ port: 8080, enabled: false }).length, 4);
   assert.deepEqual(makeRules(DEFAULT_SETTINGS).map(({ id }) => id), RULE_IDS);
 });

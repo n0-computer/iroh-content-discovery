@@ -14,8 +14,8 @@ use axum::{
 };
 use n0_future::StreamExt;
 use simple_dns::{
-    CLASS, Packet,
-    rdata::{RData, SVCB, SVCParam},
+    Packet,
+    rdata::{SVCB, SVCParam},
 };
 
 use percent_encoding::percent_decode_str;
@@ -97,6 +97,7 @@ pub(crate) async fn redirect(
     State(gateway): State<Gateway>,
     OriginalUri(uri): OriginalUri,
     own_origin: Option<Extension<OwnOrigin>>,
+    name: Option<Extension<PkarrName>>,
     method: Method,
     headers: HeaderMap,
 ) -> Result<Response, HttpError> {
@@ -104,19 +105,20 @@ pub(crate) async fn redirect(
     let rest = uri
         .path()
         .strip_prefix("/pkarr/")
-        .expect("routed under /pkarr/");
+        .ok_or_else(|| HttpError::new(StatusCode::NOT_FOUND, "invalid Pkarr route"))?;
     let (encoded, path) = rest
         .split_once('/')
         .map_or((rest, "/".to_owned()), |(key, path)| {
             (key, format!("/{path}"))
         });
-    let name = parse_name(encoded)?;
+    let name = match name {
+        Some(Extension(name)) => name,
+        None => parse_name(encoded)?,
+    };
     let key = *name.key.as_bytes();
     if crate::has_flag(uri.query(), "debug") {
-        let host = own_origin
-            .as_ref()
-            .and_then(|_| headers.get(header::HOST)?.to_str().ok());
-        return Ok(crate::debug_page::pkarr(&gateway, &name, host).await);
+        let origin = own_origin.map(|Extension(origin)| origin);
+        return Ok(crate::debug_page::pkarr(&gateway, &name, origin).await);
     }
     let started = std::time::Instant::now();
     debug!(name = encoded, "resolving Pkarr record");
@@ -166,7 +168,7 @@ pub(crate) async fn redirect(
             Instant::now(),
         );
     }
-    let authority = target(&packet, &name.record_name()).ok_or_else(|| {
+    let authority = target(&packet, &name).ok_or_else(|| {
         debug!(name = encoded, "Pkarr packet has no usable target");
         HttpError::new(
             StatusCode::UNPROCESSABLE_ENTITY,
@@ -348,37 +350,28 @@ fn is_well_formed(item: &MutableItem, key: &[u8; 32]) -> bool {
     is_well_formed
 }
 
-/// Returns the target with the lowest priority of the `HTTPS` records named `name`.
-///
-/// `name` is the key, or `<subdomain>.<key>` for a subdomain, see
-/// [`PkarrName::record_name`].
-pub(crate) fn target(packet: &Packet<'_>, name: &str) -> Option<String> {
+/// Returns the lowest-priority supported HTTPS target for a name.
+pub(crate) fn target(packet: &Packet<'_>, name: &PkarrName) -> Option<String> {
     packet
         .answers
         .iter()
-        .filter(|record| {
-            record.class == CLASS::IN && record.name.to_string().eq_ignore_ascii_case(name)
-        })
-        .filter_map(|record| {
-            let RData::HTTPS(https) = &record.rdata else {
-                return None;
-            };
-            authority(&https.0).map(|target| (https.0.priority, target))
-        })
+        .filter_map(|record| name.https_record(record))
+        .filter_map(|https| authority(https).map(|target| (https.priority, target)))
         .min()
         .map(|(_, target)| target)
 }
 
 fn authority(svcb: &SVCB<'_>) -> Option<String> {
-    let name = svcb.target.to_string();
-    let name = name.trim_end_matches('.');
+    if !svcb.target.is_valid() {
+        return None;
+    }
+    let mut target = svcb.target.to_string().to_ascii_lowercase();
     // Redirects require a conventional hostname. Root targets and bare Pkarr
     // keys require endpoint resolution rather than an HTTP redirect. The
     // publisher applies the same test, or it would accept names we refuse.
-    if !is_hostname(name) {
+    if !is_hostname(&target) {
         return None;
     }
-    let mut target = name.to_owned();
     if svcb.priority != 0 {
         for param in svcb.iter_params() {
             match param {
@@ -397,7 +390,10 @@ fn authority(svcb: &SVCB<'_>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use simple_dns::{ResourceRecord, rdata::HTTPS};
+    use simple_dns::{
+        CLASS, ResourceRecord,
+        rdata::{HTTPS, RData},
+    };
 
     fn signed_packet(ttl: u32) -> (n0_mainline::MutableItem, Vec<u8>) {
         signed_packet_with_sequence(ttl, 1)
@@ -559,7 +555,10 @@ mod tests {
 
     #[test]
     fn dns_targets_and_validation() {
-        use simple_dns::{ResourceRecord, rdata::HTTPS};
+        use simple_dns::{
+            CLASS, ResourceRecord,
+            rdata::{HTTPS, RData},
+        };
 
         let apex = PkarrName {
             key: iroh::SecretKey::from_bytes(&[7; 32]).public(),
@@ -598,12 +597,26 @@ mod tests {
         }
         let bytes = packet.build_bytes_vec_compressed().unwrap();
         let packet = Packet::parse(&bytes).unwrap();
-        assert_eq!(target(&packet, &key).as_deref(), Some("example.com:8443"));
-        assert_eq!(
-            target(&packet, &chat_record).as_deref(),
-            Some("chat.example")
-        );
-        assert!(target(&packet, &z32::encode(&[8; 32])).is_none());
+        assert_eq!(target(&packet, &apex).as_deref(), Some("example.com:8443"));
+        assert_eq!(target(&packet, &chat).as_deref(), Some("chat.example"));
+        let missing = PkarrName {
+            subdomain: Some("missing".parse().unwrap()),
+            ..apex
+        };
+        assert!(target(&packet, &missing).is_none());
+        let mut packet = packet;
+        packet
+            .answers
+            .retain(|record| chat.https_record(record).is_none());
+        let label = simple_dns::Label::new_unchecked(chat_record.as_bytes());
+        packet.answers.push(ResourceRecord::new(
+            simple_dns::Name::new_with_labels(&[label]),
+            CLASS::IN,
+            60,
+            RData::HTTPS(HTTPS(SVCB::new(0, "wrong.example".try_into().unwrap()))),
+        ));
+        let bytes = packet.build_bytes_vec_compressed().unwrap();
+        assert!(target(&Packet::parse(&bytes).unwrap(), &chat).is_none());
         assert_eq!(parse_name(&key).unwrap(), apex);
         assert_eq!(parse_name(&format!("chat-{key}")).unwrap(), chat);
         assert!(parse_name("invalid").is_err());

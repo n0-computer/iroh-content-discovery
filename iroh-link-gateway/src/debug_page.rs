@@ -39,7 +39,7 @@ use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
     Gateway, LISTING_CSS, PkarrName,
-    host::{self, Kind},
+    host::{self, Kind, OwnOrigin},
     html_escape, pkarr_redirect,
 };
 
@@ -117,17 +117,15 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
     html
 }
 
-/// Renders the Pkarr page for `name`, linking to its content target's debug page.
-///
-/// It shows the whole packet of the key, with the records of its subdomains.
-///
-/// `host` is the request's `Host` header when it came on the name's own
-/// origin, used to link to the content's debug page on the same port.
-pub(crate) async fn pkarr(gateway: &Gateway, name: &PkarrName, host: Option<&str>) -> Response {
+/// Renders the signed packet and links to the selected name's content target.
+pub(crate) async fn pkarr(
+    gateway: &Gateway,
+    name: &PkarrName,
+    origin: Option<OwnOrigin>,
+) -> Response {
     let gateway = gateway.clone();
+    let name = *name;
     let key = *name.key.as_bytes();
-    let record = name.record_name();
-    let host = host.map(str::to_owned);
     streamed_page(&format!("Pkarr {name}"), move |mut snapshots| async move {
         let started = Instant::now();
         snapshots
@@ -147,9 +145,8 @@ pub(crate) async fn pkarr(gateway: &Gateway, name: &PkarrName, host: Option<&str
                 snapshots
                     .show({
                         let page = PkarrPage {
-                            key: &key,
-                            record: &record,
-                            host: host.as_deref(),
+                            name,
+                            origin,
                             items: &items,
                         };
                         page.render(None, started.elapsed())
@@ -160,9 +157,8 @@ pub(crate) async fn pkarr(gateway: &Gateway, name: &PkarrName, host: Option<&str
         };
         let note = mainline_note(tokio::time::timeout(MAINLINE_TIMEOUT, lookup).await);
         let page = PkarrPage {
-            key: &key,
-            record: &record,
-            host: host.as_deref(),
+            name,
+            origin,
             items: &items,
         };
         let body = page.render(note.as_deref(), started.elapsed());
@@ -172,11 +168,8 @@ pub(crate) async fn pkarr(gateway: &Gateway, name: &PkarrName, host: Option<&str
 
 /// What the Pkarr page shows: the answers Mainline returned for a key.
 struct PkarrPage<'a> {
-    key: &'a [u8; 32],
-    /// The name of the record the page's name selects.
-    record: &'a str,
-    /// The request's `Host` header when it came on the name's own origin.
-    host: Option<&'a str>,
+    name: PkarrName,
+    origin: Option<OwnOrigin>,
     items: &'a [n0_mainline::MutableItem],
 }
 
@@ -184,11 +177,11 @@ impl PkarrPage<'_> {
     /// Renders the answers so far, with `note` saying why the lookup stopped early.
     fn render(&self, note: Option<&str>, elapsed: Duration) -> String {
         let Self {
-            key,
-            record,
-            host,
+            name,
+            origin,
             items,
         } = *self;
+        let key = name.key.as_bytes();
         let mut body = format!(
             "<p class=\"meta\">{} answers from Mainline in {:.1} s.</p>\n",
             items.len(),
@@ -235,19 +228,17 @@ impl PkarrPage<'_> {
                 }
                 content = Packet::parse(item.value())
                     .ok()
-                    .and_then(|packet| pkarr_redirect::target(&packet, record))
+                    .and_then(|packet| pkarr_redirect::target(&packet, &name))
                     .and_then(|authority| pkarr_redirect::content_hash(&authority));
             }
         }
         if let Some(hash) = content {
             let hash = z32::encode(hash.as_bytes());
-            // A request on the name's own origin links to the content's own
-            // origin on the same port, and a path request stays on this origin.
-            let port = host.and_then(host::port);
-            let link = match host.and_then(|_| host::origin(Kind::Blake3, &hash, port)) {
-                Some(origin) => format!("{origin}/?debug"),
-                None => format!("/blake3/{hash}/?debug"),
-            };
+            let link =
+                match origin.and_then(|origin| host::origin(Kind::Blake3, &hash, origin.port)) {
+                    Some(origin) => format!("{origin}/?debug"),
+                    None => format!("/blake3/{hash}/?debug"),
+                };
             body.push_str(&format!(
                 "<p><a href=\"{}\">Providers of {hash}</a></p>\n",
                 html_escape(&link)

@@ -1,30 +1,4 @@
-//! Publishes the HTTPS records of a Pkarr key, and keeps them alive on Mainline.
-//!
-//! A Pkarr name is an ed25519 public key. Its owner signs a small DNS packet
-//! and stores it in the Mainline DHT, where anyone can look the key up and
-//! check the signature. No registrar or DNS server is involved.
-//!
-//! The packet holds an `HTTPS` record for the key's apex. It says where the
-//! name points, and the gateway reads it when a browser opens
-//! `https://<key>.pkarr.net/`:
-//!
-//! - A target `<hash>.blake3.net` names content by its BLAKE3 hash. The
-//!   gateway fetches that content and serves it under the key's own URL.
-//! - Any other hostname, such as `example.com`, makes the gateway redirect
-//!   the browser to `https://example.com/`.
-//!
-//! With `--subdomain chat=<target>`, the packet also holds a record for the
-//! subdomain `chat` of the key, linked as `https://chat-<key>.pkarr.net/`.
-//! Each subdomain has an origin of its own, and `--subdomain` can repeat.
-//!
-//! Run it next to a gateway, and for a content target next to a provider of
-//! the content, then open one of the printed links:
-//!
-//! ```sh
-//! cargo run -p iroh-link-gateway --example pkarr-publish -- example.com
-//! cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --key-file /tmp/pkarr-test.key
-//! cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --subdomain chat=<hash>.blake3.net
-//! ```
+//! Publishes and refreshes the HTTPS records of a Pkarr key.
 
 use std::{
     fs::{File, OpenOptions},
@@ -75,10 +49,6 @@ fn parse_subdomain(value: &str) -> Result<(Subdomain, String), String> {
 }
 
 /// Returns the signing key stored at `path`, creating the file if it is missing.
-///
-/// Without a path, returns a new random key. The key is the name: whoever
-/// holds the secret can change where the name points, and a new key is a
-/// new URL.
 fn load_key(path: Option<&Path>) -> Result<SigningKey> {
     let Some(path) = path else {
         return Ok(SigningKey::from_bytes(&rand::random()));
@@ -97,8 +67,7 @@ fn load_key(path: Option<&Path>) -> Result<SigningKey> {
         Ok(mut file) => {
             let secret: [u8; 32] = rand::random();
             file.write_all(&secret).anyerr()?;
-            // The key must be on disk before the name is published, or a
-            // crash would lose a name that is already out there.
+            // Persist the key before publishing its public name.
             file.sync_all().anyerr()?;
             Ok(SigningKey::from_bytes(&secret))
         }
@@ -126,9 +95,6 @@ async fn main() -> Result<()> {
     let args = Args::parse();
     let key = load_key(args.key_file.as_deref())?;
 
-    // The names as the gateway parses them from a URL: the key, and for a
-    // subdomain, the subdomain before it in the same DNS label,
-    // `<subdomain>-<key>`.
     let public_key = iroh::PublicKey::from_bytes(key.verifying_key().as_bytes()).anyerr()?;
     let subdomains = args
         .subdomains
@@ -155,19 +121,12 @@ async fn main() -> Result<()> {
         .build()
         .std_context("failed to bind the Mainline socket")?;
 
-    // The publisher holds one signed packet per key, and republishes it every
-    // ten minutes. Mainline nodes drop a packet some hours after its last
-    // refresh, so the names outlive this process only by that time.
     let publisher = PkarrPublisher::new(dht);
 
-    // Each call sets the `HTTPS` record named `<key>`, or `<subdomain>.<key>`
-    // for a subdomain, and keeps the others. The publisher starts empty on each run,
-    // so the packet holds only these records and replaces every record the
-    // key published before. The publisher checks the target and the packet
-    // size here, before anything goes out.
-    for (name, target) in &names {
-        publisher.set_https(&key, name.subdomain.as_ref(), target)?;
-    }
+    publisher.set_https_records(
+        &key,
+        names.iter().map(|(name, target)| (name.subdomain, *target)),
+    )?;
 
     println!("Publishing on the public Mainline DHT...");
     println!("Public key: {}", pkarr_name(public_key.as_bytes()));
@@ -179,20 +138,11 @@ async fn main() -> Result<()> {
     }
 
     let publish = async {
-        // The publisher's own task publishes in the background and only logs
-        // its failures. Publishing once here instead reports a failure, such
-        // as no network, before the links are printed.
+        // Print links only after a successful publication.
         publisher.publish_all().await?;
 
-        // `https://<name>.pkarr.net/` needs the browser extension to reach the
-        // local gateway. The local origin and the path work with the gateway
-        // alone. The debug page shows the packet as Mainline nodes return it.
-        let key = pkarr_name(public_key.as_bytes());
         for (name, _) in &names {
-            let host = match name.subdomain {
-                Some(subdomain) => format!("{subdomain}.pkarr-{key}.localhost"),
-                None => format!("pkarr-{key}.localhost"),
-            };
+            let host = name.local_host();
             println!("Published: https://{name}.{PKARR_DOMAIN}/");
             println!("  Local origin: http://{host}:{GATEWAY_PORT}/");
             println!("  Path: http://localhost:{GATEWAY_PORT}/pkarr/{name}/");
@@ -204,9 +154,6 @@ async fn main() -> Result<()> {
         std::future::pending().await
     };
 
-    // Stopping does not delete the names. Mainline nodes keep the last packet
-    // until they expire it, usually within a few hours, and the links work
-    // until then.
     tokio::select! {
         result = publish => result,
         result = tokio::signal::ctrl_c() => { result.anyerr()?; Ok(()) }

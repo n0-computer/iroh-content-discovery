@@ -2,10 +2,13 @@
 
 use std::{fmt, str::FromStr};
 
+use arrayvec::ArrayString;
 use iroh_base::PublicKey;
 use n0_error::e;
-
-use crate::pkarr_name;
+use simple_dns::{
+    CLASS, ResourceRecord,
+    rdata::{RData, SVCB},
+};
 
 /// Length of a public key in z-base-32.
 const ENCODED_KEY_LEN: usize = 52;
@@ -41,7 +44,50 @@ pub struct PkarrName {
 impl PkarrName {
     /// Returns the name of its `HTTPS` record in the key's packet, `<z32>` or `<subdomain>.<z32>`.
     pub fn record_name(&self) -> String {
-        record_name(self.key.as_bytes(), self.subdomain.as_ref())
+        let key = self.key.to_z32();
+        match self.subdomain {
+            Some(subdomain) => format!("{subdomain}.{key}"),
+            None => key,
+        }
+    }
+
+    /// Returns the hostname serving this name on the local gateway.
+    pub fn local_host(&self) -> String {
+        let key = self.key.to_z32();
+        match self.subdomain {
+            Some(subdomain) => format!("{subdomain}.pkarr-{key}.localhost"),
+            None => format!("pkarr-{key}.localhost"),
+        }
+    }
+
+    /// Returns the HTTPS data of an Internet-class record matching this name.
+    pub fn https_record<'a, 'packet>(
+        &self,
+        record: &'a ResourceRecord<'packet>,
+    ) -> Option<&'a SVCB<'packet>> {
+        let RData::HTTPS(https) = &record.rdata else {
+            return None;
+        };
+        if record.class != CLASS::IN {
+            return None;
+        }
+        let key = self.key.to_z32();
+        let labels = self
+            .subdomain
+            .iter()
+            .map(Subdomain::as_str)
+            .chain([key.as_str()]);
+        let mut wire_labels = record.name.iter();
+        for label in labels {
+            if !wire_labels
+                .next()?
+                .as_ref()
+                .eq_ignore_ascii_case(label.as_bytes())
+            {
+                return None;
+            }
+        }
+        wire_labels.next().is_none().then_some(&https.0)
     }
 }
 
@@ -50,7 +96,7 @@ impl fmt::Display for PkarrName {
         if let Some(subdomain) = self.subdomain {
             write!(f, "{subdomain}-")?;
         }
-        f.write_str(&pkarr_name(self.key.as_bytes()))
+        f.write_str(&self.key.to_z32())
     }
 }
 
@@ -73,17 +119,12 @@ impl FromStr for PkarrName {
                 .map(Some)
                 .ok_or(e!(InvalidPkarrName))?,
         };
-        let bytes = z32::decode(key.as_bytes())
-            .ok()
-            .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-            .filter(|bytes| pkarr_name(bytes) == key)
-            .ok_or(e!(InvalidPkarrName))?;
-        let key = PublicKey::from_bytes(&bytes).map_err(|_| e!(InvalidPkarrName))?;
+        let key = PublicKey::from_z32(key).map_err(|_| e!(InvalidPkarrName))?;
         Ok(Self { key, subdomain })
     }
 }
 
-/// Rejection of a string that is not a [`PkarrName`].
+/// An invalid Pkarr name.
 #[n0_error::stack_error(derive, add_meta)]
 #[error("expected a Pkarr key in canonical z-base-32, or <subdomain>-<key>")]
 pub struct InvalidPkarrName {}
@@ -93,8 +134,7 @@ pub struct InvalidPkarrName {}
 /// It has 1 to [`MAX_SUBDOMAIN_LEN`] lowercase letters and digits, in groups
 /// joined by single hyphens, such as `chat` or `my-blog`. Its link puts it
 /// before the key in one DNS label, `https://<subdomain>-<key>.pkarr.net/`.
-/// In the key's signed packet, its `HTTPS` record is named
-/// `<subdomain>.<key>`.
+/// The signed packet uses the record owner `<subdomain>.<key>`.
 ///
 /// # Examples
 ///
@@ -109,17 +149,13 @@ pub struct InvalidPkarrName {}
 /// ```
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Subdomain {
-    len: u8,
-    bytes: [u8; MAX_SUBDOMAIN_LEN],
+    label: ArrayString<MAX_SUBDOMAIN_LEN>,
 }
 
 impl Subdomain {
     /// Returns the label as a string.
     pub fn as_str(&self) -> &str {
-        self.bytes
-            .get(..usize::from(self.len))
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .unwrap_or_default()
+        self.label.as_str()
     }
 }
 
@@ -135,15 +171,11 @@ impl FromStr for Subdomain {
                         .bytes()
                         .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
             });
-        let len = u8::try_from(value.len())
-            .ok()
-            .filter(|_| is_valid)
-            .ok_or(e!(InvalidSubdomain))?;
-        let mut bytes = [0; MAX_SUBDOMAIN_LEN];
-        for (slot, byte) in bytes.iter_mut().zip(value.bytes()) {
-            *slot = byte;
+        if !is_valid {
+            return Err(e!(InvalidSubdomain));
         }
-        Ok(Self { len, bytes })
+        let label = ArrayString::from(value).map_err(|_| e!(InvalidSubdomain))?;
+        Ok(Self { label })
     }
 }
 
@@ -159,22 +191,13 @@ impl fmt::Debug for Subdomain {
     }
 }
 
-/// Rejection of a string that is not a [`Subdomain`].
+/// An invalid Pkarr subdomain.
 #[n0_error::stack_error(derive, add_meta)]
 #[error(
     "a subdomain is 1 to {} lowercase letters and digits, in groups joined by single hyphens",
     MAX_SUBDOMAIN_LEN
 )]
 pub struct InvalidSubdomain {}
-
-/// Returns the name of the record of `subdomain` in the packet of `public_key`, or of its apex.
-pub(crate) fn record_name(public_key: &[u8; 32], subdomain: Option<&Subdomain>) -> String {
-    let zone = pkarr_name(public_key);
-    match subdomain {
-        Some(subdomain) => format!("{subdomain}.{zone}"),
-        None => zone,
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -204,7 +227,7 @@ mod tests {
     #[test]
     fn pkarr_names_are_a_key_after_an_optional_subdomain() {
         let key = iroh_base::SecretKey::from_bytes(&[3; 32]).public();
-        let encoded = pkarr_name(key.as_bytes());
+        let encoded = key.to_z32();
         let apex: PkarrName = encoded.parse().unwrap();
         assert_eq!(
             apex,
