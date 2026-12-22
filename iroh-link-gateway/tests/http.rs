@@ -671,18 +671,34 @@ async fn run() {
             .header("sec-fetch-mode", "navigate")
             .header("sec-fetch-dest", "document")
     };
+    let notes = format!(
+        "http://blake3-{collection_hash}.localhost:{}/notes/?sizes",
+        listen_addr.port()
+    );
     let res = page_load(format!("{collection_url}/notes/?sizes"))
         .send()
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
-    assert_eq!(
-        res.headers()["location"],
-        format!(
-            "http://blake3-{collection_hash}.localhost:{}/notes/?sizes",
-            listen_addr.port()
-        )
-    );
+    assert_eq!(res.headers()["location"], notes);
+    let res = no_redirect
+        .head(format!("{collection_url}/notes/?sizes"))
+        .header("sec-fetch-mode", "navigate")
+        .header("sec-fetch-dest", "document")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(res.headers()["location"], notes);
+    for host in ["[::1]", "localhost.", "LOCALHOST"] {
+        let res = page_load(format!("{collection_url}/notes/?sizes"))
+            .header("host", format!("{host}:{}", listen_addr.port()))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT, "{host}");
+        assert_eq!(res.headers()["location"], notes, "{host}");
+    }
     let first = collection_hash.as_bytes()[0];
     let encoded = format!("%{first:02X}{}", &collection_hash[1..]);
     let res = page_load(format!("{base}/blake3/{encoded}/notes/?sizes"))
@@ -690,6 +706,7 @@ async fn run() {
         .await
         .unwrap();
     assert_eq!(res.status(), StatusCode::TEMPORARY_REDIRECT);
+    assert_eq!(res.headers()["location"], notes);
     let res = page_load(format!("{collection_url}/notes/?sizes"))
         .header("host", format!("127.0.0.2:{}", listen_addr.port()))
         .send()
@@ -822,6 +839,13 @@ async fn run() {
         res.headers()["location"],
         format!("{}/a?b", origin(&video_hash))
     );
+    let res = client
+        .post(format!("http://{dotted}:{}/a?b", listen_addr.port()))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(res.headers()["allow"], "GET, HEAD");
     // Other hosts are not rewritten.
     let res = client
         .get(format!("http://other.localhost:{}/", listen_addr.port()))
