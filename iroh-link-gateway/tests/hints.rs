@@ -97,7 +97,7 @@ async fn run() {
 
     let hash = z32::encode(website.hash().as_bytes());
     let id = z32::encode(provider.id().as_bytes());
-    let host = format!("{hash}.blake3.localhost");
+    let host = format!("blake3-{hash}.localhost");
     let client = client_builder()
         .no_proxy()
         .timeout(Duration::from_secs(15))

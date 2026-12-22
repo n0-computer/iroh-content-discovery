@@ -6,15 +6,15 @@ server:
 
 ```text
 https://<z32>.blake3.net/path/to/file
-    -> http://<z32>.blake3.localhost:45475/path/to/file
+    -> http://blake3-<z32>.localhost:45475/path/to/file
 https://<public-key>.pkarr.net/path/to/file?x=1
-    -> http://<public-key>.pkarr.localhost:45475/path/to/file?x=1
+    -> http://pkarr-<public-key>.localhost:45475/path/to/file?x=1
 ```
 
 The hash is a 52-character lowercase z-base-32 encoded BLAKE3 digest, and the
 public key has the same shape. Browsers resolve `*.localhost` to the loopback
-address, so each hash and each key keeps its own origin, and root-relative
-links inside a collection resolve within it. A collection root shows an index
+address. Each hash and each key is its own site, and root-relative links
+inside a collection resolve within it. A collection root shows an index
 at the bare URL. Query strings and paths are retained. The apexes
 `https://blake3.net/` and `https://pkarr.net/` stay untouched so they can
 host instructions or an extension download page. Other hosts, nested
@@ -101,15 +101,15 @@ Artifacts are written to `iroh-link-extension/dist/`:
 
 The extension release workflow publishes these packages and checksums on
 `extension-v*` tags, independently of the gateway's `gateway-v*` releases.
-The tag must match `manifest.json`: version `0.2.1` uses `extension-v0.2.1`.
+The tag must match `manifest.json`: version `0.3.0` uses `extension-v0.3.0`.
 After bumping the extension version and merging the changes, publish with:
 
 ```sh
-git tag extension-v0.2.1
-git push origin extension-v0.2.1
+git tag extension-v0.3.0
+git push origin extension-v0.3.0
 ```
 
-Use the version being released in place of `0.2.1`. Pull requests and manual
+Use the version being released in place of `0.3.0`. Pull requests and manual
 workflow runs build a `browser-extensions` artifact without publishing a release.
 Extension releases do not replace the gateway release at `/releases/latest`.
 

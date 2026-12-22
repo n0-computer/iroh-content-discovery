@@ -1,10 +1,11 @@
 export const DEFAULT_SETTINGS = { port: 45475 };
 
-// One entry per link domain: the public name, and the localhost suffix the
-// gateway serves it under. Rule ids follow this order.
+// One entry per link domain: the public name, and the label prefix the
+// gateway serves it under, as `<prefix>-<label>.localhost`. Rule ids follow
+// this order.
 export const DOMAINS = [
-  { name: "blake3.net", origin: "blake3.localhost" },
-  { name: "pkarr.net", origin: "pkarr.localhost" },
+  { name: "blake3.net", prefix: "blake3" },
+  { name: "pkarr.net", prefix: "pkarr" },
 ];
 
 // Rule 3 is retired, but stays listed so upgrades remove it.
@@ -31,12 +32,12 @@ export function makeRules(settings) {
     "main_frame", "sub_frame", "stylesheet", "script", "image", "font",
     "object", "xmlhttprequest", "ping", "csp_report", "media", "other",
   ];
-  return DOMAINS.map(({ name, origin }, index) => ({
+  return DOMAINS.map(({ name, prefix }, index) => ({
     id: index + 1,
     priority: 1,
     action: {
       type: "redirect",
-      redirect: { regexSubstitution: `http://\\1.${origin}:${port}/\\2` },
+      redirect: { regexSubstitution: `http://${prefix}-\\1.localhost:${port}/\\2` },
     },
     condition: {
       // Keep the regex small enough for Chromium's compiled-rule limit.
