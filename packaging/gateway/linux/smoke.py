@@ -37,12 +37,14 @@ def portable(app, work):
     state = work / 'state'
     state.mkdir()
     gateway = app / 'iroh-link-gateway'
+    # Commands here leave stderr to the log, so a failure shows its reason.
     # The binary must run on any distribution, so nothing may be linked dynamically.
-    linkage = subprocess.run(['file', str(gateway)], capture_output=True, text=True, check=True).stdout
+    linkage = subprocess.run(['file', str(gateway)], stdout=subprocess.PIPE, text=True, check=True).stdout
     assert 'dynamically linked' not in linkage and 'interpreter' not in linkage, linkage
     for name in ['README.md', 'LICENSE-APACHE', 'LICENSE-MIT']:
         assert (app / name).is_file(), name
-    unit = subprocess.run([str(gateway), 'daemon', 'definition', '--system'], capture_output=True, text=True,
+    # A system unit needs a binary place only root can change, which a CI runner may lack.
+    unit = subprocess.run([str(gateway), 'daemon', 'definition', '--user'], stdout=subprocess.PIPE, text=True,
                           check=True).stdout
     assert 'ExecStart=' in unit, unit
     # Run the gateway as its service does. Avoid public discovery dependencies in the test.
