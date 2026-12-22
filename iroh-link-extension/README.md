@@ -9,6 +9,8 @@ https://<z32>.blake3.net/path/to/file
     -> http://blake3-<z32>.localhost:45475/path/to/file
 https://<public-key>.pkarr.net/path/to/file?x=1
     -> http://pkarr-<public-key>.localhost:45475/path/to/file?x=1
+https://<subdomain>-<public-key>.pkarr.net/
+    -> http://<subdomain>.pkarr-<public-key>.localhost:45475/
 ```
 
 The hash is a 52-character lowercase z-base-32 encoded BLAKE3 digest, and the
@@ -23,11 +25,13 @@ The extension forwards every single-label subdomain, including malformed hashes
 and keys. The gateway validates the label's length, alphabet, and canonical
 encoding, returning 400 for invalid hashes.
 
-Pkarr links use a z-base-32 public key in the subdomain. The gateway verifies
-the signed DNS packet and redirects to its HTTPS target, preserving the path
-and query. Ordinary HTTPS destinations open normally; a destination under
-`<hash>.blake3.net` is routed through the content gateway by the existing rules.
-The gateway validates public keys. Both domains use the same port.
+Pkarr links use a z-base-32 public key as the label. A label
+`<subdomain>-<key>` names a subdomain of the key, split at the last `-`. The
+gateway verifies the signed DNS packet and redirects to its HTTPS target,
+preserving the path and query. Ordinary HTTPS destinations open normally; a
+destination under `<hash>.blake3.net` is routed through the content gateway by
+the existing rules. The gateway validates public keys. Both domains use the
+same port.
 
 ## Install in Chrome or Brave
 

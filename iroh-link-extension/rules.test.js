@@ -41,12 +41,20 @@ test("hash subdomains rewrite to a local per-hash origin", () => {
 
 test("single labels are forwarded for gateway validation", () => {
   for (const domain of ["blake3", "pkarr"]) {
-    for (const label of ["www", "docs", "not-z32", "invalid_label", "y".repeat(51), "y".repeat(53)]) {
+    for (const label of ["www", "docs", "invalid_label", "y".repeat(51), "y".repeat(53)]) {
       assert.equal(
         redirect(`https://${label}.${domain}.net/path?x=1`),
         `http://${domain}-${label}.localhost:45475/path?x=1`,
       );
     }
+  }
+  assert.equal(redirect("https://not-z32.blake3.net/"), "http://blake3-not-z32.localhost:45475/");
+  assert.equal(redirect("https://not-z32.pkarr.net/"), "http://not.pkarr-z32.localhost:45475/");
+  for (const label of ["a-", "-a", "a-b-", "-"]) {
+    assert.equal(
+      redirect("https://" + label + ".pkarr.net/path?x=1"),
+      "http://pkarr.localhost:45475/path?x=1",
+    );
   }
 });
 
@@ -73,6 +81,8 @@ test("public-key subdomains rewrite to a local per-key origin", () => {
   assert.equal(redirect(`http://${key}.pkarr.net:80/`, 12345), `http://pkarr-${key}.localhost:12345/`);
   assert.equal(redirect(`https://${key}.pkarr.net/?q=%2F#section`), `http://pkarr-${key}.localhost:45475/?q=%2F#section`);
   assert.equal(redirect(`https://${key}.pkarr.net/a%2Fb/file%20name?x=1#part`), `http://pkarr-${key}.localhost:45475/a%2Fb/file%20name?x=1#part`);
+  assert.equal(redirect(`https://chat-${key}.pkarr.net/main.js`), `http://chat.pkarr-${key}.localhost:45475/main.js`);
+  assert.equal(redirect(`https://my-blog-${key}.pkarr.net/?x=1`), `http://my-blog.pkarr-${key}.localhost:45475/?x=1`);
 });
 
 test("ports are bounded, settings are optional only through defaults", () => {
@@ -81,8 +91,6 @@ test("ports are bounded, settings are optional only through defaults", () => {
   }
   // Older versions stored an `enabled` flag; it is ignored and dropped.
   assert.deepEqual(validateSettings({ port: 8080, enabled: false }), { port: 8080 });
-  assert.equal(makeRules({ port: 8080, enabled: false }).length, 2);
-  // Rule 3 is retired, but stays in RULE_IDS so upgrades remove it.
-  assert.deepEqual(makeRules(DEFAULT_SETTINGS).map(({ id }) => id), [1, 2]);
-  assert.deepEqual(RULE_IDS, [1, 2, 3]);
+  assert.equal(makeRules({ port: 8080, enabled: false }).length, 4);
+  assert.deepEqual(makeRules(DEFAULT_SETTINGS).map(({ id }) => id), RULE_IDS);
 });

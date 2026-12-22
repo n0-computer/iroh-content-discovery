@@ -1,11 +1,12 @@
 //! Publishes signed Pkarr names and keeps them alive on Mainline.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use iroh_base::PublicKey;
 use n0_error::{Result, StdResultExt};
 use n0_future::task::{self, AbortOnDropHandle};
 use n0_mainline::{Dht, MutableItem, SigningKey};
@@ -15,7 +16,7 @@ use simple_dns::{
 };
 use tokio::sync::{Notify, watch};
 
-use crate::RETRY;
+use crate::{PkarrName, RETRY, Subdomain};
 use tracing::{debug, warn};
 
 /// How often each packet is republished.
@@ -32,6 +33,9 @@ pub const PKARR_DOMAIN: &str = "pkarr.net";
 
 /// Time to live of published records, in seconds.
 const TTL: u32 = 300;
+
+// BEP44 counts the bencoded value, including the byte string length prefix.
+const MAX_DNS_PACKET_LEN: usize = 996;
 
 /// Returns the name a public key is published under, in z-base-32.
 pub fn pkarr_name(public_key: &[u8; 32]) -> String {
@@ -76,9 +80,10 @@ pub fn decode_signed_packet(bytes: &[u8]) -> Option<MutableItem> {
 
 /// Publishes signed Pkarr packets and republishes them until dropped.
 ///
-/// One packet is held per key, so a publisher can serve several names at once.
-/// Setting a key's contents replaces its packet and publishes it immediately;
-/// every packet is republished every [`PKARR_REFRESH`].
+/// Holds a single packet per key.
+/// [`Self::set_raw`] replaces a key's packet, and [`Self::set_https`] replaces
+/// the record of one name in it. A change is published immediately, and every
+/// packet is republished every [`PKARR_REFRESH`].
 ///
 /// Publishing runs in a background task owned by this handle. Dropping the
 /// handle stops it, and the names expire from the DHT soon after.
@@ -91,7 +96,7 @@ pub fn decode_signed_packet(bytes: &[u8]) -> Option<MutableItem> {
 /// # fn main() -> n0_error::Result<()> {
 /// let publisher = PkarrPublisher::new(Dht::client()?);
 /// let key = SigningKey::from_bytes(&[7; 32]);
-/// publisher.set_https(&key, "", "example.com")?;
+/// publisher.set_https(&key, None, "example.com")?;
 /// # Ok(())
 /// # }
 /// ```
@@ -145,44 +150,99 @@ impl PkarrPublisher {
 
     /// Publishes an `HTTPS` record under `key`, pointing at `target`.
     ///
-    /// `name` is the label inside the key's zone; an empty label is the apex,
-    /// which is what resolvers look up for the bare name. `target` is a
-    /// hostname without a scheme, port or path.
+    /// The record belongs to `subdomain`, or with `None`, to the key's apex.
+    /// Resolvers look up the apex for the bare key. `target` is a hostname
+    /// without a scheme, port or path. The records of other names of the key
+    /// stay. One packet holds the apex and about nine subdomains that point at
+    /// content.
     ///
     /// # Errors
     ///
     /// Fails if `target` is not a hostname or the packet exceeds the BEP44
-    /// size limit.
-    pub fn set_https(&self, key: &SigningKey, name: &str, target: &str) -> Result<()> {
-        n0_error::ensure_any!(
-            is_hostname(target),
-            "target must be a hostname, without a scheme, port, or path"
-        );
-        let zone = pkarr_name(&key.verifying_key().to_bytes());
-        let record = match name {
-            "" | "@" => zone,
-            label => format!("{label}.{zone}"),
-        };
-        let mut packet = Packet::new_reply(0);
-        packet.answers.push(ResourceRecord::new(
-            Name::new(&record).anyerr()?,
-            CLASS::IN,
-            TTL,
-            RData::HTTPS(HTTPS(SVCB::new(0, Name::new(target).anyerr()?))),
-        ));
-        self.set_raw(key, &packet)
+    /// size limit. Nothing changes then.
+    pub fn set_https(
+        &self,
+        key: &SigningKey,
+        subdomain: Option<Subdomain>,
+        target: &str,
+    ) -> Result<()> {
+        self.set_https_records(key, [(subdomain, target)])
     }
 
-    /// Publishes `hash` under `key`, as an apex `HTTPS` record on [`BLAKE3_DOMAIN`].
+    /// Updates the HTTPS records of a key together.
     ///
-    /// The key then names content that a gateway serves directly, and the
-    /// name survives the content changing.
+    /// Preserves the other records and schedules a single publication.
+    ///
+    /// # Errors
+    ///
+    /// Leaves the packet unchanged if an update fails validation or the packet
+    /// exceeds the size limit.
+    pub fn set_https_records<'a>(
+        &self,
+        key: &SigningKey,
+        records: impl IntoIterator<Item = (Option<Subdomain>, &'a str)>,
+    ) -> Result<()> {
+        let key_id = PublicKey::from_bytes(key.verifying_key().as_bytes()).anyerr()?;
+        let mut names = HashSet::new();
+        let mut answers = Vec::new();
+        for (subdomain, target) in records {
+            n0_error::ensure_any!(
+                is_hostname(target),
+                "target must be a hostname, without a scheme, port, or path"
+            );
+            let name = PkarrName {
+                key: key_id,
+                subdomain,
+            };
+            n0_error::ensure_any!(names.insert(name), "duplicate Pkarr name: {name}");
+            let owner = Name::new(&name.record_name()).anyerr()?.into_owned();
+            let target = Name::new(target).anyerr()?;
+            answers.push(ResourceRecord::new(
+                owner,
+                CLASS::IN,
+                TTL,
+                RData::HTTPS(HTTPS(SVCB::new(0, target))),
+            ));
+        }
+        if answers.is_empty() {
+            return Ok(());
+        }
+        let public_key = *key_id.as_bytes();
+        let mut packets = self.state.packets.lock().expect("poisoned");
+        let mut packet = match packets.get(&public_key) {
+            Some(entry) => Packet::parse(&entry.packet).anyerr()?,
+            None => Packet::new_reply(0),
+        };
+        packet
+            .answers
+            .retain(|answer| !names.iter().any(|name| name.match_https(answer).is_some()));
+        packet.answers.extend(answers);
+        let entry = Entry {
+            key: key.clone(),
+            packet: encode(&packet)?,
+        };
+        packets.insert(public_key, entry);
+        drop(packets);
+        self.state.edited();
+        Ok(())
+    }
+
+    /// Publishes `hash` under `key`, as an `HTTPS` record on [`BLAKE3_DOMAIN`].
+    ///
+    /// The record belongs to `subdomain`, or with `None`, to the key's apex.
+    /// The key or its subdomain then names content that a gateway serves
+    /// directly, and the name survives the content changing.
     ///
     /// # Errors
     ///
     /// Fails like [`Self::set_https`].
-    pub fn set_blake3(&self, key: &SigningKey, hash: &[u8; 32]) -> Result<()> {
-        self.set_https(key, "", &format!("{}.{BLAKE3_DOMAIN}", z32::encode(hash)))
+    pub fn set_blake3(
+        &self,
+        key: &SigningKey,
+        subdomain: Option<Subdomain>,
+        hash: &[u8; 32],
+    ) -> Result<()> {
+        self.set_https(key, subdomain, &blake3_target(hash))
     }
 
     /// Publishes `packet` under `key`, replacing anything set for it.
@@ -194,14 +254,9 @@ impl PkarrPublisher {
     ///
     /// Fails if the packet cannot be encoded or exceeds the BEP44 size limit.
     pub fn set_raw(&self, key: &SigningKey, packet: &Packet<'_>) -> Result<()> {
-        let bytes = packet.build_bytes_vec_compressed().anyerr()?;
-        n0_error::ensure_any!(
-            bytes.len() <= 1000,
-            "DNS packet exceeds the BEP44 size limit"
-        );
         let entry = Entry {
             key: key.clone(),
-            packet: bytes,
+            packet: encode(packet)?,
         };
         self.state
             .packets
@@ -210,6 +265,42 @@ impl PkarrPublisher {
             .insert(key.verifying_key().to_bytes(), entry);
         self.state.edited();
         Ok(())
+    }
+
+    /// Removes the `HTTPS` record of `subdomain` of `public_key`, or with `None`, of its apex.
+    ///
+    /// The key's packet goes on without the record, so resolvers see it
+    /// gone at the next round. The other names of the key stay. Returns
+    /// whether the packet had the record.
+    ///
+    /// # Errors
+    ///
+    /// Fails if the stored packet cannot be read or encoded. Nothing changes then.
+    pub fn remove_https(
+        &self,
+        public_key: &[u8; 32],
+        subdomain: Option<Subdomain>,
+    ) -> Result<bool> {
+        let Ok(key) = PublicKey::from_bytes(public_key) else {
+            return Ok(false);
+        };
+        let name = PkarrName { key, subdomain };
+        let mut packets = self.state.packets.lock().expect("poisoned");
+        let Some(entry) = packets.get_mut(public_key) else {
+            return Ok(false);
+        };
+        let mut packet = Packet::parse(&entry.packet).anyerr()?;
+        let before = packet.answers.len();
+        packet
+            .answers
+            .retain(|answer| name.match_https(answer).is_none());
+        if packet.answers.len() == before {
+            return Ok(false);
+        }
+        entry.packet = encode(&packet)?;
+        drop(packets);
+        self.state.edited();
+        Ok(true)
     }
 
     /// Stops publishing the name of `public_key`.
@@ -323,6 +414,20 @@ impl State {
     }
 }
 
+fn blake3_target(hash: &[u8; 32]) -> String {
+    format!("{}.{BLAKE3_DOMAIN}", z32::encode(hash))
+}
+
+/// Encodes `packet`, and fails if it exceeds the BEP44 size limit.
+fn encode(packet: &Packet<'_>) -> Result<Vec<u8>> {
+    let bytes = packet.build_bytes_vec_compressed().anyerr()?;
+    n0_error::ensure_any!(
+        bytes.len() <= MAX_DNS_PACKET_LEN,
+        "DNS packet exceeds the BEP44 size limit"
+    );
+    Ok(bytes)
+}
+
 /// Returns whether `value` is a plain DNS hostname.
 ///
 /// Publisher and gateway must agree on this, or a name a publisher accepts is
@@ -376,11 +481,211 @@ mod tests {
         let publisher = publisher();
         let key = SigningKey::from_bytes(&[17; 32]);
         for target in ["https://example.com", "example.com/path", "localhost", "."] {
-            assert!(publisher.set_https(&key, "", target).is_err(), "{target}");
+            assert!(publisher.set_https(&key, None, target).is_err(), "{target}");
         }
-        assert!(publisher.set_https(&key, "", "example.com").is_ok());
-        assert!(publisher.set_https(&key, "www", "sub.example.com.").is_ok());
-        assert!(publisher.set_blake3(&key, &[3; 32]).is_ok());
+        let www: Subdomain = "www".parse().unwrap();
+        assert!(publisher.set_https(&key, None, "example.com").is_ok());
+        assert!(
+            publisher
+                .set_https(&key, Some(www), "sub.example.com.")
+                .is_ok()
+        );
+        assert!(publisher.set_blake3(&key, None, &[3; 32]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn set_https_keeps_the_other_records_of_a_raw_packet() {
+        use simple_dns::rdata::TXT;
+
+        let publisher = publisher();
+        let key = SigningKey::from_bytes(&[32; 32]);
+        let public = key.verifying_key().to_bytes();
+        let zone = pkarr_name(&public);
+        let upper = zone.to_uppercase();
+        let mut packet = Packet::new_reply(0);
+        packet.answers.push(ResourceRecord::new(
+            Name::new(&zone).unwrap(),
+            CLASS::IN,
+            TTL,
+            RData::TXT(TXT::new().with_string("note").unwrap()),
+        ));
+        packet.answers.push(ResourceRecord::new(
+            Name::new(&upper).unwrap(),
+            CLASS::IN,
+            TTL,
+            RData::HTTPS(HTTPS(SVCB::new(0, Name::new("old.example").unwrap()))),
+        ));
+        publisher.set_raw(&key, &packet).unwrap();
+        publisher.set_blake3(&key, None, &[1; 32]).unwrap();
+
+        let packets = publisher.state.packets.lock().unwrap();
+        let packet = Packet::parse(&packets[&public].packet).unwrap();
+        let kinds: Vec<_> = packet
+            .answers
+            .iter()
+            .map(|answer| match &answer.rdata {
+                RData::TXT(_) => "TXT".to_owned(),
+                RData::HTTPS(https) => https.0.target.to_string(),
+                _ => "other".to_owned(),
+            })
+            .collect();
+        assert_eq!(kinds, ["TXT".to_owned(), blake3_target(&[1; 32])]);
+    }
+
+    #[tokio::test]
+    async fn https_updates_preserve_other_classes_and_literal_labels() {
+        let publisher = publisher();
+        let key = SigningKey::from_bytes(&[32; 32]);
+        let public = key.verifying_key().to_bytes();
+        let chat = "chat".parse::<Subdomain>().unwrap();
+        let owner = format!("chat.{}", pkarr_name(&public));
+        let class_ch = ResourceRecord::new(
+            Name::new(&owner).unwrap(),
+            CLASS::CH,
+            TTL,
+            RData::HTTPS(HTTPS(SVCB::new(0, Name::new("other.example").unwrap()))),
+        );
+        let label = simple_dns::Label::new_unchecked(owner.as_bytes());
+        let literal_dot = ResourceRecord::new(
+            Name::new_with_labels(&[label]),
+            CLASS::IN,
+            TTL,
+            class_ch.rdata.clone(),
+        );
+        let mut packet = Packet::new_reply(0);
+        packet.answers.extend([class_ch, literal_dot]);
+        publisher.set_raw(&key, &packet).unwrap();
+        let snapshot = || {
+            publisher.state.packets.lock().unwrap()[&public]
+                .packet
+                .clone()
+        };
+
+        assert!(!publisher.remove_https(&public, Some(chat)).unwrap());
+        publisher
+            .set_https(&key, Some(chat), "chat.example")
+            .unwrap();
+        let with_chat = snapshot();
+        assert_eq!(Packet::parse(&with_chat).unwrap().answers.len(), 3);
+        assert!(publisher.remove_https(&public, Some(chat)).unwrap());
+        let without_chat = snapshot();
+        assert_eq!(
+            Packet::parse(&without_chat).unwrap().answers,
+            packet.answers
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_https_batch_preserves_the_packet() {
+        let publisher = publisher();
+        let key = SigningKey::from_bytes(&[33; 32]);
+        let public = key.verifying_key().to_bytes();
+        let chat = "chat".parse::<Subdomain>().unwrap();
+        let snapshot = || {
+            publisher.state.packets.lock().unwrap()[&public]
+                .packet
+                .clone()
+        };
+        publisher
+            .set_https_records(&key, [(None, "apex.example"), (Some(chat), "chat.example")])
+            .unwrap();
+        let original = snapshot();
+        assert_eq!(Packet::parse(&original).unwrap().answers.len(), 2);
+
+        for records in [
+            [(None, "new.example"), (Some(chat), "invalid target")],
+            [
+                (Some(chat), "first.example"),
+                (Some(chat), "second.example"),
+            ],
+        ] {
+            assert!(publisher.set_https_records(&key, records).is_err());
+            assert_eq!(snapshot(), original);
+        }
+        let targets = (0..40).map(|i| {
+            (
+                Some(format!("site{i}").parse().unwrap()),
+                "oversize.example",
+            )
+        });
+        assert!(publisher.set_https_records(&key, targets).is_err());
+        assert_eq!(snapshot(), original);
+    }
+
+    #[test]
+    fn packet_size_limit_counts_the_bencoded_length_prefix() {
+        for size in [996, 997] {
+            let bytes = vec![0; size - 23];
+            let mut packet = Packet::new_reply(0);
+            packet.answers.push(ResourceRecord::new(
+                Name::new(".").unwrap(),
+                CLASS::IN,
+                TTL,
+                RData::NULL(65400, simple_dns::rdata::NULL::new(&bytes).unwrap()),
+            ));
+            assert_eq!(packet.build_bytes_vec_compressed().unwrap().len(), size);
+            assert_eq!(encode(&packet).is_ok(), size == 996);
+        }
+    }
+
+    #[tokio::test]
+    async fn subdomains_keep_the_other_names_of_a_key() {
+        let publisher = publisher();
+        let key = SigningKey::from_bytes(&[31; 32]);
+        let public = key.verifying_key().to_bytes();
+        let zone = pkarr_name(&public);
+        let records = || {
+            let packets = publisher.state.packets.lock().unwrap();
+            let packet = Packet::parse(&packets[&public].packet).unwrap();
+            let mut records: Vec<(String, String)> = packet
+                .answers
+                .iter()
+                .map(|record| {
+                    let RData::HTTPS(https) = &record.rdata else {
+                        panic!("expected an HTTPS record")
+                    };
+                    (record.name.to_string(), https.0.target.to_string())
+                })
+                .collect();
+            records.sort();
+            records
+        };
+        let chat: Subdomain = "chat".parse().unwrap();
+        publisher.set_blake3(&key, None, &[1; 32]).unwrap();
+        publisher.set_blake3(&key, Some(chat), &[2; 32]).unwrap();
+        publisher.set_blake3(&key, Some(chat), &[3; 32]).unwrap();
+        let mut expected = vec![
+            (zone.clone(), blake3_target(&[1; 32])),
+            (format!("chat.{zone}"), blake3_target(&[3; 32])),
+        ];
+        expected.sort();
+        assert_eq!(records(), expected);
+
+        assert!(publisher.remove_https(&public, Some(chat)).unwrap());
+        assert!(!publisher.remove_https(&public, Some(chat)).unwrap());
+        assert_eq!(records(), [(zone.clone(), blake3_target(&[1; 32]))]);
+        publisher.set_blake3(&key, Some(chat), &[3; 32]).unwrap();
+        assert_eq!(records(), expected);
+
+        // The packet holds the apex and about nine subdomains. The subdomain
+        // over the size limit fails and leaves the packet as it was.
+        let subdomain = |index: u8| format!("sub{index}").parse::<Subdomain>().unwrap();
+        let mut added = 0;
+        while publisher
+            .set_blake3(&key, Some(subdomain(added)), &[added + 10; 32])
+            .is_ok()
+        {
+            added += 1;
+        }
+        let subdomains = usize::from(added) + 1;
+        assert!((8..=10).contains(&subdomains), "{subdomains}");
+        let full = records();
+        assert!(
+            !full
+                .iter()
+                .any(|(name, _)| name.starts_with(&format!("sub{added}.")))
+        );
+        assert_eq!(full.len(), subdomains + 1);
     }
 
     #[tokio::test]
@@ -396,8 +701,8 @@ mod tests {
         let publisher = PkarrPublisher::new(node());
         let site = SigningKey::from_bytes(&[23; 32]);
         let content = SigningKey::from_bytes(&[24; 32]);
-        publisher.set_https(&site, "", "example.com").unwrap();
-        publisher.set_blake3(&content, &[5; 32]).unwrap();
+        publisher.set_https(&site, None, "example.com").unwrap();
+        publisher.set_blake3(&content, None, &[5; 32]).unwrap();
         publisher.publish_all().await.unwrap();
 
         let reader = node();
@@ -408,7 +713,7 @@ mod tests {
         );
 
         // A new target replaces the old one under the same name.
-        publisher.set_blake3(&content, &[6; 32]).unwrap();
+        publisher.set_blake3(&content, None, &[6; 32]).unwrap();
         publisher.publish_all().await.unwrap();
         assert_eq!(
             target_of(&reader, &content).await,
@@ -420,7 +725,7 @@ mod tests {
 
         // The background task publishes edits on its own.
         let late = SigningKey::from_bytes(&[25; 32]);
-        publisher.set_https(&late, "", "late.example").unwrap();
+        publisher.set_https(&late, None, "late.example").unwrap();
         tokio::time::timeout(Duration::from_secs(10), publisher.wait_published())
             .await
             .expect("publishing a new name timed out");

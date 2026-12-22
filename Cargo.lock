@@ -1754,6 +1754,7 @@ dependencies = [
 name = "iroh-mainline-endpoint-discovery"
 version = "0.2.1"
 dependencies = [
+ "arrayvec",
  "async-stream",
  "blake3",
  "bytes",

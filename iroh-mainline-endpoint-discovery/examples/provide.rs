@@ -96,7 +96,7 @@ async fn main() -> Result<()> {
     let pkarr = pkarr_key
         .map(|key| {
             let publisher = PkarrPublisher::new(dht.clone());
-            publisher.set_blake3(&key, collection_hash.as_bytes())?;
+            publisher.set_blake3(&key, None, collection_hash.as_bytes())?;
             let name = pkarr_name(&key.verifying_key().to_bytes());
             println!("\nPkarr gateway URLs:");
             println!("    https://{name}.{PKARR_DOMAIN}/");

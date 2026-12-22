@@ -22,6 +22,7 @@ path = "src/bin/iroh-index-list.rs"
 required-features = ["cli"]
 
 [dependencies]
+arrayvec = "0.7"
 async-stream = "0.3"
 blake3.workspace = true
 clap = { workspace = true, optional = true }

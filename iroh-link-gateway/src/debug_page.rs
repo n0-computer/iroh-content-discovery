@@ -32,14 +32,14 @@ use iroh_blobs::Hash;
 use iroh_mainline_endpoint_discovery::{AddrIndexError, SignedRecord, infohash_from_blake3};
 use n0_future::{BufferedStreamExt, StreamExt, stream};
 use simple_dns::{
-    Packet,
+    Label, Packet,
     rdata::{RData, SVCB, SVCParam},
 };
 use tokio::{sync::mpsc, time::Instant};
 
 use crate::{
-    Gateway, LISTING_CSS,
-    host::{self, Kind},
+    Gateway, LISTING_CSS, PkarrName,
+    host::{self, Kind, OwnOrigin},
     html_escape, pkarr_redirect,
 };
 
@@ -117,71 +117,59 @@ async fn hinted_section(gateway: &Gateway, hash: Hash) -> String {
     html
 }
 
-/// Renders the Pkarr page for `key`, linking to its content target's debug page.
-///
-/// `host` is the request's `Host` header when it came in on a Pkarr
-/// subdomain, used to link to the content's debug page on the same port.
+/// Renders the signed packet and links to the selected name's content target.
 pub(crate) async fn pkarr(
     gateway: &Gateway,
-    key: &[u8; 32],
-    encoded: &str,
-    host: Option<&str>,
+    name: &PkarrName,
+    origin: Option<OwnOrigin>,
 ) -> Response {
     let gateway = gateway.clone();
-    let key = *key;
-    let encoded = encoded.to_owned();
-    let host = host.map(str::to_owned);
-    streamed_page(
-        &format!("Pkarr {encoded}"),
-        move |mut snapshots| async move {
-            let started = Instant::now();
-            snapshots
-                .show(status("Asking Mainline for the record…"))
-                .await;
-            let mut items = Vec::new();
-            let lookup = async {
-                let mut answers = gateway
-                    .0
-                    .resolver
-                    .dht()
-                    .get_mutable(&key, None, None)
-                    .await
-                    .map_err(|error| error.to_string())?;
-                while let Some(item) = answers.next().await {
-                    items.push(item);
-                    snapshots
-                        .show({
-                            let page = PkarrPage {
-                                key: &key,
-                                encoded: &encoded,
-                                host: host.as_deref(),
-                                items: &items,
-                            };
-                            page.render(None, started.elapsed())
-                        })
-                        .await;
-                }
-                Ok::<_, String>(())
-            };
-            let note = mainline_note(tokio::time::timeout(MAINLINE_TIMEOUT, lookup).await);
-            let page = PkarrPage {
-                key: &key,
-                encoded: &encoded,
-                host: host.as_deref(),
-                items: &items,
-            };
-            let body = page.render(note.as_deref(), started.elapsed());
-            snapshots.show(format!("{body}{}", status("Done."))).await;
-        },
-    )
+    let name = *name;
+    let key = *name.key.as_bytes();
+    streamed_page(&format!("Pkarr {name}"), move |mut snapshots| async move {
+        let started = Instant::now();
+        snapshots
+            .show(status("Asking Mainline for the record…"))
+            .await;
+        let mut items = Vec::new();
+        let lookup = async {
+            let mut answers = gateway
+                .0
+                .resolver
+                .dht()
+                .get_mutable(&key, None, None)
+                .await
+                .map_err(|error| error.to_string())?;
+            while let Some(item) = answers.next().await {
+                items.push(item);
+                snapshots
+                    .show({
+                        let page = PkarrPage {
+                            name,
+                            origin,
+                            items: &items,
+                        };
+                        page.render(None, started.elapsed())
+                    })
+                    .await;
+            }
+            Ok::<_, String>(())
+        };
+        let note = mainline_note(tokio::time::timeout(MAINLINE_TIMEOUT, lookup).await);
+        let page = PkarrPage {
+            name,
+            origin,
+            items: &items,
+        };
+        let body = page.render(note.as_deref(), started.elapsed());
+        snapshots.show(format!("{body}{}", status("Done."))).await;
+    })
 }
 
 /// What the Pkarr page shows: the answers Mainline returned for a key.
 struct PkarrPage<'a> {
-    key: &'a [u8; 32],
-    encoded: &'a str,
-    /// The request's `Host` header when it came in on a Pkarr subdomain.
-    host: Option<&'a str>,
+    name: PkarrName,
+    origin: Option<OwnOrigin>,
     items: &'a [n0_mainline::MutableItem],
 }
 
@@ -189,11 +177,11 @@ impl PkarrPage<'_> {
     /// Renders the answers so far, with `note` saying why the lookup stopped early.
     fn render(&self, note: Option<&str>, elapsed: Duration) -> String {
         let Self {
-            key,
-            encoded,
-            host,
+            name,
+            origin,
             items,
         } = *self;
+        let key = name.key.as_bytes();
         let mut body = format!(
             "<p class=\"meta\">{} answers from Mainline in {:.1} s.</p>\n",
             items.len(),
@@ -228,7 +216,7 @@ impl PkarrPage<'_> {
         match newest {
             None => body.push_str("<p>No record found.</p>\n"),
             Some(item) => {
-                match text(encoded, item.value()) {
+                match text(&z32::encode(key), item.value()) {
                     Ok(text) => body.push_str(&format!(
                         "<h1>Record</h1>\n<pre>{}</pre>\n",
                         html_escape(&text)
@@ -240,19 +228,17 @@ impl PkarrPage<'_> {
                 }
                 content = Packet::parse(item.value())
                     .ok()
-                    .and_then(|packet| pkarr_redirect::target(&packet, encoded))
+                    .and_then(|packet| pkarr_redirect::target(&packet, &name))
                     .and_then(|authority| pkarr_redirect::content_hash(&authority));
             }
         }
         if let Some(hash) = content {
             let hash = z32::encode(hash.as_bytes());
-            // A subdomain request links to the content's own origin on the same
-            // port; a path request stays on this origin.
-            let port = host.and_then(host::port);
-            let link = match host.and_then(|_| host::origin(Kind::Blake3, &hash, port)) {
-                Some(origin) => format!("{origin}/?debug"),
-                None => format!("/blake3/{hash}/?debug"),
-            };
+            let link =
+                match origin.and_then(|origin| host::origin(Kind::Blake3, &hash, origin.port)) {
+                    Some(origin) => format!("{origin}/?debug"),
+                    None => format!("/blake3/{hash}/?debug"),
+                };
             body.push_str(&format!(
                 "<p><a href=\"{}\">Providers of {hash}</a></p>\n",
                 html_escape(&link)
@@ -614,26 +600,28 @@ fn format_age(seconds: u64) -> String {
 fn text(key: &str, bytes: &[u8]) -> Result<String, String> {
     use std::fmt::Write;
     let packet = Packet::parse(bytes).map_err(|e| e.to_string())?;
-    let suffix = format!(".{key}");
     let mut text = String::new();
     for record in &packet.answers {
-        let name = record.name.to_string();
-        let owner = if name.eq_ignore_ascii_case(key) {
+        let (_, labels) = record
+            .name
+            .get_labels()
+            .split_last()
+            .filter(|(zone, _)| zone.as_ref().eq_ignore_ascii_case(key.as_bytes()))
+            .ok_or("record owner must be within this Pkarr key")?;
+        let owner = if labels.is_empty() {
             "@".to_owned()
         } else {
-            let cut = name.len().checked_sub(suffix.len());
-            match cut.and_then(|cut| Some((name.get(..cut)?, name.get(cut..)?))) {
-                Some((label, rest)) if !label.is_empty() && rest.eq_ignore_ascii_case(&suffix) => {
-                    label.to_owned()
-                }
-                _ => return Err("record owner must be within this pkarr name".into()),
-            }
+            dns_name(labels)
         };
+        let class = record.class;
         let ttl = record.ttl;
         let (kind, data) = match &record.rdata {
             RData::A(a) => ("A".to_owned(), Ipv4Addr::from(a.address).to_string()),
             RData::AAAA(a) => ("AAAA".to_owned(), Ipv6Addr::from(a.address).to_string()),
-            RData::CNAME(cname) => ("CNAME".to_owned(), format!("{}.", cname.0)),
+            RData::CNAME(cname) => (
+                "CNAME".to_owned(),
+                format!("{}.", dns_name(cname.0.get_labels())),
+            ),
             RData::TXT(txt) => {
                 let parts: Vec<_> = txt
                     .iter_raw()
@@ -671,14 +659,15 @@ fn text(key: &str, bytes: &[u8]) -> Result<String, String> {
             other => {
                 writeln!(
                     text,
-                    "; {owner} {ttl} IN {:?} (not shown)",
+                    "; {owner} {ttl} {class:?} {:?} (not shown)",
                     other.type_code()
                 )
-                .expect("writing to a String");
+                .map_err(|error| error.to_string())?;
                 continue;
             }
         };
-        writeln!(text, "{owner} {ttl} IN {kind} {data}").expect("writing to a String");
+        writeln!(text, "{owner} {ttl} {class:?} {kind} {data}")
+            .map_err(|error| error.to_string())?;
     }
     Ok(text)
 }
@@ -686,7 +675,7 @@ fn text(key: &str, bytes: &[u8]) -> Result<String, String> {
 /// Renders SVCB or HTTPS data as `priority target. key=value ...`.
 fn svcb(svcb: &SVCB<'_>) -> String {
     let join = |items: Vec<String>| items.join(",");
-    let mut out = format!("{} {}.", svcb.priority, svcb.target);
+    let mut out = format!("{} {}.", svcb.priority, dns_name(svcb.target.get_labels()));
     for param in svcb.iter_params() {
         out.push(' ');
         out.push_str(&match param {
@@ -724,6 +713,25 @@ fn svcb(svcb: &SVCB<'_>) -> String {
     out
 }
 
+fn dns_name(labels: &[Label<'_>]) -> String {
+    use std::fmt::Write;
+
+    let mut name = String::new();
+    for (index, label) in labels.iter().enumerate() {
+        if index != 0 {
+            name.push('.');
+        }
+        for &byte in label.as_ref() {
+            if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_') {
+                name.push(char::from(byte));
+            } else {
+                let _ = write!(name, "\\{byte:03}");
+            }
+        }
+    }
+    name
+}
+
 /// Quotes a character string, escaping what the zone parser would interpret.
 fn quote(bytes: &[u8]) -> String {
     let mut quoted = String::from('"');
@@ -751,6 +759,34 @@ mod tests {
     use super::*;
 
     const KEY: &str = "5ti57aszf7kaicsncb4wgigkf9bju39kofiz8dthwdujkmz85u8y";
+
+    #[test]
+    fn zone_rendering_preserves_dns_classes_and_label_boundaries() {
+        let mut packet = Packet::new_reply(0);
+        let owner = DnsName::new_with_labels(&[
+            Label::new_unchecked(&b"chat.ops"[..]),
+            Label::new_unchecked(KEY.as_bytes()),
+        ]);
+        let data = DnsRData::TXT(TXT::new().with_string("hello").unwrap());
+        packet
+            .answers
+            .push(ResourceRecord::new(owner, CLASS::CH, 300, data.clone()));
+        let bytes = packet.build_bytes_vec().unwrap();
+        assert_eq!(
+            text(KEY, &bytes).unwrap(),
+            "chat\\046ops 300 CH TXT \"hello\"\n"
+        );
+
+        let owner = format!("chat.{KEY}");
+        packet.answers = vec![ResourceRecord::new(
+            DnsName::new_with_labels(&[Label::new_unchecked(owner.as_bytes())]),
+            CLASS::IN,
+            300,
+            data,
+        )];
+        let bytes = packet.build_bytes_vec().unwrap();
+        assert!(text(KEY, &bytes).is_err());
+    }
 
     #[test]
     fn records_render_like_the_iroh_share_gui() {

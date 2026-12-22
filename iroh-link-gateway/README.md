@@ -83,8 +83,8 @@ Each of these prefixed hosts is its own browser site, with its own cookies and
 storage. Root-relative links inside a collection, such as `/style.css` in an
 HTML page, resolve within it. Listings served this way link to `/<path>`
 instead of `/blake3/<z32>/<path>`. A `blake3-` or `pkarr-` host with a
-malformed hash or key gets a `400`. Other hosts under `localhost` serve only
-the paths.
+malformed hash, key or subdomain gets a `400`. Other hosts under `localhost`
+serve only the paths.
 
 The older dotted hosts `<z32>.blake3.localhost` and
 `<public-key>.pkarr.localhost` put all hashes in one site and all keys in
@@ -174,32 +174,36 @@ cargo run -p iroh-link-gateway --example pkarr-publish -- example.com --key-file
 The example creates the file if missing (mode `0600` on Unix), or reads its
 32-byte secret key. Restart with the same key file and a different hostname to
 update the destination. Stop the old publisher before changing the target.
-It republishes every ten minutes, retries transient failures after thirty
-seconds, and exits on Ctrl-C or a sequence conflict. Stopping does not delete
-the record immediately; the DHT eventually expires it without republication.
+Once the initial publication succeeds, the example republishes every ten
+minutes and retries failures after thirty seconds. Stop it with Ctrl-C.
+The DHT expires the record after republication stops.
 
 `/pkarr/<public-key>` and `/pkarr/<public-key>/path?query` resolve a Pkarr
 public key (canonical lowercase z-base-32) through the same Mainline node.
-On a cache miss, the gateway uses the first verified BEP44 item returned by
-Mainline; it does not wait for the full lookup to finish. `n0-mainline` verifies
-the signature, and `simple-dns` decodes the value's apex `HTTPS` records; no
-`pkarr` client or additional DHT implementation is used. It selects the supported
-target with the lowest priority. A target of the form `<hash>.blake3.net`
-names content this gateway can serve, so it is served inline, under the key's
-own URL. Any other target redirects to `https://<target>/path?query`.
-Paths and queries retain their original percent encoding; the bare key uses `/`.
-Service-mode port parameters are supported. Targets must be conventional DNS
-hostnames; root targets, bare public keys, and records requiring mandatory SVCB
-parameters or no-default-alpn are not supported. A/AAAA records alone do not
-define a redirect target.
+On a cache miss, the gateway starts a 300 ms window when the first verified
+BEP 44 item arrives. It uses the highest sequence number seen in that window.
+`n0-mainline` verifies the signature, and `simple-dns` decodes the value's
+`HTTPS` records. No `pkarr` client or additional DHT implementation is used. It
+selects the supported target with the lowest priority. A target of the form
+`<hash>.blake3.net` names content this gateway can serve, so it is served
+inline, under the key's own URL. Any other target redirects to
+`https://<target>/path?query`. Paths and queries retain their original percent
+encoding; the bare key uses `/`. Service-mode port parameters are supported.
+Targets must be conventional DNS hostnames; root targets, bare public keys, and
+records requiring mandatory SVCB parameters or no-default-alpn are not
+supported. A/AAAA records alone do not define a redirect target.
 
 Responses use `307 Temporary Redirect` and `Cache-Control: no-store`, so a new
 signed record can change the destination. The gateway caches successful signed packets
 in memory by public key (up to 1024 entries), for the minimum answer TTL capped at
 30 seconds. Cache hits do not extend expiry; zero-TTL records and errors are not
 cached. Paths and queries are applied separately on each request. Cache misses
-perform a DHT lookup with a 60-second timeout. The first response can be an older
-signed version. This favors latency over a search for the newest version.
+perform a DHT lookup with a 60-second timeout. A newer packet may arrive
+after the gateway has selected and cached an answer. A cached packet without a
+target for the requested name is looked up again before the gateway answers
+`422`, at most once every 10 seconds per key, so a newly published subdomain
+resolves within 10 seconds. A lookup never replaces a cached packet with one of
+a lower sequence number.
 
 An empty lookup can mean two things. Either no node has a packet for the
 key, or no node answered at all. The second case happens when outbound UDP is
@@ -229,6 +233,48 @@ changes, which a per-hash URL cannot. This route can be used directly on
 localhost; the extension also routes
 `https://<public-key>.pkarr.net/path?query` to
 `http://pkarr-<public-key>.localhost:<port>/path?query`.
+
+### Subdomains of a key
+
+One key can publish several subdomains besides its apex. Locally each one sits
+under its key's host, and publicly its link puts the subdomain before the key
+in one DNS label:
+
+| | Apex | Subdomain `chat` |
+| --- | --- | --- |
+| Link | `https://<key>.pkarr.net/` | `https://chat-<key>.pkarr.net/` |
+| Local origin | `http://pkarr-<key>.localhost:45475/` | `http://chat.pkarr-<key>.localhost:45475/` |
+| Path | `/pkarr/<key>/` | `/pkarr/chat-<key>/` |
+| Record in the packet | `<key>` | `chat.<key>` |
+
+One label keeps the link under the `*.pkarr.net` certificate, which does not
+cover a deeper name such as `chat.<key>.pkarr.net`. A label has at most 63
+bytes and the key takes 52, so a subdomain has 1 to 10 lowercase letters and
+digits, in groups joined by single hyphens. z-base-32 has no `-`, so the key
+is always the last 52 characters. The local subdomains of a key share its
+site, and each has its own origin.
+
+All subdomains of a key share its one signed packet, so one lookup serves them
+all. A DNS packet has at most 996 bytes within the 1000-byte BEP 44 encoded
+value, enough for the apex and about nine subdomains that point at content. A
+record that does not fit makes `set_https` or `set_blake3` fail, and the packet
+stays as it was. A name without a record of its own answers `422`, with no
+fallback to the apex.
+
+Use `PkarrPublisher::set_https_records` to validate and install several
+HTTPS records in a single update. Duplicate names reject the entire update.
+
+Publish content at a subdomain with `PkarrPublisher::set_blake3`, or with the
+example. It publishes the apex and each `--subdomain <subdomain>=<target>` in
+one packet:
+
+```sh
+cargo run -p iroh-link-gateway --example pkarr-publish -- <hash>.blake3.net --subdomain chat=<hash>.blake3.net
+```
+
+One publisher process holds all names of a key. A second process that
+publishes the same key replaces the packet, with the names of the first one
+gone, at its next round.
 
 ## Discovery
 
