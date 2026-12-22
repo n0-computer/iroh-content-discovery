@@ -252,7 +252,10 @@ serve returns `403`, and an unreachable endpoint or origin `502` or `504`.
 An endpoint can also be opened by its id, with no Pkarr record, at
 `http://[<site>.]iroh-<endpoint id>.localhost:<port>/`. The endpoint receives
 `[<site>.]<endpoint id>` as the authority, with no `X-Forwarded-Host`, and
-`Origin` and `Referer` keep the gateway's origin.
+`Origin` and `Referer` keep the gateway's origin. The id is z-base-32, and
+`<site>` is a single label of lowercase letters, digits and hyphens. A
+malformed host gets a `400`. There is no path form, so `/iroh/...` gets a
+`404`.
 
 Forwarding is the `proxy` feature, on by default. A gateway built without it
 skips proxy records and follows the `HTTPS` record.

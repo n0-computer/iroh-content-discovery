@@ -10,7 +10,6 @@ use axum::{
     response::{IntoResponse, Response},
 };
 use http_body_util::BodyExt;
-use iroh::EndpointId;
 use iroh_link_proxy::{
     DOWNSTREAM_PROXY_NAME, EndpointAuthority, ProxyError, UPSTREAM_PROXY_NAME, site_authority,
 };
@@ -18,7 +17,7 @@ use throttled_tracing::warn_every;
 use tokio::{sync::Notify, time::Instant};
 use tracing::debug;
 
-use crate::{Gateway, HttpError, Subdomain, mainline::WARN_INTERVAL};
+use crate::{Gateway, HttpError, Subdomain, host, mainline::WARN_INTERVAL};
 
 const PROXY_STATUS: HeaderName = HeaderName::from_static("proxy-status");
 const TIMEOUT_MESSAGE: &str = "the endpoint of this site did not answer in time";
@@ -48,16 +47,8 @@ pub(crate) async fn endpoint_site(
         Some(query) => format!("/{path}?{query}"),
         None => format!("/{path}"),
     };
-    let (site, endpoint) = match name.rsplit_once('.') {
-        Some((site, endpoint)) => (Some(site), endpoint),
-        None => (None, name),
-    };
-    let is_label = |site: &str| site.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-');
-    if site.is_some_and(|site| site.is_empty() || !is_label(site)) {
-        return Err(HttpError::new(StatusCode::BAD_REQUEST, "invalid site name"));
-    }
-    let endpoint = EndpointId::from_z32(endpoint)
-        .map_err(|_| HttpError::new(StatusCode::BAD_REQUEST, "invalid z-base-32 endpoint id"))?;
+    let (site, endpoint) = host::split_endpoint_label(name)
+        .ok_or_else(|| HttpError::new(StatusCode::BAD_REQUEST, "invalid endpoint site"))?;
     let authority = site_authority(endpoint.as_bytes(), site);
     let destination = EndpointAuthority::new(endpoint, authority);
     Ok(forward(&gateway, &destination, None, &target, request).await)

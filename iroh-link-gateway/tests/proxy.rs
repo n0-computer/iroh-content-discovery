@@ -302,16 +302,42 @@ async fn run_endpoint_sites() {
 
     let id = upstream.id().to_z32();
     let port = listen_addr.port();
-    for path in [format!("/iroh/{id}/a"), format!("/iroh/blog.{id}/a?b=1")] {
-        let response = client_builder()
-            .build()
-            .unwrap()
+    let client = client_builder().build().unwrap();
+    for path in [format!("/iroh/{id}/a"), format!("/iroh/blog-{id}/a?b=1")] {
+        let response = client
             .post(format!("http://{listen_addr}{path}"))
             .send()
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let response = client
+            .get(format!("http://{listen_addr}{path}"))
+            .header(header::HOST, format!("localhost:{port}"))
+            .header("sec-fetch-mode", "navigate")
+            .header("sec-fetch-dest", "document")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
     }
+    let response = client
+        .get(format!("http://{listen_addr}/a?b=1"))
+        .header(header::HOST, format!("blog.iroh-{id}.localhost.:{port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        response.headers()[header::LOCATION],
+        format!("http://blog.iroh-{id}.localhost:{port}/a?b=1")
+    );
+    let response = client
+        .get(format!("http://{listen_addr}/a?b=1"))
+        .header(header::HOST, format!("iroh-blog-{id}.localhost:{port}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     for (host, origin) in [
         (format!("iroh-{id}.localhost"), apex),
         (format!("blog.iroh-{id}.localhost"), blog),

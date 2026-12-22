@@ -23,8 +23,8 @@ use axum::{
     Extension, Router,
     body::Body,
     extract::{Path, RawQuery, Request, State},
-    http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
-    middleware::{Next, from_fn, from_fn_with_state, map_request},
+    http::{HeaderMap, HeaderValue, Method, StatusCode, header},
+    middleware::{Next, from_fn, from_fn_with_state},
     response::{IntoResponse, Response},
     routing::{any, get},
 };
@@ -272,7 +272,6 @@ impl Gateway {
             // reload script.
             .layer(from_fn(error_page::render_failures))
             .layer(from_fn(host::redirect_page_loads))
-            .layer(map_request(rewrite_subdomain))
             .layer(from_fn(host::rewrite))
             .layer(from_fn_with_state(
                 CorsLayer::new()
@@ -885,67 +884,6 @@ enum ErrorKind {
     MissingPath,
     /// No provider of the content is reachable right now.
     Unavailable,
-}
-
-/// Prefix naming an endpoint in `[<site>.]iroh-<endpoint id>.localhost`.
-const IROH_PREFIX: &str = "iroh-";
-
-/// Rewrites an endpoint's subdomain to the path that serves it.
-///
-/// `{site}.iroh-{z32}.localhost` becomes `/iroh/{site}.{z32}`.
-async fn rewrite_subdomain(mut request: Request) -> Request {
-    let host = request.uri().host().map(str::to_owned).or_else(|| {
-        let host = request.headers().get(header::HOST)?.to_str().ok()?;
-        Some(
-            host.rsplit_once(':')
-                .map_or(host, |(host, _)| host)
-                .to_owned(),
-        )
-    });
-    // Host names are case-insensitive, so compare in lower case. The label is
-    // then canonical z-base-32, which is lower case by definition.
-    let host = host.map(|host| host.to_ascii_lowercase());
-    let Some(label) = host.as_deref().and_then(endpoint_label) else {
-        return request;
-    };
-    let route = "iroh";
-    let path_and_query = request
-        .uri()
-        .path_and_query()
-        .map_or("/", |value| value.as_str());
-    // `/` maps to the bare route, which also detects collections.
-    let rest = path_and_query.strip_prefix('/').unwrap_or(path_and_query);
-    let rewritten = if rest.is_empty() || rest.starts_with('?') {
-        format!("/{route}/{label}{rest}")
-    } else {
-        format!("/{route}/{label}/{rest}")
-    };
-    if let Ok(uri) = rewritten.parse::<Uri>() {
-        // The outer router records the original URI before this runs, so
-        // handlers reading it see the path they were routed by.
-        request
-            .extensions_mut()
-            .insert(axum::extract::OriginalUri(uri.clone()));
-        *request.uri_mut() = uri;
-        request.extensions_mut().insert(Subdomain);
-    }
-    request
-}
-
-/// Returns `[<site>.]<endpoint id>` for the host `[<site>.]iroh-<endpoint id>.localhost`.
-fn endpoint_label(host: &str) -> Option<String> {
-    let name = host.strip_suffix(".localhost")?;
-    let (site, label) = match name.rsplit_once('.') {
-        Some((site, label)) => (Some(site), label),
-        None => (None, name),
-    };
-    let endpoint = label.strip_prefix(IROH_PREFIX)?;
-    parse_z32_bytes(endpoint).ok()?;
-    let label = match site {
-        Some(site) => format!("{site}.{endpoint}"),
-        None => endpoint.to_owned(),
-    };
-    Some(label)
 }
 
 /// Policy for responses to requests that did not come by subdomain.
