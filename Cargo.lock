@@ -706,7 +706,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.6",
+ "syn 1.0.109",
 ]
 
 [[package]]
@@ -1878,7 +1878,7 @@ dependencies = [
 [[package]]
 name = "iroh-proxy-utils"
 version = "0.3.0"
-source = "git+https://github.com/n0-computer/iroh-proxy-utils?branch=refactor%2Fshare-code-paths#0ef4af2960d22efe628c4efb63a0575ea07ff778"
+source = "git+https://github.com/n0-computer/iroh-proxy-utils?branch=refactor%2Fshare-code-paths#1e9362245bf050c5d797918e0dfe17dec74d63d1"
 dependencies = [
  "bytes",
  "derive_more",
