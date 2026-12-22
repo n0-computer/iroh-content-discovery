@@ -846,6 +846,26 @@ async fn run() {
         .unwrap();
     assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(res.headers()["allow"], "GET, HEAD");
+    let absolute = format!("{}.:{}", subdomain(&video_hash), listen_addr.port());
+    let res = client
+        .get(format!("{base}/a?b"))
+        .header("host", &absolute)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::MOVED_PERMANENTLY);
+    assert_eq!(
+        res.headers()["location"],
+        format!("{}/a?b", origin(&video_hash))
+    );
+    let res = client
+        .post(format!("{base}/a?b"))
+        .header("host", &absolute)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(res.headers()["allow"], "GET, HEAD");
     // Other hosts are not rewritten.
     let res = client
         .get(format!("http://other.localhost:{}/", listen_addr.port()))

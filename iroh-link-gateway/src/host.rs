@@ -53,8 +53,8 @@ pub(crate) struct Subdomain;
 enum Host {
     /// `<kind>-<z32>.localhost`, served at `/<kind>/<label>`.
     Name { kind: Kind, label: String },
-    /// A dotted form such as `<z32>.blake3.localhost`, moved to `to`.
-    Dotted { to: String },
+    /// A host moved to `to`, such as `<z32>.blake3.localhost` or a name with a trailing dot.
+    Moved { to: String },
     /// A malformed name of one of the forms above.
     Invalid,
     /// Any other host, served by path.
@@ -64,6 +64,11 @@ enum Host {
 impl Host {
     /// Parses a lowercase host name without a port.
     fn parse(host: &str) -> Self {
+        // Browsers give `<host>.` an origin of its own, so a name moves to `<host>`.
+        let (host, is_absolute) = match host.strip_suffix('.') {
+            Some(host) => (host, true),
+            None => (host, false),
+        };
         let Some(labels) = host.strip_suffix(LOCALHOST) else {
             return Self::Other;
         };
@@ -92,7 +97,7 @@ impl Host {
         let Some(id) = id else {
             // All names of a kind shared the site `<kind>.localhost` here.
             return match above.and_then(|label| host_name(kind, label)) {
-                Some(to) => Self::Dotted { to },
+                Some(to) => Self::Moved { to },
                 None => Self::Invalid,
             };
         };
@@ -102,6 +107,9 @@ impl Host {
             None => id.to_owned(),
         };
         match host_name(kind, &label) {
+            Some(_) if is_absolute => Self::Moved {
+                to: host.to_owned(),
+            },
             Some(_) => Self::Name { kind, label },
             None => Self::Invalid,
         }
@@ -148,8 +156,8 @@ fn authority(request: &Request) -> Option<Authority> {
 /// Routes a request by its host name.
 ///
 /// `<kind>-<z32>.localhost` is rewritten to the path serving it. The dotted
-/// forms serve no content. They answer reads with a permanent redirect to it,
-/// and other methods with 405.
+/// forms and the name with a trailing dot serve no content. They answer reads
+/// with a permanent redirect to it, and other methods with 405.
 pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
     let Some(authority) = authority(&request) else {
         return next.run(request).await;
@@ -166,7 +174,7 @@ pub(crate) async fn rewrite(mut request: Request, next: Next) -> Response {
             let error = HttpError::new(StatusCode::BAD_REQUEST, "invalid gateway host name");
             return error.into_response();
         }
-        Host::Dotted { to } => {
+        Host::Moved { to } => {
             if !is_read(request.method()) {
                 return (
                     StatusCode::METHOD_NOT_ALLOWED,
@@ -299,6 +307,20 @@ mod tests {
         ] {
             assert_eq!(Host::parse(&host), Host::Other, "{host}");
         }
+    }
+
+    #[test]
+    fn names_with_a_trailing_dot_move_to_the_host_without_it() {
+        let host = format!("blake3-{KEY}.localhost");
+        let moved = Host::Moved { to: host.clone() };
+        assert_eq!(Host::parse(&format!("{host}.")), moved);
+        assert_eq!(Host::parse(&format!("{KEY}.blake3.localhost.")), moved);
+        assert_eq!(Host::parse("localhost."), Host::Other);
+        assert_eq!(Host::parse("other.localhost."), Host::Other);
+        assert_eq!(
+            Host::parse(&format!("pkarr-{KEY}x.localhost.")),
+            Host::Invalid
+        );
     }
 
     #[test]

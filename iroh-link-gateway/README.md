@@ -94,6 +94,10 @@ with the path and query kept, and other methods get a `405`. Existing browser
 caches and service workers can keep serving a legacy origin until its site
 data is cleared. Update the gateway before updating the extension.
 
+A prefixed host with a trailing dot, such as `blake3-<z32>.localhost.`, is
+another origin to browsers. It answers like the dotted hosts, with a `301` to
+the host without the dot.
+
 The `/blake3` and `/pkarr` paths share one origin for all content. A browser
 page load sent to `localhost`, `localhost.`, `127.0.0.1` or `[::1]` answers
 `307` to the subdomain, and one sent to any other host does not. A page load
