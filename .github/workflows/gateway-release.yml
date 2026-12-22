@@ -46,10 +46,6 @@ jobs:
           echo "CC_${TARGET//-/_}=musl-gcc" >> "$GITHUB_ENV"
       - run: cargo test -p iroh-link-gateway --locked --bins --test process
       - run: cargo build --release --locked -p iroh-link-gateway --bins --target ${{ matrix.target }}
-      # The gateway's own check in package.toml runs python.
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: '3.12'
       # n0-daemon's packaging builds the packages, the installer and the Linux
       # archive from the binary, then installs, upgrades and removes each one.
       - name: Build and test the packages
