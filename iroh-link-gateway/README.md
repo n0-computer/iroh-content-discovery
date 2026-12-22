@@ -181,17 +181,17 @@ The DHT expires the record after republication stops.
 `/pkarr/<public-key>` and `/pkarr/<public-key>/path?query` resolve a Pkarr
 public key (canonical lowercase z-base-32) through the same Mainline node.
 On a cache miss, the gateway starts a 300 ms window when the first verified
-BEP 44 item arrives. It uses the highest sequence number seen in that window. `n0-mainline` verifies
-the signature, and `simple-dns` decodes the value's `HTTPS` records. No
-`pkarr` client or additional DHT implementation is used. It selects the supported
-target with the lowest priority. A target of the form `<hash>.blake3.net`
-names content this gateway can serve, so it is served inline, under the key's
-own URL. Any other target redirects to `https://<target>/path?query`.
-Paths and queries retain their original percent encoding; the bare key uses `/`.
-Service-mode port parameters are supported. Targets must be conventional DNS
-hostnames; root targets, bare public keys, and records requiring mandatory SVCB
-parameters or no-default-alpn are not supported. A/AAAA records alone do not
-define a redirect target.
+BEP 44 item arrives. It uses the highest sequence number seen in that window.
+`n0-mainline` verifies the signature, and `simple-dns` decodes the value's
+`HTTPS` records. No `pkarr` client or additional DHT implementation is used. It
+selects the supported target with the lowest priority. A target of the form
+`<hash>.blake3.net` names content this gateway can serve, so it is served
+inline, under the key's own URL. Any other target redirects to
+`https://<target>/path?query`. Paths and queries retain their original percent
+encoding; the bare key uses `/`. Service-mode port parameters are supported.
+Targets must be conventional DNS hostnames; root targets, bare public keys, and
+records requiring mandatory SVCB parameters or no-default-alpn are not
+supported. A/AAAA records alone do not define a redirect target.
 
 Responses use `307 Temporary Redirect` and `Cache-Control: no-store`, so a new
 signed record can change the destination. The gateway caches successful signed packets
@@ -253,11 +253,11 @@ is always the last 52 characters. The local subdomains of a key share its
 site, and each has its own origin.
 
 All subdomains of a key share its one signed packet, so one lookup serves them
-all. A DNS packet has at most 996 bytes within the 1000-byte BEP 44 encoded value,
-enough for the apex and about nine
-subdomains that point at content. A record that does not fit makes
-`set_https` or `set_blake3` fail, and the packet stays as it was. A name
-without a record of its own answers `422`, with no fallback to the apex.
+all. A DNS packet has at most 996 bytes within the 1000-byte BEP 44 encoded
+value, enough for the apex and about nine subdomains that point at content. A
+record that does not fit makes `set_https` or `set_blake3` fail, and the packet
+stays as it was. A name without a record of its own answers `422`, with no
+fallback to the apex.
 
 Use `PkarrPublisher::set_https_records` to validate and install several
 HTTPS records in a single update. Duplicate names reject the entire update.
