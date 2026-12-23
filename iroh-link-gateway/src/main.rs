@@ -26,8 +26,8 @@ const NAME: &str = "iroh-link-gateway";
 /// The name users see, as in the Windows startup entry.
 const DISPLAY_NAME: &str = "Iroh Link Gateway";
 
-/// The launchd label, and the identifier of the macOS app bundle.
-const LABEL: &str = "computer.n0.iroh-link-gateway";
+/// The reverse-DNS identifier of the launchd job and the macOS app bundle.
+const IDENTIFIER: &str = "computer.n0.iroh-link-gateway";
 
 /// The file in the state directory with extra gateway arguments, as a JSON array.
 const ARGUMENTS_FILE: &str = "arguments.json";
@@ -118,8 +118,7 @@ fn main() -> Result<()> {
 /// Returns the gateway's service.
 fn gateway_daemon() -> Daemon {
     Daemon::new(NAME)
-        .label(LABEL)
-        .bundle_identifier(LABEL)
+        .identifier(IDENTIFIER)
         .display_name(DISPLAY_NAME)
         .description(DISPLAY_NAME)
         .version(env!("CARGO_PKG_VERSION"))
@@ -215,7 +214,7 @@ fn merge_arguments(
 #[cfg(target_os = "macos")]
 fn is_app_launch() -> bool {
     std::env::args_os().len() == 1
-        && std::env::var_os("__CFBundleIdentifier").is_some_and(|id| id == LABEL)
+        && std::env::var_os("__CFBundleIdentifier").is_some_and(|id| id == IDENTIFIER)
 }
 
 /// Starts the installed user service, or installs it in place if there is none.
