@@ -1,15 +1,10 @@
 #!/bin/sh
 set -eu
-if [ "$(id -u)" -eq 0 ]; then
-    echo 'Install Iroh Link Gateway for your own user account, without sudo.' >&2
-    exit 1
-fi
-app="$HOME/Applications/Iroh Link Gateway.app"
 # Versions 0.2.1 and older installed unpacked extension files here, and ran the
-# gateway through a launcher with its own lifecycle files. Upgrades from them
-# need these lines. Remove them a few releases after the switch to n0-daemon.
+# gateway through a launcher with its own lifecycle files. Remove this script a
+# few releases after the switch to n0-daemon.
+app="$HOME/Applications/Iroh Link Gateway.app"
 /bin/rm -rf "$HOME/Applications/Iroh Link Gateway Extensions"
 /bin/rm -f "$app/Contents/MacOS/iroh-link-gateway-background"
 state="$HOME/Library/Application Support/iroh-link-gateway"
 /bin/rm -f "$state/gateway.lock" "$state/launcher.lock" "$state/ready" "$state/stop"
-"$app/Contents/MacOS/iroh-link-gateway" daemon install --user --yes --in-place

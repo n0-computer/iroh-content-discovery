@@ -3,3 +3,9 @@ version: 3
 
 min_age:
   value: 7 # days, matches the dependabot cooldown
+
+ignore_actions:
+  # n0-daemon has no release yet, so its packaging action is pinned to a commit.
+  # TODO: remove this once n0-daemon has a release tag.
+  - name: n0-computer/n0-daemon/.*
+    ref: "[0-9a-f]{40}"

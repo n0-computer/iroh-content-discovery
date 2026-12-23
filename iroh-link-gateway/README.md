@@ -401,125 +401,63 @@ be dual licensed as above, without any additional terms or conditions.
 ## Installers and the service
 
 The installers start the gateway at login, and it listens on `127.0.0.1:45475`.
-Windows x64 uses an Inno Setup `.exe`, and macOS Apple Silicon uses a `.pkg` for
-the current user. Neither needs administrator access. Stop any other gateway
-that uses port 45475 before you install. If the port is in use, the gateway
-fails to start and leaves the other application running.
+If another program uses that port, the gateway fails to start and leaves that
+program running.
 
-- Windows installs in `%LOCALAPPDATA%\Programs\Iroh Link Gateway`, with Start,
-  Stop, browser extension, and Uninstall entries in the Start menu. On Windows 11
-  24H2 and later, the gateway opens no console window outside a terminal.
-- macOS installs `Iroh Link Gateway.app`, Start and Stop commands, and an
-  uninstaller in `~/Applications`. A LaunchAgent for your user runs the gateway.
-  Start registers it, and Stop removes it. Opening the app also starts the
-  gateway. Install for your account, without `sudo`.
+- **Windows** (x64): the setup `.exe` installs for your user, with Start, Stop,
+  and Uninstall entries in the Start menu.
+- **macOS** (Apple silicon only): the `.pkg` installs `Iroh Link Gateway.app` and
+  Start, Stop, and Uninstall commands in `~/Applications`. Opening the app also
+  starts the gateway. Install it for your account, without `sudo`.
+- **Linux** (x64 and arm64): the `.deb`, `.rpm`, and Arch Linux packages install
+  the gateway and its systemd units. The `.tar.gz` holds the static binary. Unpack
+  it, and run `./iroh-link-gateway daemon install`, or add `--system` for a service
+  that starts at boot.
 
-The gateway installs and controls its own service with [n0-daemon], on Linux,
-macOS, and Windows:
-
-```sh
-iroh-link-gateway daemon install            # a user service that starts at login
-iroh-link-gateway daemon install --system   # a system service that starts at boot
-iroh-link-gateway daemon status             # whether it is installed and running
-iroh-link-gateway daemon logs               # the service's log
-iroh-link-gateway daemon stop               # stop it until the next login or boot
-iroh-link-gateway daemon uninstall          # remove the service, and keep the settings
-```
-
-An install shows its plan and asks first. It copies the binary to `~/.local/bin`,
-or to `/usr/local/bin` for a system service. If a user other than root can change
-`/usr/local/bin`, a system install uses `/opt/iroh-link-gateway/bin` instead. With
-`--in-place`, the service runs the binary where it is, as the installers do. To
-update the service, run `daemon install` again from the newer binary. The Linux
-system service runs as a temporary unprivileged user in a systemd sandbox. An
-install also replaces the launcher and the `install.sh` services of earlier
-versions.
-
-Linux x64 and arm64 get a `.tar.gz` with a statically linked `iroh-link-gateway`.
-Unpack it, and install the service with `./iroh-link-gateway daemon install`.
-Without systemd, run the gateway with the service manager you use. It also runs
-straight from the unpacked archive as `./iroh-link-gateway`.
-
-The same binary also comes as Debian/Ubuntu (`.deb`), Fedora (`.rpm`), and Arch
-Linux (`.pkg.tar.zst`) packages for x64 and arm64. They install the gateway in
-`/usr/bin` and both systemd units. The system unit runs the gateway as a dynamic
-unprivileged user. As with other Debian services, installing the `.deb` enables
-and starts the system service. Following Fedora and Arch Linux practice, the
-`.rpm` and Arch packages enable nothing, so choose a service after installing:
+The gateway controls its own service with [n0-daemon]:
 
 ```sh
-sudo systemctl enable --now iroh-link-gateway   # system service, starts at boot
-systemctl --user enable --now iroh-link-gateway # user service, runs while you are logged in
+iroh-link-gateway daemon status     # whether it is installed and running
+iroh-link-gateway daemon logs       # the service's log
+iroh-link-gateway daemon restart    # after a change to arguments.json
+iroh-link-gateway daemon uninstall  # remove the service, and keep the settings
 ```
 
-To use the user service on Debian or Ubuntu instead, first run
-`sudo systemctl disable --now iroh-link-gateway`. Upgrades leave it disabled.
-Upgrading the package restarts a running system service. Restart a user service
-yourself with `systemctl --user restart iroh-link-gateway`. Removing the package
-stops and disables the system service and keeps its state, unless you purge the
-Debian package. The package cannot reach user services, so run
-`systemctl --user disable --now iroh-link-gateway` as each user who enabled one
-before you remove it.
+[n0-daemon's README](https://github.com/n0-computer/n0-daemon) says where the
+files go, and what the packages do on an install, an upgrade, and a removal.
 
 The installers do not include the browser extension and do not change browser
 profiles. Install it for Chrome or Brave from the [Chrome Web Store][chrome-store].
 The Windows installer offers to open that page when it finishes. For Firefox, see
 the [extension README](../iroh-link-extension/README.md#install-in-firefox).
-Upgrading removes the unpacked extension files that older installers included.
 
-### Settings and logs
+### Settings
 
-The service keeps its state and settings in its data directory. Uninstalling
-keeps this directory. `iroh-link-gateway daemon status` shows the data directory
-and the log, and `daemon logs` prints the log. For the data directory of the
-Linux system service, run `status` with `sudo`.
-
-`arguments.json` in the data directory is a JSON array of extra gateway
-arguments, initially `[]`. For example, `["--listen", "127.0.0.1:8081"]` selects
-another port. Edit the file, then run `iroh-link-gateway daemon restart`. Use the
-same port in the browser extension. On Linux, a systemd drop-in can also pass
-arguments. Run `systemctl edit iroh-link-gateway` (with `--user` for the user
-service), add the lines below, and restart the service:
+The service reads extra gateway arguments from `arguments.json` in its data
+directory. `iroh-link-gateway daemon status` shows the directory, with `sudo` for
+the Linux system service. The file is a JSON array, initially `[]`. For example,
+`["--listen", "127.0.0.1:8081"]` selects another port. Edit the file, run
+`iroh-link-gateway daemon restart`, and use the same port in the browser
+extension. On Linux, a systemd drop-in can also pass arguments. Run
+`systemctl edit iroh-link-gateway` (with `--user` for the user service), add the
+lines below, and restart the service:
 
 ```ini
 [Service]
 Environment="IROH_GATEWAY_ARGS=--listen 127.0.0.1:8081"
 ```
 
-The service retries index discovery while offline, and it can stop while it
-waits. It binds its local listener first, and discovery must succeed before it
-can serve content. No HTTP administration endpoint is exposed.
-`--state-dir` gives a gateway a state directory of its own, for isolated
-instances and testing.
+The service retries index discovery while offline. It binds its port first, and
+discovery must succeed before it can serve content. No HTTP administration
+endpoint is exposed. `--state-dir` gives a gateway a state directory of its own,
+for isolated instances and testing.
 
 ### Building installers
 
-Build the `iroh-link-gateway` package's binaries for
-`x86_64-pc-windows-msvc`, `aarch64-apple-darwin`, `x86_64-unknown-linux-musl`, or
-`aarch64-unknown-linux-musl` in release mode, then run:
-
-```sh
-python packaging/gateway/stage.py <target>
-# On Windows (PowerShell):
-./packaging/gateway/windows/build.ps1
-# On macOS:
-python packaging/gateway/macos/build.py
-# On Linux, with nfpm (https://nfpm.goreleaser.com) for the packages:
-python packaging/gateway/linux/build.py <target>
-python packaging/gateway/linux/packages.py <target>
-```
-
-Installers, Linux archives and packages, and SHA-256 files are written to
-`dist/`. The macOS app is ad-hoc signed; the installer is not Developer ID signed
-or notarized. Windows installers are unsigned. Native install/upgrade/uninstall smoke tests run on ephemeral CI runners;
-the Linux smoke test also starts and stops the gateway from the unpacked archive
-in a temporary directory, and the package smoke test installs, upgrades, and
-removes each package in a Debian, Fedora, and Arch Linux container. Those parts
-also run outside CI.
-The `Gateway installers` workflow builds PR artifacts and supports manual runs;
-only `gateway-v*` tags publish GitHub release assets. The Linux packages are
-release assets only; there is no APT, DNF, or pacman repository. No Intel macOS
-binary is built.
+[n0-daemon]'s [packaging](https://github.com/n0-computer/n0-daemon#packaging)
+builds the packages and installers from `packaging/gateway/package.toml`. The `Gateway installers`
+workflow builds and tests them for every pull request, and a `gateway-v*` tag
+publishes them. Only the macOS app has a signature, an ad-hoc one.
 
 [chrome-store]: https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd
 [n0-daemon]: https://github.com/n0-computer/n0-daemon
