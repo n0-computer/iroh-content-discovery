@@ -64,7 +64,7 @@ jobs:
           grep " $archive\$" checksums.txt | sha256sum --check
           sudo tar -xzf "$archive" -C /usr/local/bin nfpm
           rm "$archive" checksums.txt
-      - run: cargo test -p iroh-link-gateway --locked --bins --test background
+      - run: cargo test -p iroh-link-gateway --locked --bins --test process
       - run: cargo build --release --locked -p iroh-link-gateway --bins --target ${{ matrix.target }}
       - run: python packaging/gateway/stage.py ${{ matrix.target }}
       - name: Build and test Windows installer

@@ -262,11 +262,12 @@ Server configuration follows one priority order:
    rendezvous fallback, for example with the protocol hash
    `b86c3d910e1a67ec9ba8a69a95bd7f8b08be923b`. It is off by default.
 
-Rendezvous is used only if the curated list yields no addresses. With
-`--state-dir`, the last resolved list is kept in `index-list.pkarr` and used
-when the record does not resolve. Public keys are z-base-32 or 64 hex digits;
-infohashes are 40 hex digits. `--dht-port` controls the local Mainline UDP port
-(default: an available port).
+Rendezvous is used only if the curated list yields no addresses. The service,
+and a gateway run with `--state-dir`, keep the last resolved list in
+`index-list.pkarr` in the state directory, and use it when the record does not
+resolve. Public keys are z-base-32 or 64 hex digits. Infohashes are 40 hex
+digits. `--dht-port` controls the local Mainline UDP port (default: an available
+port).
 
 ## Streaming and HTTP
 
@@ -412,43 +413,54 @@ Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in this project by you, as defined in the Apache-2.0 license, shall
 be dual licensed as above, without any additional terms or conditions.
 
-## Per-user installers
+## Installers and the service
 
-The gateway installers start the gateway at login and listen on `127.0.0.1:45475`.
-Windows x64 uses an Inno Setup `.exe`; macOS Apple Silicon uses a current-user
-`.pkg`. Installation does not require administrator access. Stop any other gateway
-using port 45475 before installation.
-An occupied port fails startup without stopping the other application.
+The installers start the gateway at login, and it listens on `127.0.0.1:45475`.
+Windows x64 uses an Inno Setup `.exe`, and macOS Apple Silicon uses a `.pkg` for
+the current user. Neither needs administrator access. Stop any other gateway
+that uses port 45475 before you install. If the port is in use, the gateway
+fails to start and leaves the other application running.
 
-- Windows installs in `%LOCALAPPDATA%\Programs\Iroh Link Gateway` with Start, Stop,
-  browser extension, and Uninstall entries in the Start menu.
-- macOS installs `Iroh Link Gateway.app`, Start/Stop commands, and an uninstaller
-  under `~/Applications`. A per-user LaunchAgent runs
-  the gateway; Start registers it and Stop unregisters it. The app also starts
-  the gateway when opened. Install for your account without `sudo`.
+- Windows installs in `%LOCALAPPDATA%\Programs\Iroh Link Gateway`, with Start,
+  Stop, browser extension, and Uninstall entries in the Start menu. On Windows 11
+  24H2 and later, the gateway opens no console window outside a terminal.
+- macOS installs `Iroh Link Gateway.app`, Start and Stop commands, and an
+  uninstaller in `~/Applications`. A LaunchAgent for your user runs the gateway.
+  Start registers it, and Stop removes it. Opening the app also starts the
+  gateway. Install for your account, without `sudo`.
 
-Linux x64 and arm64 get a `.tar.gz` with a statically linked `iroh-link-gateway`,
-an `install.sh` script, and systemd units. systemd starts, stops, and restarts
-the gateway, so the Linux archive has no `iroh-link-gateway-background` launcher.
+The gateway installs and controls its own service with [n0-daemon], on Linux,
+macOS, and Windows:
 
-- `sudo ./install.sh` installs the gateway in `/usr/local/bin`, then enables and
-  starts the system service `iroh-link-gateway.service`. The service runs as a
-  dynamic unprivileged user and starts at boot.
-- `./install.sh --user` installs the gateway in `~/.local/bin`, then enables and
-  starts a systemd user service of the same name, which runs while you are
-  logged in. Run it without `sudo`.
-- Add `--uninstall` to either command to stop the service and remove those files.
+```sh
+iroh-link-gateway daemon install            # a user service that starts at login
+iroh-link-gateway daemon install --system   # a system service that starts at boot
+iroh-link-gateway daemon status             # whether it is installed and running
+iroh-link-gateway daemon logs               # the service's log
+iroh-link-gateway daemon stop               # stop it until the next login or boot
+iroh-link-gateway daemon uninstall          # remove the service, and keep the settings
+```
 
-Running `install.sh` again upgrades the installation and restarts the service.
-Without systemd the files are installed and nothing is started. The gateway also
-runs straight from the unpacked archive as `./iroh-link-gateway`.
+An install shows its plan and asks first. It copies the binary to `~/.local/bin`,
+or to `/usr/local/bin` for a system service. If a user other than root can change
+`/usr/local/bin`, a system install uses `/opt/iroh-link-gateway/bin` instead. With
+`--in-place`, the service runs the binary where it is, as the installers do. To
+update the service, run `daemon install` again from the newer binary. The Linux
+system service runs as a temporary unprivileged user in a systemd sandbox. An
+install also replaces the launcher and the `install.sh` services of earlier
+versions.
 
-The same files also come as Debian/Ubuntu (`.deb`), Fedora (`.rpm`), and Arch
+Linux x64 and arm64 get a `.tar.gz` with a statically linked `iroh-link-gateway`.
+Unpack it, and install the service with `./iroh-link-gateway daemon install`.
+Without systemd, run the gateway with the service manager you use. It also runs
+straight from the unpacked archive as `./iroh-link-gateway`.
+
+The same binary also comes as Debian/Ubuntu (`.deb`), Fedora (`.rpm`), and Arch
 Linux (`.pkg.tar.zst`) packages for x64 and arm64. They install the gateway in
-`/usr/bin` and both systemd units. As with other Debian services, installing the `.deb`
-enables and starts the system service. Following Fedora and Arch Linux practice,
-the `.rpm` and Arch packages enable nothing, so choose a service after
-installing:
+`/usr/bin` and both systemd units. The system unit runs the gateway as a dynamic
+unprivileged user. As with other Debian services, installing the `.deb` enables
+and starts the system service. Following Fedora and Arch Linux practice, the
+`.rpm` and Arch packages enable nothing, so choose a service after installing:
 
 ```sh
 sudo systemctl enable --now iroh-link-gateway   # system service, starts at boot
@@ -456,50 +468,44 @@ systemctl --user enable --now iroh-link-gateway # user service, runs while you a
 ```
 
 To use the user service on Debian or Ubuntu instead, first run
-`sudo systemctl disable --now iroh-link-gateway`; upgrades leave it disabled.
-Upgrading the package restarts a running system service; restart a user service
+`sudo systemctl disable --now iroh-link-gateway`. Upgrades leave it disabled.
+Upgrading the package restarts a running system service. Restart a user service
 yourself with `systemctl --user restart iroh-link-gateway`. Removing the package
 stops and disables the system service and keeps its state, unless you purge the
 Debian package. The package cannot reach user services, so run
 `systemctl --user disable --now iroh-link-gateway` as each user who enabled one
-before removing it.
+before you remove it.
 
-The installers do not include the browser extension and do not modify browser
-profiles. Install it for Chrome or Brave from the [Chrome Web Store][chrome-store];
-the Windows installer offers to open that page when it finishes. For Firefox, see
+The installers do not include the browser extension and do not change browser
+profiles. Install it for Chrome or Brave from the [Chrome Web Store][chrome-store].
+The Windows installer offers to open that page when it finishes. For Firefox, see
 the [extension README](../iroh-link-extension/README.md#install-in-firefox).
 Upgrading removes the unpacked extension files that older installers included.
 
-Settings and logs live in `%LOCALAPPDATA%\iroh-link-gateway` on Windows and
-`~/Library/Application Support/iroh-link-gateway` on macOS. `gateway.log` contains
-runtime logs; on gateway startup, logs larger than 5 MiB replace
-`gateway.previous.log` and `gateway.log` starts empty. Logs are not rotated while
-the gateway is running. `launcher.log` contains startup failures. Uninstall
-preserves this directory.
+### Settings and logs
 
-`arguments.json` is a JSON array of gateway CLI arguments, initially `[]`.
-For example, `["--listen", "127.0.0.1:8081"]` selects another port. Stop the gateway,
-edit the file, and start it again; use the same port in the browser extension.
-On macOS, use the Start command to update the LaunchAgent's arguments.
-On Linux, the systemd services keep their state in `/var/lib/iroh-link-gateway`
-for the system service and `~/.local/state/iroh-link-gateway` (or
-`$XDG_STATE_HOME/iroh-link-gateway`) for the user service. They do not read
-`arguments.json` and log to the journal instead of `gateway.log`. Run `systemctl edit iroh-link-gateway` (with `--user` for the
-user service), add the lines below, and restart the service:
+The service keeps its state and settings in its data directory. Uninstalling
+keeps this directory. `iroh-link-gateway daemon status` shows the data directory
+and the log, and `daemon logs` prints the log. For the data directory of the
+Linux system service, run `status` with `sudo`.
+
+`arguments.json` in the data directory is a JSON array of extra gateway
+arguments, initially `[]`. For example, `["--listen", "127.0.0.1:8081"]` selects
+another port. Edit the file, then run `iroh-link-gateway daemon restart`. Use the
+same port in the browser extension. On Linux, a systemd drop-in can also pass
+arguments. Run `systemctl edit iroh-link-gateway` (with `--user` for the user
+service), add the lines below, and restart the service:
 
 ```ini
 [Service]
 Environment="IROH_GATEWAY_ARGS=--listen 127.0.0.1:8081"
 ```
 
-The background gateway retries index discovery while offline and can be stopped
-while waiting. Startup readiness means the local listener is bound; discovery
-must succeed before content requests can be served.
-
-The local lifecycle files are separate from the HTTP content server. No HTTP
-administration endpoint is exposed. `iroh-link-gateway-background` starts the gateway;
-its `stop` and `status` commands operate on the current user's instance. An optional
-`--state-dir` is available for isolated instances and testing.
+The service retries index discovery while offline, and it can stop while it
+waits. It binds its local listener first, and discovery must succeed before it
+can serve content. No HTTP administration endpoint is exposed.
+`--state-dir` gives a gateway a state directory of its own, for isolated
+instances and testing.
 
 ### Building installers
 
@@ -531,3 +537,4 @@ release assets only; there is no APT, DNF, or pacman repository. No Intel macOS
 binary is built.
 
 [chrome-store]: https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd
+[n0-daemon]: https://github.com/n0-computer/n0-daemon
