@@ -1,6 +1,5 @@
 ; The gateway's own part of its installer. n0-daemon's packaging includes it
 ; before n0-daemon.iss.
-#define N0DaemonBeforeStop
 
 [InstallDelete]
 ; Versions 0.2.0 and older bundled unpacked extension files and a local
@@ -20,8 +19,8 @@ Type: files; Name: "{group}\Stop gateway.lnk"
 
 [Code]
 // The binary of 0.2.1 and older has no daemon commands, so its launcher stops it.
-// Remove this function and its define a few releases after the switch to n0-daemon.
-function N0DaemonBeforeStop(): String;
+// Remove this function a few releases after the switch to n0-daemon.
+function PrepareToInstall(var NeedsRestart: Boolean): String;
 var
   Code: Integer;
   Launcher: String;

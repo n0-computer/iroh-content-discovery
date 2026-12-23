@@ -49,7 +49,7 @@ jobs:
       # n0-daemon's packaging builds the packages, the installer and the Linux
       # archive from the binary, then installs, upgrades and removes each one.
       - name: Build and test the packages
-        uses: n0-computer/n0-daemon/.github/actions/package@0199fd7aa4918f69ce93f261f869ebb5f58b58bb # Frando/packaging
+        uses: n0-computer/n0-daemon/.github/actions/package@3123007b8519bfcc04da117f8de538aab7adce78 # Frando/packaging
         with:
           config: packaging/gateway/package.toml
           binaries: target
@@ -62,6 +62,6 @@ jobs:
       contents: write
     steps:
       # It fetches the packages, writes SHA256SUMS, and notes since the last gateway-v release.
-      - uses: n0-computer/n0-daemon/.github/actions/release@0199fd7aa4918f69ce93f261f869ebb5f58b58bb # Frando/packaging
+      - uses: n0-computer/n0-daemon/.github/actions/release@3123007b8519bfcc04da117f8de538aab7adce78 # Frando/packaging
         with:
           config: packaging/gateway/package.toml
