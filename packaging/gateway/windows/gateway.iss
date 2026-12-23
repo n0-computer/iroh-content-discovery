@@ -101,7 +101,7 @@ procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
   begin
-    if Gateway('daemon install --user --yes --inplace') <> 0 then
+    if Gateway('daemon install --user --yes --in-place') <> 0 then
       SuppressibleMsgBox('Iroh Link Gateway is installed, but gateway startup failed (port 45475 may already be in use). See %LOCALAPPDATA%\iroh-link-gateway\iroh-link-gateway.log, then use Start gateway in the Start menu to retry.', mbError, MB_OK, IDOK);
   end;
 end;

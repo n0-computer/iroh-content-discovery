@@ -150,7 +150,7 @@ async fn run(args: Args, ctx: DaemonCtx) -> Result<()> {
     let dht = Dht::builder().port(args.dht_port).build()?;
     let result = tokio::select! {
         result = serve(args, state, listener, endpoint.clone(), dht) => result,
-        () = ctx.shutdown().cancelled() => Ok(()),
+        () = ctx.shutdown_token().cancelled() => Ok(()),
     };
     endpoint.close().await;
     result

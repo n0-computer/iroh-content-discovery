@@ -429,7 +429,7 @@ iroh-link-gateway daemon uninstall          # remove the service, and keep the s
 An install shows its plan and asks first. It copies the binary to `~/.local/bin`,
 or to `/usr/local/bin` for a system service. If a user other than root can change
 `/usr/local/bin`, a system install uses `/opt/iroh-link-gateway/bin` instead. With
-`--inplace`, the service runs the binary where it is, as the installers do. To
+`--in-place`, the service runs the binary where it is, as the installers do. To
 update the service, run `daemon install` again from the newer binary. The Linux
 system service runs as a temporary unprivileged user in a systemd sandbox. An
 install also replaces the launcher and the `install.sh` services of earlier
