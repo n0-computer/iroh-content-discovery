@@ -1,5 +1,3 @@
-# What n0-daemon's packaging needs to know about the gateway, beyond what the
-# binary and Cargo.toml say. Paths are relative to this file.
 name = "iroh-link-gateway"
 maintainer = "n0 team <hello@n0.computer>"
 description = "Local HTTP gateway for blake3.net and pkarr.net links, served from iroh peers"
@@ -9,8 +7,6 @@ note = "The gateway listens on 127.0.0.1:45475. Links to blake3.net and pkarr.ne
 [linux]
 
 [macos]
-icon = "macos/AppIcon.icns"
-start-stop = true
 # The hooks clean up after 0.2.1 and older. Remove them a few releases after the switch to n0-daemon.
 hooks = { preinstall = "macos/scripts/preinstall", postinstall = "macos/scripts/postinstall" }
 
@@ -18,17 +14,13 @@ hooks = { preinstall = "macos/scripts/preinstall", postinstall = "macos/scripts/
 # Never change the app id. Setup finds the installed version by it.
 app-id = "C56DC14F-B910-47E2-ACB3-908566548C46"
 publisher = "n0-computer"
-icon = "windows/iroh-link-gateway.ico"
-start-stop = true
-shortcuts = [
-    { name = "Install browser extension", file = "https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd" },
-]
 # extra.iss upgrades from 0.2.1 and older. Remove it a few releases after the switch to n0-daemon.
 extra = "windows/extra.iss"
 
 [[windows.run]]
 file = "https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd"
 description = "Install the browser extension from the Chrome Web Store"
+shortcut = "Install browser extension"
 
 [[windows.run]]
 file = "https://github.com/n0-computer/iroh-content-discovery/tree/main/iroh-link-extension#install-in-firefox"

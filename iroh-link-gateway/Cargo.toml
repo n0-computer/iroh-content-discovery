@@ -50,7 +50,7 @@ iroh-mainline-endpoint-discovery = { version = "0.2.1", path = "../iroh-mainline
 lru = "0.19"
 mime_classifier = "0.0.1"
 mime_guess = "2"
-n0-daemon = { git = "https://github.com/n0-computer/n0-daemon", rev = "293cd22ae88239abffaada0fdf500f6e15044bc5", features = ["clap"], optional = true }
+n0-daemon = { git = "https://github.com/n0-computer/n0-daemon", rev = "10e660a50985cdb8f7f56dc68decb1feb12e7351", features = ["clap"], optional = true }
 n0-error.workspace = true
 n0-future.workspace = true
 n0-mainline.workspace = true
