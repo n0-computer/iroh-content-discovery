@@ -429,10 +429,11 @@ iroh-link-gateway daemon uninstall          # remove the service, and keep the s
 An install shows its plan and asks first. It copies the binary to `~/.local/bin`,
 or to `/usr/local/bin` for a system service. If a user other than root can change
 `/usr/local/bin`, a system install uses `/opt/iroh-link-gateway/bin` instead. With
-`--inplace`, the service runs the binary where it is, as the installers do. To update the service, run
-`daemon install` again from the newer binary. The Linux system service runs as a
-temporary unprivileged user in a systemd sandbox. An install also replaces the
-launcher and the `install.sh` services of earlier versions.
+`--inplace`, the service runs the binary where it is, as the installers do. To
+update the service, run `daemon install` again from the newer binary. The Linux
+system service runs as a temporary unprivileged user in a systemd sandbox. An
+install also replaces the launcher and the `install.sh` services of earlier
+versions.
 
 Linux x64 and arm64 get a `.tar.gz` with a statically linked `iroh-link-gateway`.
 Unpack it, and install the service with `./iroh-link-gateway daemon install`.
@@ -469,14 +470,9 @@ Upgrading removes the unpacked extension files that older installers included.
 ### Settings and logs
 
 The service keeps its state and settings in its data directory. Uninstalling
-keeps this directory.
-
-| Service | Data directory |
-| --- | --- |
-| Windows | `%LOCALAPPDATA%\iroh-link-gateway` |
-| macOS | `~/Library/Application Support/iroh-link-gateway` |
-| Linux, user | `~/.local/state/iroh-link-gateway`, or `$XDG_STATE_HOME/iroh-link-gateway` |
-| Linux, system | `/var/lib/iroh-link-gateway` |
+keeps this directory. `iroh-link-gateway daemon status` shows the data directory
+and the log, and `daemon logs` prints the log. For the data directory of the
+Linux system service, run `status` with `sudo`.
 
 `arguments.json` in the data directory is a JSON array of extra gateway
 arguments, initially `[]`. For example, `["--listen", "127.0.0.1:8081"]` selects
@@ -489,11 +485,6 @@ service), add the lines below, and restart the service:
 [Service]
 Environment="IROH_GATEWAY_ARGS=--listen 127.0.0.1:8081"
 ```
-
-On macOS the log is `~/Library/Logs/iroh-link-gateway.log`. On Windows it is
-`iroh-link-gateway.log` in the data directory. A log larger than 5 MiB moves to
-`iroh-link-gateway.previous.log`. On Linux the gateway logs to the journal.
-`iroh-link-gateway daemon logs` prints the log on every platform.
 
 The service retries index discovery while offline, and it can stop while it
 waits. It binds its local listener first, and discovery must succeed before it
