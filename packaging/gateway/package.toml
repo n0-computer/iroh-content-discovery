@@ -5,12 +5,15 @@ docs = ["../../iroh-link-gateway/README.md"]
 note = "The gateway listens on 127.0.0.1:45475. Links to blake3.net and pkarr.net also need the iroh link browser extension. Get it for Chrome or Brave at https://chromewebstore.google.com/detail/iroh-link/aajlbmaphckgbinhnifpiggcmdfnofcd, and for Firefox see https://github.com/n0-computer/iroh-content-discovery/tree/main/iroh-link-extension#install-in-firefox."
 
 [linux]
+formats = ["tar.gz", "deb", "rpm", "archlinux"]
 
 [macos]
+formats = ["pkg"]
 # The hooks clean up after 0.2.1 and older. Remove them a few releases after the switch to n0-daemon.
 hooks = { preinstall = "macos/scripts/preinstall", postinstall = "macos/scripts/postinstall" }
 
 [windows]
+formats = ["setup"]
 # Never change the app id. Setup finds the installed version by it.
 app-id = "C56DC14F-B910-47E2-ACB3-908566548C46"
 publisher = "n0-computer"
@@ -26,6 +29,3 @@ shortcut = "Install browser extension"
 file = "https://github.com/n0-computer/iroh-content-discovery/tree/main/iroh-link-extension#install-in-firefox"
 description = "Show Firefox extension instructions"
 unchecked = true
-
-[archive]
-systems = ["linux"]
