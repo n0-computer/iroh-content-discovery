@@ -5,6 +5,7 @@ members = [
     "iroh-mainline-endpoint-discovery",
     "iroh-link-gateway",
     "iroh-blobs-cache",
+    "iroh-link-proxy",
 ]
 resolver = "3"
 
