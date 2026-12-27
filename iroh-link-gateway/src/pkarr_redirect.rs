@@ -23,14 +23,16 @@ use simple_dns::{
 
 use percent_encoding::percent_decode_str;
 
-use tokio::sync::watch;
+use tokio::sync::{OnceCell, watch};
 
 use crate::{
     Caching, DISCOVERY_TIMEOUT, Gateway, HttpError, Incoming, LOOKUP_TIMEOUT, NOT_CONNECTED,
     PATH_NOT_FOUND, PkarrName, Root, Subdomain, collection_entry, collection_file,
     error_page::RETRY_SOON,
     local::{Stored, offline_record_tag, record_tag},
-    parse_hash, proxy, serve_path, serve_root,
+    parse_hash,
+    pkarr_relay::Relayed,
+    proxy, serve_path, serve_root,
 };
 
 /// Targets under this domain name content this gateway can serve itself.
@@ -590,45 +592,65 @@ fn in_flight(
 }
 
 /// Looks the key of `name` up, stores the record, and starts an update of `name` if it moved.
+///
+/// A relay's record that names the endpoint of a site is used at once, also
+/// before the gateway has joined Mainline. An old one leads to an endpoint
+/// that is gone, not to old content. Mainline is still asked, and replaces it
+/// if it has a newer one.
 async fn resolve_and_store(
     gateway: &Gateway,
     name: PkarrName,
     offline: Option<i64>,
-) -> Result<n0_mainline::MutableItem, HttpError> {
+) -> Result<MutableItem, HttpError> {
     let key = *name.key.as_bytes();
-    let resolver = gateway.resolver().await?;
-    let started = Instant::now();
-    let found = tokio::time::timeout(LOOKUP_TIMEOUT, resolve(gateway, resolver.dht(), &key))
-        .await
-        .map_err(|_| {
-            warn_every!(
-                WARN_INTERVAL,
-                key = z32::encode(&key),
-                elapsed_ms = started.elapsed().as_millis(),
-                "Pkarr lookup timed out"
-            );
-            HttpError::transient(
-                StatusCode::GATEWAY_TIMEOUT,
-                "Pkarr lookup timed out",
-                RETRY_SOON,
-            )
-        })??;
-    let item = match &gateway.0.local {
-        Some(local) => local.keep_record(&key, &found).await,
-        None => found,
+    let relays = gateway.0.pkarr_relays.lock().expect("poisoned").clone();
+    let relayed = OnceCell::new();
+    let ask_relays = || async {
+        let relays = relays.as_ref()?;
+        Some(relayed.get_or_init(|| relays.resolve(&key)).await)
     };
+    let site_on_relay = async {
+        let item = ask_relays().await?.newest.clone()?;
+        let packet = Packet::parse(item.value()).ok()?;
+        ProxyRecord::from_packet(&packet, &key)?;
+        Some(item.clone())
+    };
+    let found = tokio::select! {
+        found = resolve(gateway, &key, ask_relays) => found?,
+        Some(item) = site_on_relay => {
+            debug!(%name, sequence = item.seq(), "a relay names the site's endpoint");
+            let (gateway, first) = (gateway.clone(), item.seq());
+            n0_future::task::spawn(async move {
+                let newest = resolve(&gateway, &key, || async { None }).await;
+                if let Ok(item) = newest && item.seq() > first {
+                    store(&gateway, &key, item).await;
+                }
+            });
+            item
+        }
+    };
+    let item = store(gateway, &key, found).await;
     if offline.is_some_and(|offline| item.seq() > offline) {
         gateway.follow(name, item.clone());
     }
+    Ok(item)
+}
+
+/// Stores the record `found` of `key`, and returns the newest one stored.
+async fn store(gateway: &Gateway, key: &[u8; 32], found: MutableItem) -> MutableItem {
+    let item = match &gateway.0.local {
+        Some(local) => local.keep_record(key, &found).await,
+        None => found,
+    };
     if let Ok(packet) = Packet::parse(item.value()) {
         gateway.0.pkarr.lock().expect("poisoned").insert(
-            key,
+            *key,
             item.clone(),
             &packet,
             Instant::now(),
         );
     }
-    Ok(item)
+    item
 }
 
 /// Returns the content the record of `name` points at, if it points at content.
@@ -654,6 +676,37 @@ fn parse_name(encoded: &str) -> Result<PkarrName, HttpError> {
     })
 }
 
+/// Finds the newest packet for `key` on Mainline and on the relays, within [`LOOKUP_TIMEOUT`].
+///
+/// Waits for the gateway's resolver first, see [`Gateway::resolver`].
+async fn resolve<'a, F>(
+    gateway: &Gateway,
+    key: &[u8; 32],
+    ask_relays: impl FnOnce() -> F,
+) -> Result<MutableItem, HttpError>
+where
+    F: Future<Output = Option<&'a Relayed>>,
+{
+    let resolver = gateway.resolver().await?;
+    let started = Instant::now();
+    let found = newest_of_both(resolver.dht(), key, ask_relays());
+    tokio::time::timeout(LOOKUP_TIMEOUT, found)
+        .await
+        .map_err(|_| {
+            warn_every!(
+                WARN_INTERVAL,
+                key = z32::encode(key),
+                elapsed_ms = started.elapsed().as_millis(),
+                "Pkarr lookup timed out"
+            );
+            HttpError::transient(
+                StatusCode::GATEWAY_TIMEOUT,
+                "Pkarr lookup timed out",
+                RETRY_SOON,
+            )
+        })?
+}
+
 /// Finds the newest packet for `key` on Mainline and on the relays, if any.
 ///
 /// The relays and the first Mainline lookup run at the same time, and the
@@ -662,14 +715,15 @@ fn parse_name(encoded: &str) -> Result<PkarrName, HttpError> {
 /// reach, as with UDP blocked. If neither has a packet, Mainline tries
 /// again alone. If a relay answered without a packet, the key is not found,
 /// even if no Mainline node answered.
-async fn resolve(gateway: &Gateway, dht: &Dht, key: &[u8; 32]) -> Result<MutableItem, HttpError> {
+async fn newest_of_both<'a>(
+    dht: &Dht,
+    key: &[u8; 32],
+    relays: impl Future<Output = Option<&'a Relayed>>,
+) -> Result<MutableItem, HttpError> {
     let encoded = z32::encode(key);
-    let relays = gateway.0.pkarr_relays.lock().expect("poisoned").clone();
-    let Some(relays) = relays else {
-        return mainline(dht, key).await?.ok_or_else(|| not_found(&encoded));
-    };
-    let (first, relayed) = tokio::join!(query(dht, key), relays.resolve(key));
-    if let Some(item) = &relayed.newest {
+    let (first, relayed) = tokio::join!(query(dht, key), relays);
+    let newest = relayed.and_then(|relayed| relayed.newest.clone());
+    if let Some(item) = &newest {
         debug!(
             key = encoded,
             sequence = item.seq(),
@@ -678,24 +732,25 @@ async fn resolve(gateway: &Gateway, dht: &Dht, key: &[u8; 32]) -> Result<Mutable
     }
     let first = match first {
         Ok(first) => first,
-        Err(error) => return relayed.newest.ok_or(error),
+        Err(error) => return newest.ok_or(error),
     };
     let first = match first {
         Query::Found(item) => {
-            return Ok(match relayed.newest {
+            return Ok(match newest {
                 Some(relayed) if relayed.seq() > item.seq() => relayed,
                 _ => item,
             });
         }
         empty => empty,
     };
-    if let Some(item) = relayed.newest {
+    if let Some(item) = newest {
         return Ok(item);
     }
+    let answered = relayed.is_some_and(|relayed| relayed.answered);
     match retry_after(first, || query(dht, key)).await {
         Ok(Some(item)) => Ok(item),
         Ok(None) => Err(not_found(&encoded)),
-        Err(error) if relayed.answered && error == NOT_CONNECTED => Err(not_found(&encoded)),
+        Err(error) if answered && error == NOT_CONNECTED => Err(not_found(&encoded)),
         Err(error) => Err(error),
     }
 }
@@ -717,14 +772,6 @@ fn not_found(encoded: &str) -> HttpError {
     )
 }
 
-/// Asks Mainline up to [`QUERY_ATTEMPTS`] times while lookups end empty.
-///
-/// Returns `Ok(None)` if nodes answered but none had a packet, and
-/// [`NOT_CONNECTED`] if no node answered any lookup.
-async fn mainline(dht: &Dht, key: &[u8; 32]) -> Result<Option<MutableItem>, HttpError> {
-    retry(|| query(dht, key)).await
-}
-
 /// The outcome of one Mainline query.
 #[derive(Debug)]
 enum Query {
@@ -735,16 +782,11 @@ enum Query {
     NoAnswer,
 }
 
-/// Repeats `lookup` with backoff while it finds nothing.
-async fn retry<F>(mut lookup: impl FnMut() -> F) -> Result<Option<MutableItem>, HttpError>
-where
-    F: Future<Output = Result<Query, HttpError>>,
-{
-    let first = lookup().await?;
-    retry_after(first, lookup).await
-}
-
-/// Continues [`retry`] after a first lookup that ended with `first`.
+/// Repeats `lookup` with backoff while it finds nothing, after a first one that ended with `first`.
+///
+/// Makes up to [`QUERY_ATTEMPTS`] lookups in all. Returns `Ok(None)` if nodes
+/// answered but none had a packet, and [`NOT_CONNECTED`] if no node answered
+/// any lookup.
 async fn retry_after<F>(
     first: Query,
     mut lookup: impl FnMut() -> F,
@@ -983,11 +1025,12 @@ mod tests {
         ));
     }
 
-    /// Runs [`retry`] over `outcomes`, one per lookup, in paused time.
+    /// Runs [`retry_after`] over `outcomes`, one per lookup, in paused time.
     async fn retry_over(outcomes: Vec<Query>) -> (Result<Option<MutableItem>, HttpError>, usize) {
         let mut outcomes = outcomes.into_iter();
-        let mut lookups = 0;
-        let result = retry(|| {
+        let first = outcomes.next().expect("a first outcome");
+        let mut lookups = 1;
+        let result = retry_after(first, || {
             lookups += 1;
             let outcome = outcomes.next().expect("no more lookups than outcomes");
             async move { Ok(outcome) }

@@ -14,6 +14,8 @@ use tracing::{debug, info, warn};
 
 /// How long one relay gets to answer.
 const RELAY_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long the other relays get once one has a packet.
+const RELAY_GRACE: Duration = Duration::from_millis(300);
 /// Largest relay answer: signature, sequence, and a BEP 44 value of 1000 bytes.
 const MAX_ANSWER: usize = 64 + 8 + 1000;
 
@@ -65,7 +67,8 @@ impl PkarrRelays {
 
     /// Returns what the relays answer for `key`.
     ///
-    /// Asks all relays at the same time.
+    /// Asks all relays at the same time. Once one has a packet, the others
+    /// get [`RELAY_GRACE`] to answer with a newer one.
     pub(crate) async fn resolve(&self, key: &[u8; 32]) -> Relayed {
         let name = z32::encode(key);
         let mut answers: FuturesUnordered<_> = self
@@ -74,11 +77,15 @@ impl PkarrRelays {
             .map(|url| self.ask(url, &name, key))
             .collect();
         let mut relayed = Relayed::default();
-        while let Some(answer) = answers.next().await {
+        let mut deadline = tokio::time::Instant::now() + RELAY_TIMEOUT;
+        while let Ok(Some(answer)) = tokio::time::timeout_at(deadline, answers.next()).await {
             let Ok(answer) = answer else {
                 continue;
             };
             relayed.answered = true;
+            if answer.is_some() {
+                deadline = deadline.min(tokio::time::Instant::now() + RELAY_GRACE);
+            }
             if let Some(item) = answer
                 && relayed
                     .newest

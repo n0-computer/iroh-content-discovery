@@ -11,10 +11,11 @@ use axum::{
     Router as HttpRouter,
     http::{HeaderMap, Uri, header},
 };
-use common::{Network, serve, within};
+use common::{Network, serve, temp_cache, within};
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
-use iroh_link_gateway::Gateway;
+use iroh_link_gateway::{Gateway, PkarrRelays};
 use iroh_link_proxy::{ALPN, Authority, Origins, ProxyRecord, UpstreamProxy};
+use iroh_mainline_endpoint_discovery::encode_signed_packet;
 use n0_mainline::{MutableItem, SigningKey};
 use reqwest::{Client, StatusCode, redirect::Policy};
 
@@ -32,6 +33,13 @@ async fn spawn_origin() -> SocketAddr {
     });
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     addr
+}
+
+async fn serve_routes(routes: HttpRouter) -> String {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    format!("http://{addr}")
 }
 
 async fn run() {
@@ -56,7 +64,11 @@ async fn run() {
     let packet = record.to_packet().unwrap().build_bytes_vec().unwrap();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
     let item = MutableItem::new(&key, &packet, now.as_micros() as i64, None);
-    network.node().put_mutable(item, None).await.unwrap();
+    network
+        .node()
+        .put_mutable(item.clone(), None)
+        .await
+        .unwrap();
 
     let endpoint = Endpoint::builder(presets::Minimal)
         .address_lookup(MemoryLookup::from_endpoint_info([upstream.addr()]))
@@ -92,6 +104,23 @@ async fn run() {
     assert!(!response.headers().contains_key(cors));
     let body = response.text().await.unwrap();
     assert_eq!(body, format!("{name}.pkarr.net /a?b=1 posted"));
+
+    // A relay's record is enough for a gateway that has not joined Mainline yet.
+    let (_dir, cache) = temp_cache().await;
+    let answer = encode_signed_packet(&item).unwrap()[32..].to_vec();
+    let relay = HttpRouter::new().fallback(move || async move { answer });
+    let relay = PkarrRelays::new([serve_routes(relay).await]).unwrap();
+    let early = Gateway::with_cache(endpoint.clone(), None, cache).with_pkarr_relays(relay);
+    let early: SocketAddr = serve(early)
+        .await
+        .trim_start_matches("http://")
+        .parse()
+        .unwrap();
+    let client_early = Client::builder().no_proxy().resolve(&host, early);
+    let client_early = client_early.build().unwrap();
+    let request = client_early.get(format!("http://{host}:{}/early", early.port()));
+    let response = request.send().await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
 
     router.shutdown().await.unwrap();
     let response = client.get(&site).send().await.unwrap();

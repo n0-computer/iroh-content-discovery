@@ -296,8 +296,15 @@ impl Gateway {
     /// The relays apply to every clone of the gateway.
     #[must_use]
     pub fn with_pkarr_relays(self, relays: PkarrRelays) -> Self {
-        *self.0.pkarr_relays.lock().expect("poisoned") = Some(relays);
+        self.set_pkarr_relays(Some(relays));
         self
+    }
+
+    /// Asks `relays` for Pkarr packets from now on, or none.
+    ///
+    /// See [`Gateway::with_pkarr_relays`]. This applies to every clone of the gateway.
+    pub fn set_pkarr_relays(&self, relays: Option<PkarrRelays>) {
+        *self.0.pkarr_relays.lock().expect("poisoned") = relays;
     }
 
     /// Returns the routes for blobs and paths inside collections, plus CORS preflight.
