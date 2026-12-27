@@ -23,7 +23,7 @@ use axum::{
     http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header},
     middleware::{Next, from_fn, map_request},
     response::{IntoResponse, Response},
-    routing::get,
+    routing::{any, get},
     serve::ListenerExt,
 };
 use bao_tree::{ChunkNum, ChunkRanges, io::fsm::BaoContentItem};
@@ -62,6 +62,7 @@ mod pkarr_relay;
 pub use pkarr_relay::PkarrRelays;
 mod provider_cache;
 mod providers;
+mod proxy;
 mod ranges;
 mod site;
 /// The cache crate, whose [`BlobCache`] the gateway stores content in.
@@ -95,6 +96,8 @@ const PROVIDER_RETRY: Duration = Duration::from_secs(10);
 /// Pause before the second provider lookup. It doubles before each later one.
 const PROVIDER_BACKOFF: Duration = Duration::from_secs(2);
 const READ_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long an idle connection to a site's endpoint stays open for the next page load.
+const SITE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 const SNIFF_BYTES: u64 = 8192;
 /// Maximum HashSeq size: one metadata hash and at most 32,767 file hashes.
 const MAX_COLLECTION_ROOT_BYTES: u64 = 1024 * 1024;
@@ -170,6 +173,8 @@ pub struct Gateway(Arc<Inner>);
 
 struct Inner {
     endpoint: Endpoint,
+    /// Connections to the endpoints of sites served over iroh.
+    proxy: iroh_link_proxy::DownstreamProxy,
     /// `None` until the caller has one, see [`Gateway::set_resolver`].
     resolver: tokio::sync::watch::Sender<Option<Resolver>>,
     /// HTTP relays asked together with Mainline for Pkarr packets.
@@ -256,7 +261,14 @@ impl Gateway {
     }
 
     fn build(endpoint: Endpoint, resolver: Option<Resolver>, local: Option<local::Local>) -> Self {
+        let pool = iroh_link_proxy::PoolOpts {
+            idle_timeout: SITE_IDLE_TIMEOUT,
+            ..Default::default()
+        };
         Self(Arc::new(Inner {
+            // The gateway's own host must not reach the publishers of sites.
+            proxy: iroh_link_proxy::DownstreamProxy::new(endpoint.clone(), pool)
+                .with_forwarded_host(false),
             endpoint,
             resolver: tokio::sync::watch::Sender::new(resolver),
             pkarr_relays: Mutex::default(),
@@ -301,6 +313,8 @@ impl Gateway {
     /// requests without the query, like a page's subresources, use them too.
     ///
     /// `/pkarr/{key}` resolves a signed HTTPS target and temporarily redirects.
+    /// A key naming a site served over iroh forwards every request to the
+    /// site's endpoint.
     ///
     /// Requests to `http://{z32}.blake3.localhost/{path}` and
     /// `http://{z32}.pkarr.localhost/{path}` are handled like the matching
@@ -308,9 +322,9 @@ impl Gateway {
     /// paths themselves are sandboxed, since they all share one origin.
     pub fn router(&self) -> Router {
         let routes = Router::new()
-            .route("/pkarr/{key}", get(pkarr_redirect::redirect))
-            .route("/pkarr/{key}/", get(pkarr_redirect::redirect))
-            .route("/pkarr/{key}/{*path}", get(pkarr_redirect::redirect))
+            .route("/pkarr/{key}", any(pkarr_redirect::redirect))
+            .route("/pkarr/{key}/", any(pkarr_redirect::redirect))
+            .route("/pkarr/{key}/{*path}", any(pkarr_redirect::redirect))
             .route("/blake3/{hash}", get(blob))
             .route("/blake3/{hash}/", get(collection_root))
             .route("/blake3/{hash}/{*path}", get(collection_path))

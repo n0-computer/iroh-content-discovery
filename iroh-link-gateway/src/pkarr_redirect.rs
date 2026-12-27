@@ -9,11 +9,12 @@ use std::{
 
 use axum::{
     Extension,
-    extract::{OriginalUri, State},
+    extract::{OriginalUri, Request, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
 use iroh_blobs::Hash;
+use iroh_link_proxy::ProxyRecord;
 use n0_future::{StreamExt, task::AbortOnDropHandle};
 use simple_dns::{
     CLASS, Packet,
@@ -29,7 +30,7 @@ use crate::{
     PATH_NOT_FOUND, PkarrName, Root, Subdomain, collection_entry, collection_file,
     error_page::RETRY_SOON,
     local::{Stored, offline_record_tag, record_tag},
-    parse_hash, serve_path, serve_root,
+    parse_hash, proxy, serve_path, serve_root,
 };
 
 /// Targets under this domain name content this gateway can serve itself.
@@ -58,7 +59,7 @@ const QUERY_ATTEMPTS: u32 = 3;
 const QUERY_BACKOFF: Duration = Duration::from_secs(1);
 
 /// Shortest time between two warnings about the same Mainline failure.
-const WARN_INTERVAL: Duration = Duration::from_secs(60);
+pub(crate) const WARN_INTERVAL: Duration = Duration::from_secs(60);
 
 /// When a browser tries again after Mainline had no packet.
 const RETRY_NOT_FOUND: Duration = Duration::from_secs(30);
@@ -185,9 +186,9 @@ pub(crate) async fn redirect(
     State(gateway): State<Gateway>,
     OriginalUri(uri): OriginalUri,
     subdomain: Option<Extension<Subdomain>>,
-    method: Method,
-    headers: HeaderMap,
+    request: Request,
 ) -> Result<Response, HttpError> {
+    let (method, headers) = (request.method().clone(), request.headers().clone());
     // Keep the original escaping, including encoded slashes and query values.
     let rest = uri
         .path()
@@ -254,6 +255,35 @@ pub(crate) async fn redirect(
             &packet,
             Instant::now(),
         );
+    }
+    // A site served over iroh takes precedence, so a publisher can keep an
+    // HTTPS target for gateways that cannot forward. It needs an origin of
+    // its own, so a request by path goes to the key's host.
+    let site = name
+        .app
+        .is_none()
+        .then(|| ProxyRecord::from_packet(&packet, &key));
+    if let Some(record) = site.flatten() {
+        let target = match uri.query() {
+            Some(query) => format!("{path}?{query}"),
+            None => path,
+        };
+        if subdomain.is_none() {
+            let port = headers
+                .get(header::HOST)
+                .and_then(|host| host.to_str().ok()?.rsplit_once(':')?.1.parse::<u16>().ok())
+                .map_or(String::new(), |port| format!(":{port}"));
+            let location = format!("http://{encoded}.pkarr.localhost{port}{target}");
+            let no_store = (header::CACHE_CONTROL, "no-store".to_owned());
+            let headers = [(header::LOCATION, location), no_store];
+            return Ok((StatusCode::TEMPORARY_REDIRECT, headers).into_response());
+        }
+        let (site, public_host) = (record.endpoint_authority(), record.public_host());
+        return Ok(proxy::forward(&gateway, &site, &public_host, &target, request).await);
+    }
+    if method != Method::GET && method != Method::HEAD {
+        let allow = [(header::ALLOW, "GET, HEAD")];
+        return Ok((StatusCode::METHOD_NOT_ALLOWED, allow).into_response());
     }
     let authority = target(&packet, &name.record_name()).ok_or_else(|| {
         info!(%name, "Pkarr packet has no usable target for this name");

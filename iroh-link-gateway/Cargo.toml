@@ -54,6 +54,8 @@ iroh.workspace = true
 iroh-blobs.workspace = true
 iroh-blobs-cache = { version = "0.2.0", path = "../iroh-blobs-cache" }
 iroh-mainline-endpoint-discovery = { version = "0.2.0", path = "../iroh-mainline-endpoint-discovery" }
+iroh-link-proxy = { version = "0.2.0", path = "../iroh-link-proxy", default-features = false, features = ["downstream"] }
+http-body-util = "0.1"
 lru = "0.19"
 mime_classifier = "0.0.1"
 mime_guess = "2"
@@ -82,6 +84,7 @@ plist = { version = "1", optional = true }
 windows-sys = { version = "0.61", optional = true, features = ["Win32_Foundation", "Win32_System_Console"] }
 
 [dev-dependencies]
+iroh-link-proxy = { version = "0.2.0", path = "../iroh-link-proxy" }
 tempfile = "3"
 udp-addr-index = { version = "0.2.0", path = "../udp-addr-index" }
 reqwest = { version = "0.13", default-features = false, features = ["stream"] }
