@@ -12,7 +12,7 @@ use std::{
 
 use clap::Parser;
 use iroh::endpoint::presets;
-use iroh_link_gateway::{Gateway, PkarrRelays, open_cache};
+use iroh_link_gateway::{Gateway, PkarrRelays, STORE_GC_INTERVAL, open_cache};
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver};
 use n0_daemon::{Daemon, DaemonCommand, DaemonCtx, Scope};
 use n0_error::{Result, StdResultExt};
@@ -29,7 +29,6 @@ mod tls;
 
 const NAME: &str = "iroh-link-public-gateway";
 const CONFIG: &str = "gateway.toml";
-const STORE_GC_INTERVAL: Duration = Duration::from_secs(600);
 const INDEX_RETRY: Duration = Duration::from_secs(20);
 
 /// Serves chosen iroh sites to ordinary browsers, under a domain of yours.
@@ -62,7 +61,7 @@ fn main() -> Result<()> {
         std::process::exit(outcome.exit_code());
     }
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
-        "info,iroh=warn,n0_mainline=warn,iroh_link_public_gateway=info,iroh_link_gateway=info"
+        "info,iroh=warn,iroh_blobs_cache=info,n0_mainline=warn,iroh_link_public_gateway=info,iroh_link_gateway=info"
             .into()
     });
     tracing_subscriber::fmt().with_env_filter(filter).init();
