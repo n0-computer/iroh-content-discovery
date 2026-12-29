@@ -13,7 +13,7 @@ use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, pr
 use iroh_blobs::{
     BlobsProtocol, Hash,
     format::collection::Collection,
-    provider::events::{EventMask, EventSender, ProviderMessage, RequestMode},
+    provider::events::{ConnectMode, EventMask, EventSender, ProviderMessage, RequestMode},
     store::mem::MemStore,
 };
 use iroh_link_gateway::{
@@ -60,6 +60,27 @@ impl Provider {
                     if lists {
                         tokio::time::sleep(delay).await;
                     }
+                    message.tx.send(Ok(())).await.ok();
+                });
+            }
+        });
+        Self::with_events(MemStore::new(), Some(events)).await
+    }
+
+    /// Returns a provider that takes `delay` to accept each connection.
+    pub async fn slow_to_connect(delay: Duration) -> Self {
+        let mask = EventMask {
+            connected: ConnectMode::Intercept,
+            ..EventMask::DEFAULT
+        };
+        let (events, mut messages) = EventSender::channel(16, mask);
+        tokio::spawn(async move {
+            while let Some(message) = messages.recv().await {
+                let ProviderMessage::ClientConnected(message) = message else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    tokio::time::sleep(delay).await;
                     message.tx.send(Ok(())).await.ok();
                 });
             }

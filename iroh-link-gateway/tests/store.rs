@@ -18,8 +18,8 @@ const BIG: usize = 6 * 1024 * 1024 + 123;
 const PART: usize = 100 * 1024;
 /// A cache limit that the content of the tests does not fit in.
 const SMALL_LIMIT: u64 = 1024 * 1024;
-/// Longer than the gateway's five seconds for probing a collection.
-const SLOW_LIST: Duration = Duration::from_secs(6);
+/// Longer than the five seconds the gateway once gave a provider.
+const SLOW: Duration = Duration::from_secs(6);
 
 #[tokio::test]
 async fn served_content_is_cached_and_served_offline() {
@@ -127,7 +127,7 @@ async fn served_content_is_cached_and_served_offline() {
 #[tokio::test]
 async fn a_folder_slow_to_list_is_served_as_a_folder() {
     within(60, async {
-        let provider = Provider::slow_to_list(SLOW_LIST).await;
+        let provider = Provider::slow_to_list(SLOW).await;
         let page = provider.add(&b"<p>slow</p>"[..]).await;
         let site = provider.collection(&[("index.html", page)]).await;
         let (_dir, cache) = temp_cache().await;
@@ -138,6 +138,71 @@ async fn a_folder_slow_to_list_is_served_as_a_folder() {
         let body = get(&format!("{base}/blake3/{hash}?{}", provider.hint())).await;
 
         assert_eq!(body.as_ref(), b"<p>slow</p>");
+        close(&cache).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_folder_of_a_provider_slow_to_connect_is_served_as_a_folder() {
+    within(60, async {
+        let provider = Provider::slow_to_connect(SLOW).await;
+        let page = provider.add(&b"<p>late</p>"[..]).await;
+        let root = provider.collection(&[("index.html", page)]).await;
+        let (_dir, cache) = temp_cache().await;
+        // The store has the root, but not the name list.
+        let root_bytes = provider.store.get_bytes(root).await.unwrap();
+        let _tag = cache
+            .store()
+            .add_bytes(root_bytes)
+            .temp_tag()
+            .await
+            .unwrap();
+        let endpoint = provider.client().await;
+        let base = serve(Gateway::with_cache(endpoint, None, cache.clone())).await;
+        let hash = z32::encode(root.as_bytes());
+
+        let body = get(&format!("{base}/blake3/{hash}?{}", provider.hint())).await;
+
+        assert_eq!(body.as_ref(), b"<p>late</p>");
+        close(&cache).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_folder_of_a_provider_slow_to_connect_is_saved_as_a_folder() {
+    within(60, async {
+        let provider = Provider::slow_to_connect(SLOW).await;
+        let page = provider.add(&b"<p>late</p>"[..]).await;
+        let root = provider.collection(&[("index.html", page)]).await;
+        let (_dir, cache) = temp_cache().await;
+        let root_bytes = provider.store.get_bytes(root).await.unwrap();
+        let _tag = cache
+            .store()
+            .add_bytes(root_bytes)
+            .temp_tag()
+            .await
+            .unwrap();
+        let endpoint = provider.client().await;
+        let gateway = Gateway::with_cache(endpoint, None, cache.clone());
+        let base = serve(gateway.clone()).await;
+        let hash = z32::encode(root.as_bytes());
+        // Names the provider, without reading anything from it.
+        get_with(
+            &format!("{base}/blake3/{hash}?download&{}", provider.hint()),
+            header::RANGE,
+            "bytes=0-31",
+        )
+        .await;
+        let site = Site::Content(root);
+
+        gateway.set_offline(&site, true).await.unwrap();
+
+        until_offline(&gateway, &site).await;
+        let tags = cache.store().tags();
+        let tagged = tags.get(format!("offline/{site}")).await.unwrap().unwrap();
+        assert_eq!(tagged.hash_and_format(), HashAndFormat::hash_seq(root));
         close(&cache).await;
     })
     .await;
