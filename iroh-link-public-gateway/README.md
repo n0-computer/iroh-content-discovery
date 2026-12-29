@@ -26,6 +26,18 @@ Let's Encrypt gives wildcard certificates only over DNS, which this program does
 not do. With `wildcard = true` it uses the files `cert` and `key` instead, read
 once at the start.
 
+## Behind a reverse proxy
+
+With `tls = false` the gateway serves plain HTTP, at `127.0.0.1:8080` unless
+`http` names another address, and needs no certificates. The proxy in front has
+to pass on the `Host` header and WebSocket upgrades, for example with Caddy:
+
+```text
+docs.example.org, team.example.org {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
 ## Passwords
 
 A site with `auth` asks for a user and a password (HTTP Basic). The file is in

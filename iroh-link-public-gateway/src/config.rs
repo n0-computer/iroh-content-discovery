@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    net::{Ipv6Addr, SocketAddr},
+    net::{Ipv4Addr, Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -16,6 +16,9 @@ use serde::Deserialize;
 pub(crate) struct Config {
     /// The domain under which each site gets its subdomain.
     pub(crate) domain: String,
+    /// Whether to serve HTTPS, or plain HTTP for a reverse proxy that does it.
+    #[serde(default = "default_tls")]
+    pub(crate) tls: bool,
     /// Whether `cert` and `key` hold a certificate for `*.domain`, instead of one from Let's Encrypt per site.
     #[serde(default)]
     pub(crate) wildcard: bool,
@@ -39,9 +42,8 @@ pub(crate) struct Config {
     pub(crate) pkarr_relays: Vec<String>,
     #[serde(default = "default_https")]
     pub(crate) https: SocketAddr,
-    /// Address that redirects plain HTTP to HTTPS.
-    #[serde(default = "default_http")]
-    pub(crate) http: SocketAddr,
+    /// Address that redirects to HTTPS, or serves the sites without `tls`.
+    http: Option<SocketAddr>,
     /// The sites by their short name, which is their subdomain.
     pub(crate) sites: BTreeMap<String, Site>,
 }
@@ -76,11 +78,21 @@ fn default_https() -> SocketAddr {
     (Ipv6Addr::UNSPECIFIED, 443).into()
 }
 
-fn default_http() -> SocketAddr {
-    (Ipv6Addr::UNSPECIFIED, 80).into()
+fn default_tls() -> bool {
+    true
 }
 
 impl Config {
+    /// Returns the address for plain HTTP.
+    ///
+    /// Without `tls` it is local by default: passwords would cross the network readable.
+    pub(crate) fn http(&self) -> SocketAddr {
+        self.http.unwrap_or_else(|| match self.tls {
+            true => (Ipv6Addr::UNSPECIFIED, 80).into(),
+            false => (Ipv4Addr::LOCALHOST, 8080).into(),
+        })
+    }
+
     /// Reads and checks the file at `path`.
     pub(crate) fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
@@ -97,6 +109,10 @@ impl Config {
         ensure_any!(
             config.wildcard == (config.cert.is_some() && config.key.is_some()),
             "`wildcard = true` needs `cert` and `key`, and they need it"
+        );
+        ensure_any!(
+            config.tls || !config.wildcard,
+            "`wildcard` is for certificates, and `tls = false` uses none"
         );
         let paths = [
             Some(&mut config.state),
@@ -177,7 +193,17 @@ mod tests {
             .map(|auth| &*auth.htpasswd);
         assert_eq!(auth, Some(Path::new("/etc/gateway/team.htpasswd")));
         assert_eq!(config.state, Path::new("/etc/gateway/state"));
-        assert_eq!(config.https.port(), 443);
+        assert_eq!((config.https.port(), config.http().port()), (443, 80));
+    }
+
+    #[test]
+    fn without_tls_it_is_local_unless_told_otherwise() {
+        let site = "[sites.docs]\nlink = \"KEY\"";
+        let config = parse(&format!("domain = \"a.b\"\ntls = false\n{site}")).unwrap();
+        assert_eq!(config.http().to_string(), "127.0.0.1:8080");
+        let http = "http = \"0.0.0.0:81\"";
+        let config = parse(&format!("domain = \"a.b\"\ntls = false\n{http}\n{site}")).unwrap();
+        assert_eq!(config.http().to_string(), "0.0.0.0:81");
     }
 
     #[test]

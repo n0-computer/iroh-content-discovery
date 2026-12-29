@@ -113,7 +113,11 @@ async fn start(path: Option<PathBuf>, is_setup: bool, ctx: DaemonCtx) -> Result<
 }
 
 async fn run(config: Config, sites: serve::Sites, ctx: DaemonCtx) -> Result<()> {
-    let (https, http) = (bind(config.https).await?, bind(config.http).await?);
+    let http = bind(config.http()).await?;
+    let https = match config.tls {
+        true => Some(bind(config.https).await?),
+        false => None,
+    };
     let endpoint = iroh::Endpoint::bind(presets::N0).await?;
     let cache = CacheConfig::new(config.cache_mib.saturating_mul(1024 * 1024));
     let cache = open_cache(&config.state.join("cache"), cache, STORE_GC_INTERVAL).await?;
@@ -121,15 +125,26 @@ async fn run(config: Config, sites: serve::Sites, ctx: DaemonCtx) -> Result<()> 
     if !config.pkarr_relays.is_empty() {
         gateway = gateway.with_pkarr_relays(PkarrRelays::new(&config.pkarr_relays)?);
     }
-    let tls = Tls::new(&config, sites.keys().cloned().collect())?;
     for (host, site) in sites.iter() {
         let is_open = site.users.is_none();
-        info!(is_open, "https://{host} serves {}", site.public_host);
+        info!(is_open, "{host} serves {}", site.public_host);
     }
     let router = serve::router(sites.clone(), gateway.router());
+    let serving = async {
+        let Some(https) = https else {
+            tls::serve(http, None, router).await;
+            return Ok::<_, n0_error::AnyError>(());
+        };
+        let tls = Tls::new(&config, sites.keys().cloned().collect())?;
+        let redirect = serve::redirect_router(sites);
+        tokio::join!(
+            tls::serve(https, Some(tls), router),
+            tls::serve(http, None, redirect)
+        );
+        Ok(())
+    };
     tokio::select! {
-        () = tls::serve(https, Some(tls), router) => {}
-        () = tls::serve(http, None, serve::redirect_router(sites)) => {}
+        result = serving => result?,
         result = discover(&gateway) => result?,
         () = ctx.shutdown_token().cancelled() => info!("stopping"),
     }

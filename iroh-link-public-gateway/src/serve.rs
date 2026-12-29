@@ -73,10 +73,19 @@ async fn serve(State((sites, gateway)): State<(Sites, Router)>, mut request: Req
     for name in forwarded {
         request.headers_mut().remove(name);
     }
-    let own = format!("https://{host}");
+    // With its port, as in the browser. Behind a reverse proxy only the browser knows the scheme.
+    let own = request.uri().authority().map(|own| own.to_string());
+    let own = own.or_else(|| {
+        let host = request.headers().get(header::HOST)?;
+        Some(host.to_str().ok()?.to_owned())
+    });
+    let own = own.unwrap_or_else(|| host.clone());
     let inner = format!("http://{}", site.inner_host);
     for name in [header::ORIGIN, header::REFERER] {
-        replace_origin(request.headers_mut(), name, &own, &inner);
+        for scheme in ["https", "http"] {
+            let own = format!("{scheme}://{own}");
+            replace_origin(request.headers_mut(), name.clone(), &own, &inner);
+        }
     }
     let Ok(inner_host) = HeaderValue::try_from(&site.inner_host) else {
         return StatusCode::INTERNAL_SERVER_ERROR.into_response();
@@ -90,7 +99,8 @@ async fn serve(State((sites, gateway)): State<(Sites, Router)>, mut request: Req
     let Ok(mut response) = gateway.oneshot(request).await;
     let public = format!("https://{}", site.public_host);
     for theirs in [&inner, &public] {
-        replace_origin(response.headers_mut(), header::LOCATION, theirs, &own);
+        // Relative, so that it fits any port and any reverse proxy.
+        replace_origin(response.headers_mut(), header::LOCATION, theirs, "");
     }
     response.map(Body::new)
 }
@@ -128,7 +138,14 @@ fn replace_origin(headers: &mut HeaderMap, name: header::HeaderName, from: &str,
         .get(&name)
         .and_then(|value| value.to_str().ok()?.strip_prefix(from))
         .filter(|rest| rest.is_empty() || rest.starts_with(['/', '?', '#']))
-        .and_then(|rest| HeaderValue::try_from(format!("{to}{rest}")).ok());
+        .and_then(|rest| {
+            let slash = if to.is_empty() && !rest.starts_with('/') {
+                "/"
+            } else {
+                ""
+            };
+            HeaderValue::try_from(format!("{to}{slash}{rest}")).ok()
+        });
     if let Some(value) = replaced {
         headers.insert(name, value);
     }
@@ -186,7 +203,7 @@ mod tests {
         let router = router(sites(None), echo());
         let headers = [
             ("host", "Docs.a.b:443"),
-            ("origin", "https://docs.a.b"),
+            ("origin", "https://Docs.a.b:443"),
             ("authorization", "Bearer own"),
             ("x-forwarded-host", "evil"),
         ];
@@ -194,7 +211,7 @@ mod tests {
         let inner = "key.pkarr.localhost";
         assert_eq!(body, format!("/x?y=1 {inner} http://{inner} Bearer own -"));
         let location = &response.headers()[header::LOCATION];
-        assert_eq!(location, "https://docs.a.b/next");
+        assert_eq!(location, "/next");
         // With HTTP/2 the host is in the URI.
         let (_, body) = ask(&router, "https://docs.a.b/x?debug", &[]).await;
         assert_eq!(body, format!("/x {inner} - - -"));

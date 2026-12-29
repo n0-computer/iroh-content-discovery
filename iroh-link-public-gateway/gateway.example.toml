@@ -8,6 +8,14 @@ domain = "sites.example.org"
 # cert = "fullchain.pem"
 # key = "privkey.pem"
 
+# Behind a reverse proxy that does TLS (it has to pass the Host header on):
+# tls = false
+# http = "127.0.0.1:8080"
+
+# Other ports, if something else forwards 443 and 80 to them:
+# https = "[::]:8443"
+# http = "[::]:8080"
+
 # email = "you@example.org"   # where Let's Encrypt may write to
 # staging = true              # certificates for tests, which browsers refuse
 # state = "state"             # folder for certificates and cached content
