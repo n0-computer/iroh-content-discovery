@@ -2,7 +2,7 @@
 
 use std::{
     collections::BTreeMap,
-    net::SocketAddr,
+    net::{Ipv6Addr, SocketAddr},
     path::{Path, PathBuf},
 };
 
@@ -73,11 +73,11 @@ fn default_cache_mib() -> u64 {
 }
 
 fn default_https() -> SocketAddr {
-    ([0, 0, 0, 0], 443).into()
+    (Ipv6Addr::UNSPECIFIED, 443).into()
 }
 
 fn default_http() -> SocketAddr {
-    ([0, 0, 0, 0], 80).into()
+    (Ipv6Addr::UNSPECIFIED, 80).into()
 }
 
 impl Config {

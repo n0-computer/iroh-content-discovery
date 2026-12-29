@@ -6,9 +6,9 @@ at `https://<name>.<your domain>`. It serves both kinds of sites that
 Nothing else is reachable through it.
 
 ```sh
-cp gateway.example.toml gateway.toml          # and edit it
-iroh-link-public-gateway --setup              # asks for the missing passwords
-iroh-link-public-gateway gateway.toml         # asks too, if one is missing
+cp gateway.example.toml gateway.toml   # and edit it
+iroh-link-public-gateway --setup       # asks for the missing passwords
+sudo iroh-link-public-gateway          # serves; root is for ports 80 and 443
 ```
 
 [`gateway.example.toml`](gateway.example.toml) shows every setting. Paths are
@@ -19,7 +19,8 @@ relative to the file.
 By default each site gets its own certificate from Let's Encrypt, over port 443
 (TLS-ALPN-01). A record for `<name>.<domain>` or for `*.<domain>` has to point at
 the server; no access to the DNS server is needed. The names of the sites then
-appear in the public certificate logs.
+appear in the public certificate logs. If the name has an IPv6 address too,
+that one has to reach the server as well.
 
 Let's Encrypt gives wildcard certificates only over DNS, which this program does
 not do. With `wildcard = true` it uses the files `cert` and `key` instead, read
@@ -33,17 +34,15 @@ afterwards. The password is not passed on to the site.
 
 ## As a service
 
-```ini
-[Service]
-WorkingDirectory=/var/lib/iroh-gateway
-ExecStart=/usr/local/bin/iroh-link-public-gateway gateway.toml
-DynamicUser=yes
-StateDirectory=iroh-gateway
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-Restart=on-failure
+The service runs without root, and keeps everything in one folder:
 
-[Install]
-WantedBy=multi-user.target
+```sh
+sudo mkdir -p /var/lib/iroh-link-public-gateway
+sudo cp gateway.toml *.htpasswd /var/lib/iroh-link-public-gateway/
+sudo iroh-link-public-gateway daemon install
+sudo iroh-link-public-gateway daemon logs -f
 ```
 
-Run `--setup` in a terminal first: a service cannot ask for passwords.
+A service cannot ask for passwords. After adding a site to that file, run
+`sudo iroh-link-public-gateway --setup --config <the file>` and
+`sudo iroh-link-public-gateway daemon restart`.

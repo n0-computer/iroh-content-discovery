@@ -134,6 +134,15 @@ fn save(path: &Path, user: &str, password: &str) -> Result<()> {
         .open(path)
         .with_std_context(|_| format!("cannot write {}", path.display()))?;
     writeln!(file, "{user}:{hash}")?;
+    // Root may write it for the service, which owns the folder and has to read it.
+    #[cfg(unix)]
+    if let Some(dir) = path.parent().filter(|dir| !dir.as_os_str().is_empty()) {
+        use std::os::unix::fs::{MetadataExt, fchown};
+        let (dir, own) = (dir.metadata()?, file.metadata()?);
+        if (dir.uid(), dir.gid()) != (own.uid(), own.gid()) {
+            fchown(&file, Some(dir.uid()), Some(dir.gid()))?;
+        }
+    }
     Ok(())
 }
 

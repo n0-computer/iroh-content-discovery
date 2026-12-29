@@ -2,12 +2,19 @@
 //!
 //! See the README for the configuration file.
 
-use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashMap,
+    net::{Ipv4Addr, SocketAddr},
+    path::PathBuf,
+    sync::Arc,
+    time::Duration,
+};
 
 use clap::Parser;
 use iroh::endpoint::presets;
 use iroh_link_gateway::{Gateway, PkarrRelays, iroh_blobs_cache::CacheConfig, open_cache};
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver};
+use n0_daemon::{Daemon, DaemonCommand, DaemonCtx, Scope};
 use n0_error::{Result, StdResultExt};
 use n0_mainline::Dht;
 use tokio::net::TcpListener;
@@ -20,30 +27,69 @@ mod config;
 mod serve;
 mod tls;
 
+const NAME: &str = "iroh-link-public-gateway";
+const CONFIG: &str = "gateway.toml";
 const STORE_GC_INTERVAL: Duration = Duration::from_secs(600);
 const INDEX_RETRY: Duration = Duration::from_secs(20);
 
 /// Serves chosen iroh sites to ordinary browsers, under a domain of yours.
 #[derive(Debug, Parser)]
-#[command(version)]
+#[command(version, args_conflicts_with_subcommands = true)]
 struct Args {
     /// The configuration file.
-    #[arg(default_value = "gateway.toml")]
-    config: PathBuf,
+    ///
+    /// Default: `gateway.toml` in this folder, or in the data folder of the service.
+    #[arg(long)]
+    config: Option<PathBuf>,
     /// Check the file, ask for the missing passwords and stop.
     #[arg(long)]
     setup: bool,
+    #[command(subcommand)]
+    command: Option<Command>,
 }
 
-#[tokio::main]
-async fn main() -> Result<()> {
+#[derive(Debug, clap::Subcommand)]
+enum Command {
+    /// Install and control the gateway as a service.
+    #[command(subcommand)]
+    Daemon(DaemonCommand),
+}
+
+fn main() -> Result<()> {
     let args = Args::parse();
+    if let Some(Command::Daemon(command)) = args.command {
+        let outcome = command.run(&daemon())?;
+        std::process::exit(outcome.exit_code());
+    }
     let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
         "info,iroh=warn,n0_mainline=warn,iroh_link_public_gateway=info,iroh_link_gateway=info"
             .into()
     });
     tracing_subscriber::fmt().with_env_filter(filter).init();
-    let config = Config::load(&args.config)?;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(daemon().serve(move |ctx| start(args.config, args.setup, ctx)))
+}
+
+/// Returns the service, which needs no root and keeps all its files in its data folder.
+fn daemon() -> Daemon {
+    Daemon::new(NAME)
+        .identifier("computer.n0.iroh-link-public-gateway")
+        .description("Serves iroh sites to ordinary browsers")
+        .version(env!("CARGO_PKG_VERSION"))
+        .default_scope(Scope::System)
+        .start_record(true)
+        .sandbox(true)
+        .dynamic_user(true)
+}
+
+async fn start(path: Option<PathBuf>, is_setup: bool, ctx: DaemonCtx) -> Result<()> {
+    let path = path.unwrap_or_else(|| match ctx.dirs().filter(|_| ctx.scope().is_some()) {
+        Some(dirs) => dirs.data.join(CONFIG),
+        None => CONFIG.into(),
+    });
+    let config = Config::load(&path)?;
     let mut sites = HashMap::new();
     for (name, site) in &config.sites {
         let key = site.name()?;
@@ -59,18 +105,14 @@ async fn main() -> Result<()> {
         };
         sites.insert(format!("{name}.{}", config.domain), site);
     }
-    if args.setup {
-        println!("{} is fine: {} sites", args.config.display(), sites.len());
+    if is_setup {
+        println!("{} is fine: {} sites", path.display(), sites.len());
         return Ok(());
     }
-    run(config, Arc::new(sites)).await
+    run(config, Arc::new(sites), ctx).await
 }
 
-async fn run(config: Config, sites: serve::Sites) -> Result<()> {
-    let bind = async |addr| {
-        let listener = TcpListener::bind(addr).await;
-        listener.with_std_context(|_| format!("cannot listen on {addr}"))
-    };
+async fn run(config: Config, sites: serve::Sites, ctx: DaemonCtx) -> Result<()> {
     let (https, http) = (bind(config.https).await?, bind(config.http).await?);
     let endpoint = iroh::Endpoint::bind(presets::N0).await?;
     let cache = CacheConfig::new(config.cache_mib.saturating_mul(1024 * 1024));
@@ -89,7 +131,7 @@ async fn run(config: Config, sites: serve::Sites) -> Result<()> {
         () = tls::serve(https, Some(tls), router) => {}
         () = tls::serve(http, None, serve::redirect_router(sites)) => {}
         result = discover(&gateway) => result?,
-        () = shutdown() => info!("stopping"),
+        () = ctx.shutdown_token().cancelled() => info!("stopping"),
     }
     endpoint.close().await;
     if let Err(error) = cache.shutdown().await {
@@ -117,19 +159,11 @@ async fn discover(gateway: &Gateway) -> Result<()> {
     std::future::pending().await
 }
 
-async fn shutdown() {
-    #[cfg(unix)]
-    let terminate = async {
-        use tokio::signal::unix::{SignalKind, signal};
-        match signal(SignalKind::terminate()) {
-            Ok(mut signal) => drop(signal.recv().await),
-            Err(_) => std::future::pending().await,
-        }
-    };
-    #[cfg(not(unix))]
-    let terminate = std::future::pending::<()>();
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = terminate => {}
+/// Listens on `addr`, or on IPv4 only if `addr` is `[::]` and the machine has no IPv6.
+async fn bind(addr: SocketAddr) -> Result<TcpListener> {
+    let mut listener = TcpListener::bind(addr).await;
+    if listener.is_err() && addr.is_ipv6() && addr.ip().is_unspecified() {
+        listener = TcpListener::bind((Ipv4Addr::UNSPECIFIED, addr.port())).await;
     }
+    listener.with_std_context(|_| format!("cannot listen on {addr}"))
 }
