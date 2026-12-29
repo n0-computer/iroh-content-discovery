@@ -18,6 +18,8 @@ const BIG: usize = 6 * 1024 * 1024 + 123;
 const PART: usize = 100 * 1024;
 /// A cache limit that the content of the tests does not fit in.
 const SMALL_LIMIT: u64 = 1024 * 1024;
+/// Longer than the gateway's five seconds for probing a collection.
+const SLOW_LIST: Duration = Duration::from_secs(6);
 
 #[tokio::test]
 async fn served_content_is_cached_and_served_offline() {
@@ -117,6 +119,25 @@ async fn served_content_is_cached_and_served_offline() {
         let base = serve(Gateway::with_cache(endpoint, None, cache.clone())).await;
         let wasm = get(&format!("{base}/blake3/{hash}/app.wasm")).await;
         assert_eq!(wasm.as_ref(), big.as_slice());
+        close(&cache).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_folder_slow_to_list_is_served_as_a_folder() {
+    within(60, async {
+        let provider = Provider::slow_to_list(SLOW_LIST).await;
+        let page = provider.add(&b"<p>slow</p>"[..]).await;
+        let site = provider.collection(&[("index.html", page)]).await;
+        let (_dir, cache) = temp_cache().await;
+        let endpoint = provider.client().await;
+        let base = serve(Gateway::with_cache(endpoint, None, cache.clone())).await;
+        let hash = z32::encode(site.as_bytes());
+
+        let body = get(&format!("{base}/blake3/{hash}?{}", provider.hint())).await;
+
+        assert_eq!(body.as_ref(), b"<p>slow</p>");
         close(&cache).await;
     })
     .await;

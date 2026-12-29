@@ -10,7 +10,12 @@ use std::{
 };
 
 use iroh::{Endpoint, address_lookup::memory::MemoryLookup, endpoint::presets, protocol::Router};
-use iroh_blobs::{BlobsProtocol, Hash, format::collection::Collection, store::mem::MemStore};
+use iroh_blobs::{
+    BlobsProtocol, Hash,
+    format::collection::Collection,
+    provider::events::{EventMask, EventSender, ProviderMessage, RequestMode},
+    store::mem::MemStore,
+};
 use iroh_link_gateway::{
     Gateway, Offline, Site, SiteInfo,
     iroh_blobs_cache::{BlobCache, CacheConfig},
@@ -31,8 +36,39 @@ pub struct Provider {
 
 impl Provider {
     pub async fn new() -> Self {
+        Self::with_events(MemStore::new(), None).await
+    }
+
+    /// Returns a provider answering requests for a name list only after `delay`.
+    pub async fn slow_to_list(delay: Duration) -> Self {
+        let mask = EventMask {
+            get: RequestMode::Intercept,
+            ..EventMask::DEFAULT
+        };
+        let (events, mut messages) = EventSender::channel(16, mask);
+        tokio::spawn(async move {
+            while let Some(message) = messages.recv().await {
+                let ProviderMessage::GetRequestReceived(message) = message else {
+                    continue;
+                };
+                let lists = message
+                    .request
+                    .ranges
+                    .iter_non_empty_infinite()
+                    .any(|(offset, _)| offset == 1);
+                tokio::spawn(async move {
+                    if lists {
+                        tokio::time::sleep(delay).await;
+                    }
+                    message.tx.send(Ok(())).await.ok();
+                });
+            }
+        });
+        Self::with_events(MemStore::new(), Some(events)).await
+    }
+
+    async fn with_events(store: MemStore, events: Option<EventSender>) -> Self {
         let _ = rustls::crypto::ring::default_provider().install_default();
-        let store = MemStore::new();
         let endpoint = Endpoint::builder(presets::Minimal)
             .bind_addr("127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap())
             .unwrap()
@@ -40,7 +76,7 @@ impl Provider {
             .await
             .unwrap();
         let router = Router::builder(endpoint.clone())
-            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, None))
+            .accept(iroh_blobs::ALPN, BlobsProtocol::new(&store, events))
             .spawn();
         Self {
             store,
