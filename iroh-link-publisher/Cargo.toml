@@ -1,0 +1,39 @@
+[package]
+name = "iroh-link-publisher"
+description = "Publish folders and local servers as pkarr.net sites, from one config file"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+publish = false
+
+[dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
+clap.workspace = true
+iroh.workspace = true
+iroh-blobs.workspace = true
+iroh-dns = "1"
+iroh-link-proxy = { version = "0.2.0", path = "../iroh-link-proxy", default-features = false, features = ["upstream"] }
+iroh-mainline-endpoint-discovery = { version = "0.2.0", path = "../iroh-mainline-endpoint-discovery" }
+mime_guess = "2"
+n0-daemon = { git = "https://github.com/n0-computer/n0-daemon", rev = "bf83f9f6202b9e3abda9d80150122b07937ce59e", features = ["clap"] }
+n0-error.workspace = true
+n0-future.workspace = true
+n0-mainline.workspace = true
+percent-encoding = "2"
+serde.workspace = true
+tokio = { workspace = true, features = ["fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["io"] }
+toml = "1"
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url = { version = "2", features = ["serde"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true

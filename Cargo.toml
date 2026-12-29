@@ -6,6 +6,7 @@ members = [
     "iroh-link-gateway",
     "iroh-blobs-cache",
     "iroh-link-proxy",
+    "iroh-link-publisher",
 ]
 resolver = "3"
 

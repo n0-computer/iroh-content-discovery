@@ -13,7 +13,7 @@ use simple_dns::{
     CLASS, Name, Packet, ResourceRecord,
     rdata::{HTTPS, RData, SVCB},
 };
-use tokio::sync::{Notify, watch};
+use tokio::sync::{Notify, broadcast, watch};
 
 use crate::{AppName, RETRY};
 use tracing::{debug, warn};
@@ -23,6 +23,9 @@ use tracing::{debug, warn};
 /// Mainline drops records that are not refreshed, so the publisher has to stay
 /// alive for its names to stay resolvable.
 pub const PKARR_REFRESH: Duration = Duration::from_secs(10 * 60);
+
+/// How many signed packets wait for a slow receiver of [`PkarrPublisher::signed`].
+const SIGNED_BACKLOG: usize = 64;
 
 /// Domain under which a BLAKE3 hash names content, as served by the gateway.
 pub const BLAKE3_DOMAIN: &str = "blake3.net";
@@ -114,6 +117,8 @@ struct State {
     ///
     /// Mainline rejects a write whose sequence is not the newest it has seen.
     publishing: tokio::sync::Mutex<i64>,
+    /// Every packet a round signs, for copies to other places such as relays.
+    signed: broadcast::Sender<MutableItem>,
 }
 
 #[derive(Debug)]
@@ -134,6 +139,7 @@ impl PkarrPublisher {
             generation: Mutex::new(0),
             published: watch::channel(0).0,
             publishing: tokio::sync::Mutex::new(0),
+            signed: broadcast::channel(SIGNED_BACKLOG).0,
         });
         let task = task::spawn({
             let state = state.clone();
@@ -270,6 +276,13 @@ impl PkarrPublisher {
         }
     }
 
+    /// Returns a receiver of each packet as a round signs it, to put it elsewhere too.
+    ///
+    /// A receiver that falls behind misses packets. The next round signs them again.
+    pub fn signed(&self) -> broadcast::Receiver<MutableItem> {
+        self.state.signed.subscribe()
+    }
+
     /// Publishes every name now, instead of waiting for the background task.
     ///
     /// # Errors
@@ -315,6 +328,8 @@ impl State {
         let generation = *self.generation.lock().expect("poisoned");
         let mut result = Ok(());
         for item in self.sign_all(&mut previous)? {
+            // A send fails only when nobody listens, and then nothing is lost.
+            self.signed.send(item.clone()).ok();
             match self.dht.put_mutable(item.clone(), None).await {
                 Ok(_) => debug!(
                     name = %pkarr_name(item.key()),
@@ -505,6 +520,19 @@ mod tests {
                 .any(|(name, _)| name.starts_with(&format!("app{apps}.")))
         );
         assert_eq!(full.len(), apps + 2);
+    }
+
+    #[tokio::test]
+    async fn rounds_hand_out_what_they_sign() {
+        let publisher = publisher();
+        let mut signed = publisher.signed();
+        let key = SigningKey::from_bytes(&[26; 32]);
+        publisher.set_https(&key, "", "example.com").unwrap();
+        let item = tokio::time::timeout(Duration::from_secs(10), signed.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(item.key(), &key.verifying_key().to_bytes());
     }
 
     #[tokio::test]
