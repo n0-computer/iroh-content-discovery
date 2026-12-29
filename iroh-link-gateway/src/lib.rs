@@ -1268,7 +1268,7 @@ pub(crate) async fn serve_root(
     if !download
         && local::could_be_hash_seq(source.size)
         && let Some(collection) =
-            probe_collection(gateway, hash, source.connection.clone(), &root.group).await
+            probe_collection(gateway, hash, source.connection.clone(), &root.group).await?
     {
         return collection_entry(gateway, &root, hash, collection, url_path, &incoming).await;
     }
@@ -1351,35 +1351,38 @@ fn collection_file(collection: &Collection, path: &str) -> Option<Hash> {
 ///
 /// Memory and the store answer first. If the store has the root but not its
 /// name list, a provider is asked, over `connection` or a new one: served as
-/// raw bytes, the collection would not work.
+/// raw bytes, the collection would not work. For the same reason it is an error
+/// if a connected provider does not say what the root is: the name list of a
+/// collection with many files takes a while.
 async fn probe_collection(
     gateway: &Gateway,
     hash: Hash,
     connection: Option<Connection>,
     group: &str,
-) -> Option<CollectionSource> {
+) -> Result<Option<CollectionSource>, HttpError> {
     match gateway.known_collection(hash, Some(group)).await {
-        Ok(source) => return Some(source),
-        Err(Stored::Raw) => return None,
+        Ok(source) => return Ok(Some(source)),
+        Err(Stored::Raw) => return Ok(None),
         Err(Stored::Collection { .. } | Stored::Unknown) => {}
     }
     let connection = match connection {
         Some(connection) => connection,
         None => {
             debug!(%hash, "root in the store without its name list; asking a provider");
-            tokio::time::timeout(COLLECTION_PROBE_TIMEOUT, gateway.connection(hash))
-                .await
-                .ok()?
-                .ok()?
+            let connecting = gateway.connection(hash);
+            match tokio::time::timeout(COLLECTION_PROBE_TIMEOUT, connecting).await {
+                Ok(Ok(connection)) => connection,
+                _ => return Ok(None),
+            }
         }
     };
-    tokio::time::timeout(
-        COLLECTION_PROBE_TIMEOUT,
-        gateway.collection_on_connection(hash, connection, Some(group)),
-    )
-    .await
-    .ok()?
-    .ok()
+    let reading = gateway.collection_on_connection(hash, connection, Some(group));
+    match tokio::time::timeout(LOOKUP_TIMEOUT, reading).await {
+        Ok(Ok(source)) => Ok(Some(source)),
+        Ok(Err(error)) if error.status == StatusCode::UNPROCESSABLE_ENTITY => Ok(None),
+        Ok(Err(error)) => Err(error),
+        Err(elapsed) => Err(HttpError::timeout(elapsed)),
+    }
 }
 
 /// Serves the file at `url_path` in a collection, or the directory there.
