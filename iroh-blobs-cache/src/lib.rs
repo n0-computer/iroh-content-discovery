@@ -61,7 +61,7 @@ use tracing::{debug, info, warn};
 
 use crate::{
     disk::{Disk, Snapshot},
-    state::{Observed, Prefix, Reclaim, State, TagOp, Tagged},
+    state::{Candidates, Observed, Prefix, Reclaim, State, TagOp, Tagged},
 };
 
 /// The tag prefix of [`CacheConfig::new`].
@@ -84,6 +84,12 @@ const RECLAIM_STALL: Duration = Duration::from_secs(600);
 pub struct CacheConfig {
     /// Upper bound for cached content. Tagged content and overhead do not count.
     pub max_bytes: u64,
+    /// Upper bounds for the content of single groups, within [`Self::max_bytes`].
+    ///
+    /// A blob in several groups counts in each. Eviction for a group takes
+    /// a blob out of that group only, and the other shares and marks of this
+    /// configuration apply to the group's bound too.
+    pub group_max_bytes: HashMap<String, u64>,
     /// Bytes each entry counts at least, for its records in the store's database.
     ///
     /// Small blobs take more of the disk than their size: the store keeps
@@ -135,6 +141,7 @@ impl CacheConfig {
     pub fn new(max_bytes: u64) -> Self {
         Self {
             max_bytes,
+            group_max_bytes: HashMap::new(),
             min_entry_bytes: 4 * 1024,
             // As Chromium's HTTP cache.
             max_entry_share: 0.125,
@@ -151,6 +158,13 @@ impl CacheConfig {
             state_dir: None,
             tag_prefix: DEFAULT_TAG_PREFIX.to_owned(),
         }
+    }
+
+    /// Sets the upper bound for the content of `group`.
+    #[must_use]
+    pub fn with_group_max_bytes(mut self, group: impl Into<String>, max_bytes: u64) -> Self {
+        self.group_max_bytes.insert(group.into(), max_bytes);
+        self
     }
 
     /// Sets the disk space to leave free.
@@ -531,6 +545,17 @@ impl BlobCache {
             && !self.inner.disk_low.load(Ordering::Relaxed)
     }
 
+    /// Returns whether to cache a blob of `size` bytes that is about to be read in `group`.
+    ///
+    /// As [`Self::admits`], and the blob must also fit into the group's own
+    /// bound in [`CacheConfig::group_max_bytes`], if it has one.
+    #[must_use]
+    pub fn admits_in(&self, group: &str, size: u64) -> bool {
+        let config = &self.inner.config;
+        let limit = config.group_max_bytes.get(group);
+        self.admits(size) && limit.is_none_or(|limit| size <= share(*limit, config.max_entry_share))
+    }
+
     /// Returns the upper bound for cached content.
     #[must_use]
     pub fn max_bytes(&self) -> u64 {
@@ -641,6 +666,9 @@ impl Inner {
             self.measure_tags(roots).await?;
         }
         self.measure_entries().await?;
+        if self.release_groups() {
+            self.flush().await?;
+        }
         self.measure_reclaiming().await?;
         let state_file = self.snapshot.as_ref().map(|snapshot| snapshot.path());
         let disk = disk::measure(self.config.store_dir.clone(), state_file)
@@ -654,7 +682,18 @@ impl Inner {
         if need == 0 {
             return Ok(usage);
         }
-        let usage = self.release(need, usage.limit);
+        let for_disk = usage.limit < self.max_bytes.load(Ordering::Relaxed);
+        {
+            let stats = &mut self.lock().stats;
+            if for_disk {
+                stats.disk_passes += 1;
+            } else {
+                stats.limit_passes += 1;
+            }
+        }
+        let candidates = self.lock().candidates(None);
+        self.release(candidates, need, usage.limit, None);
+        let usage = self.lock().usage;
         self.flush().await?;
         Ok(usage)
     }
@@ -960,19 +999,29 @@ impl Inner {
         (*usage, need)
     }
 
-    /// Evicts entries until `need` bytes are released, and queues the removal of their tags.
-    fn release(&self, need: u64, limit: u64) -> Usage {
-        let for_disk = limit < self.max_bytes.load(Ordering::Relaxed);
-        let candidates = self.lock().candidates();
+    /// Brings every group above its own bound down to the low water mark, and returns whether one was.
+    fn release_groups(&self) -> bool {
+        let mut any = false;
+        for (group, &limit) in &self.config.group_max_bytes {
+            let candidates = self.lock().candidates(Some(group));
+            let bytes = candidates.bytes();
+            if bytes > share(limit, self.config.high_water) {
+                let need = bytes - share(limit, self.config.low_water);
+                self.release(candidates, need, limit, Some(group));
+                any = true;
+            }
+        }
+        any
+    }
+
+    /// Evicts candidates until `need` bytes are released, and queues the removal of their tags.
+    ///
+    /// With `group`, takes them out of that group only.
+    fn release(&self, candidates: Candidates, need: u64, limit: u64, group: Option<&str>) {
         // Sorted outside the lock, which every use takes: at 100k entries
         // the sort takes about 16 ms.
         let order = candidates.into_order(share(limit, self.config.probation_share));
         let mut state = self.lock();
-        if for_disk {
-            state.stats.disk_passes += 1;
-        } else {
-            state.stats.limit_passes += 1;
-        }
         let mut released = 0;
         let mut count = 0usize;
         for candidate in order {
@@ -984,26 +1033,29 @@ impl Inner {
             let unchanged = state
                 .entries
                 .get(&hash)
-                .is_some_and(|entry| entry.last_used_ms == candidate.last_used_ms);
+                .is_some_and(|entry| entry.last_used_in(group) == Some(candidate.last_used_ms));
             if !unchanged || state.is_protected(&hash) {
                 continue;
             }
-            if let Some(bytes) = state.evict(hash) {
+            let bytes = match group {
+                Some(group) => state.leave(hash, group),
+                None => state.evict(hash),
+            };
+            if let Some(bytes) = bytes {
                 released += bytes;
                 count += 1;
                 debug!(%hash, bytes, "evicted");
             }
         }
-        let usage = state.usage;
+        let cached = state.usage.cached;
         info!(
             released,
             entries = count,
-            cached = usage.cached,
-            limit = usage.limit,
-            for_disk,
+            cached,
+            limit,
+            group,
             "evicted blobs"
         );
-        usage
     }
 
     /// Saves the order of use, if there is a state directory, on a blocking thread.

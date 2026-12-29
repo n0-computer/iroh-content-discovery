@@ -12,7 +12,7 @@ use std::{
 
 use clap::Parser;
 use iroh::endpoint::presets;
-use iroh_link_gateway::{Gateway, PkarrRelays, iroh_blobs_cache::CacheConfig, open_cache};
+use iroh_link_gateway::{Gateway, PkarrRelays, open_cache};
 use iroh_mainline_endpoint_discovery::{AddrIndex, Resolver};
 use n0_daemon::{Daemon, DaemonCommand, DaemonCtx, Scope};
 use n0_error::{Result, StdResultExt};
@@ -119,8 +119,12 @@ async fn run(config: Config, sites: serve::Sites, ctx: DaemonCtx) -> Result<()> 
         false => None,
     };
     let endpoint = iroh::Endpoint::bind(presets::N0).await?;
-    let cache = CacheConfig::new(config.cache_mib.saturating_mul(1024 * 1024));
-    let cache = open_cache(&config.state.join("cache"), cache, STORE_GC_INTERVAL).await?;
+    let cache = open_cache(
+        config.state.join("cache"),
+        config.cache()?,
+        STORE_GC_INTERVAL,
+    )
+    .await?;
     let mut gateway = Gateway::with_cache(endpoint.clone(), None, cache.clone());
     if !config.pkarr_relays.is_empty() {
         gateway = gateway.with_pkarr_relays(PkarrRelays::new(&config.pkarr_relays)?);

@@ -19,7 +19,7 @@ domain = "sites.example.org"
 # email = "you@example.org"   # where Let's Encrypt may write to
 # staging = true              # certificates for tests, which browsers refuse
 # state = "state"             # folder for certificates and cached content
-# cache_mib = 4096
+# cache_mib = 4096           # cached content of all sites together
 # pkarr_relays = ["https://relay.pkarr.org"]   # often faster than Mainline alone
 
 # Open to everybody.
@@ -30,3 +30,4 @@ link = "https://<key>.pkarr.net"
 [sites.team]
 link = "https://<key>.pkarr.net"
 auth = { htpasswd = "team.htpasswd" }
+# cache_mib = 500             # at most this much of the cache for this site

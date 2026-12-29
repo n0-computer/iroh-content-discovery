@@ -6,7 +6,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use iroh_link_gateway::PkarrName;
+use iroh_link_gateway::{PkarrName, Site as SiteGroup, iroh_blobs_cache::CacheConfig};
 use n0_error::{Result, StdResultExt, ensure_any};
 use serde::Deserialize;
 
@@ -34,7 +34,7 @@ pub(crate) struct Config {
     /// Folder for certificates and cached content.
     #[serde(default = "default_state")]
     pub(crate) state: PathBuf,
-    /// Largest size of the cached content.
+    /// Largest size of the cached content of all sites.
     #[serde(default = "default_cache_mib")]
     pub(crate) cache_mib: u64,
     /// HTTP relays to ask for Pkarr records, in addition to Mainline.
@@ -56,6 +56,8 @@ pub(crate) struct Site {
     pub(crate) link: String,
     /// Who may see the site, or everybody if there is none.
     pub(crate) auth: Option<Auth>,
+    /// Largest size of the site's cached content, within that of all sites.
+    pub(crate) cache_mib: Option<u64>,
 }
 
 /// How visitors of a site prove who they are.
@@ -83,6 +85,19 @@ fn default_tls() -> bool {
 }
 
 impl Config {
+    /// Returns the limits of the cache.
+    pub(crate) fn cache(&self) -> Result<CacheConfig> {
+        let bytes = |mib: u64| mib.saturating_mul(1024 * 1024);
+        let mut cache = CacheConfig::new(bytes(self.cache_mib));
+        for site in self.sites.values() {
+            if let Some(mib) = site.cache_mib {
+                let group = SiteGroup::Name(site.name()?).to_string();
+                cache = cache.with_group_max_bytes(group, bytes(mib));
+            }
+        }
+        Ok(cache)
+    }
+
     /// Returns the address for plain HTTP.
     ///
     /// Without `tls` it is local by default: passwords would cross the network readable.
@@ -181,6 +196,7 @@ mod tests {
             [sites.team]
             link = "KEY"
             auth = { htpasswd = "team.htpasswd" }
+            cache_mib = 100
             "#,
         )
         .unwrap();
@@ -192,6 +208,9 @@ mod tests {
             .as_ref()
             .map(|auth| &*auth.htpasswd);
         assert_eq!(auth, Some(Path::new("/etc/gateway/team.htpasswd")));
+        let cache = config.cache().unwrap();
+        assert_eq!(cache.max_bytes, 4 << 30);
+        assert_eq!(cache.group_max_bytes[&format!("{KEY}.pkarr")], 100 << 20);
         assert_eq!(config.state, Path::new("/etc/gateway/state"));
         assert_eq!((config.https.port(), config.http().port()), (443, 80));
     }

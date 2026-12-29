@@ -38,6 +38,13 @@ docs.example.org, team.example.org {
 }
 ```
 
+## Cache
+
+Content of static sites is kept on disk in `state/cache`, at most `cache_mib` in
+all (4096 by default), and what was not used for longest goes first. `cache_mib`
+in a site bounds that site too. Files larger than an eighth of a limit are passed
+on without being kept. Forwarded sites are not cached.
+
 ## Passwords
 
 A site with `auth` asks for a user and a password (HTTP Basic). The file is in
