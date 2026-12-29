@@ -84,7 +84,7 @@ impl Local {
     /// Blobs that the cache does not admit, such as large ones, are cached
     /// only for a site saved offline.
     pub(crate) async fn caches(&self, group: &str, size: u64) -> bool {
-        if self.cache.admits(size) {
+        if self.cache.admits_in(group, size) {
             return true;
         }
         let Ok(site) = group.parse::<Site>() else {

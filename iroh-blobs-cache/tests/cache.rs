@@ -656,6 +656,40 @@ async fn blobs_a_moved_tag_left_count_as_reclaiming() {
 }
 
 #[tokio::test]
+async fn a_group_stays_within_its_own_bound() {
+    let limited = config(64 * MIB).with_group_max_bytes("small", 10 * MIB);
+    let (_dir, cache) = temp(limited).await;
+    let shared = add_in(&cache, 0, MIB, Some("small")).await;
+    cache.touch(shared, Some("other")).await.unwrap();
+    let mut small = Vec::new();
+    let mut other = vec![shared];
+    for seed in 1..=15 {
+        small.push(add_in(&cache, seed, MIB, Some("small")).await);
+        other.push(add_in(&cache, 100 + seed, MIB, Some("other")).await);
+    }
+    cache.evict().await.unwrap();
+
+    let groups = cache.groups();
+    let group = |name: &str| groups.iter().find(|group| group.name == name).unwrap();
+    // The high water mark of the bound, and more than nothing is left.
+    assert!(group("small").bytes <= 9 * MIB, "{}", group("small").bytes);
+    assert!(group("small").entries >= 6, "{}", group("small").entries);
+    // The other group lost nothing, not even the blob that left the small one.
+    assert_eq!(group("other").entries, 16);
+    wait_gone(&cache, small[0]).await;
+    assert!(has(&cache, small[14]).await);
+    for hash in other {
+        assert!(has(&cache, hash).await);
+    }
+
+    // An eighth of the group's bound at most for one blob.
+    assert!(cache.admits_in("small", MIB));
+    assert!(!cache.admits_in("small", 2 * MIB));
+    assert!(cache.admits_in("other", 2 * MIB));
+    close(&cache).await;
+}
+
+#[tokio::test]
 async fn forget_drops_the_entries_in_no_other_group() {
     let (_dir, cache) = temp(config(64 * MIB)).await;
     let tagged = add_in(&cache, 1, MIB, Some("a")).await;

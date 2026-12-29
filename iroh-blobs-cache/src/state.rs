@@ -153,6 +153,15 @@ impl Entry {
         self.groups.iter_mut().find(|m| m.group.as_deref() == group)
     }
 
+    /// Returns the last use in `group`, or in any group for `None`.
+    pub(crate) fn last_used_in(&self, group: Option<&str>) -> Option<u64> {
+        let Some(group) = group else {
+            return Some(self.last_used_ms);
+        };
+        let membership = (self.groups.iter()).find(|m| m.group.as_deref() == Some(group))?;
+        Some(membership.last_used_ms)
+    }
+
     fn has(&self, group: Option<&str>) -> bool {
         self.groups.iter().any(|m| m.group.as_deref() == group)
     }
@@ -231,6 +240,13 @@ pub(crate) struct Candidates {
 }
 
 impl Candidates {
+    /// Returns the bytes that the candidates count.
+    pub(crate) fn bytes(&self) -> u64 {
+        (self.probation.iter().chain(&self.main))
+            .map(|candidate| candidate.bytes)
+            .sum()
+    }
+
     /// Returns the candidates in the order eviction removes them.
     ///
     /// While the entries on probation take more than `allowance` bytes, the
@@ -393,6 +409,24 @@ impl State {
         Some(entry.bytes)
     }
 
+    /// Removes `hash` from `group` to free the group's space, and returns the bytes it counted there.
+    ///
+    /// The blob is evicted with its last group. Else only the group's tag goes.
+    pub(crate) fn leave(&mut self, hash: Hash, group: &str) -> Option<u64> {
+        let entry = self.entries.get_mut(&hash)?;
+        if !entry.has(Some(group)) {
+            return None;
+        }
+        if entry.groups.len() == 1 {
+            return self.evict(hash);
+        }
+        entry.groups.retain(|m| m.group.as_deref() != Some(group));
+        let bytes = entry.bytes;
+        let name = self.prefix.tag_name(Some(group), hash);
+        self.ops.push_back(TagOp::Delete(name));
+        Some(bytes)
+    }
+
     /// Removes the entry of a blob that is not in the store, with its tags.
     pub(crate) fn remove_missing(&mut self, hash: Hash) {
         if self.remove(hash).is_some()
@@ -403,14 +437,19 @@ impl State {
     }
 
     /// Returns the entries that eviction may remove: the ones nothing else keeps.
-    pub(crate) fn candidates(&self) -> Candidates {
+    ///
+    /// With `group`, returns only its entries, with their last use in it.
+    pub(crate) fn candidates(&self, group: Option<&str>) -> Candidates {
         let mut candidates = Candidates::default();
         for (hash, entry) in &self.entries {
             if self.is_protected(hash) {
                 continue;
             }
+            let Some(last_used_ms) = entry.last_used_in(group) else {
+                continue;
+            };
             let candidate = Candidate {
-                last_used_ms: entry.last_used_ms,
+                last_used_ms,
                 hash: *hash,
                 bytes: entry.bytes,
             };

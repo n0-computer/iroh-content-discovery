@@ -1,0 +1,33 @@
+# Each site gets the address https://<name>.<domain>.
+domain = "sites.example.org"
+
+# Without this, each site gets its own certificate from Let's Encrypt: its name
+# has to point at this server, and port 443 has to be open.
+# For one wildcard certificate, which needs DNS to get, bring your own:
+# wildcard = true
+# cert = "fullchain.pem"
+# key = "privkey.pem"
+
+# Behind a reverse proxy that does TLS (it has to pass the Host header on):
+# tls = false
+# http = "127.0.0.1:8080"
+
+# Other ports, if something else forwards 443 and 80 to them:
+# https = "[::]:8443"
+# http = "[::]:8080"
+
+# email = "you@example.org"   # where Let's Encrypt may write to
+# staging = true              # certificates for tests, which browsers refuse
+# state = "state"             # folder for certificates and cached content
+# cache_mib = 4096           # cached content of all sites together
+# pkarr_relays = ["https://relay.pkarr.org"]   # often faster than Mainline alone
+
+# Open to everybody.
+[sites.docs]
+link = "https://<key>.pkarr.net"
+
+# Asks visitors for a password. The first start asks you to choose it.
+[sites.team]
+link = "https://<key>.pkarr.net"
+auth = { htpasswd = "team.htpasswd" }
+# cache_mib = 500             # at most this much of the cache for this site

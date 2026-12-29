@@ -1,0 +1,42 @@
+[package]
+name = "iroh-link-public-gateway"
+description = "Serve chosen iroh sites to ordinary browsers under your own domain"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+readme = "README.md"
+
+[dependencies]
+axum = "0.8"
+bcrypt = "0.17"
+blake3.workspace = true
+clap.workspace = true
+data-encoding.workspace = true
+hyper = "1"
+hyper-util = { version = "0.1", features = ["server-auto", "server-graceful", "service", "tokio", "http1", "http2"] }
+iroh.workspace = true
+iroh-link-gateway = { version = "0.2.0", path = "../iroh-link-gateway", default-features = false }
+iroh-mainline-endpoint-discovery = { version = "0.2.0", path = "../iroh-mainline-endpoint-discovery" }
+n0-daemon = { git = "https://github.com/n0-computer/n0-daemon", branch = "main", features = ["clap"] }
+n0-error.workspace = true
+n0-future.workspace = true
+n0-mainline.workspace = true
+rpassword = "7"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde.workspace = true
+tokio = { workspace = true, features = ["io-util"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+tokio-rustls-acme = "0.11"
+toml = "1.1"
+tower = { version = "0.5", features = ["util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints]
+workspace = true
