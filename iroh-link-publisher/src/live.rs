@@ -31,7 +31,7 @@ use tokio::{
 use tokio_util::{io::ReaderStream, sync::CancellationToken};
 use tracing::warn;
 
-use crate::files;
+use crate::files::{self, Found};
 
 /// How many visitors' connections the endpoint holds at a time.
 const MAX_CONNECTIONS: usize = 512;
@@ -67,11 +67,25 @@ async fn answer(State(root): State<Arc<PathBuf>>, request: Request) -> Response 
         Method::HEAD => true,
         _ => return StatusCode::METHOD_NOT_ALLOWED.into_response(),
     };
-    let found = files::resolve(&root, request.uri().path());
-    let Some(path) = found else {
-        return StatusCode::NOT_FOUND.into_response();
+    let path = request.uri().path();
+    let file = match files::resolve(&root, path) {
+        Some(Found::File(file)) => file,
+        Some(Found::Folder) => {
+            let query = request
+                .uri()
+                .query()
+                .map(|q| format!("?{q}"))
+                .unwrap_or_default();
+            let location = format!("{path}/{query}");
+            return (
+                StatusCode::PERMANENT_REDIRECT,
+                [(header::LOCATION, location)],
+            )
+                .into_response();
+        }
+        None => return StatusCode::NOT_FOUND.into_response(),
     };
-    match send_file(path, request.headers(), is_head).await {
+    match send_file(file, request.headers(), is_head).await {
         Ok(response) => response,
         Err(err) => {
             warn!(%err, "cannot read a file of a site");
@@ -246,6 +260,12 @@ mod tests {
         assert!(head.contains("content-range: bytes 3-7/12"), "{head}");
         assert_eq!(body, "hello");
         assert_eq!(get("/site.key", None).await.0, 404);
+        std::fs::create_dir(dir.path().join("docs")).unwrap();
+        std::fs::write(dir.path().join("docs/index.html"), "docs").unwrap();
+        let (status, head, _) = get("/docs?x=1", None).await;
+        assert_eq!(status, 308);
+        assert!(head.contains("location: /docs/?x=1"), "{head}");
+        assert_eq!(get("/docs/", None).await.2, "docs");
         assert_eq!(get("/../etc/passwd", None).await.0, 404);
         std::fs::write(dir.path().join("index.html"), "new").unwrap();
         assert_eq!(get("/", None).await.2, "new");

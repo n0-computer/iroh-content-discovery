@@ -70,11 +70,20 @@ pub(crate) fn list(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(files)
 }
 
-/// Returns the file of the site in `root` that the URL path `path` names.
+/// What a URL path names in a site folder.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Found {
+    /// A file to send.
+    File(PathBuf),
+    /// A folder asked for without its final `/`, so its relative links would break.
+    Folder,
+}
+
+/// Returns what the URL path `path` names in the site in `root`.
 ///
 /// A folder names its `index.html`. A path through a link, a hidden name or a
 /// left-out file names nothing.
-pub(crate) fn resolve(root: &Path, path: &str) -> Option<PathBuf> {
+pub(crate) fn resolve(root: &Path, path: &str) -> Option<Found> {
     let decoded = percent_decode_str(path).decode_utf8().ok()?;
     let mut file = root.to_path_buf();
     for name in decoded.split('/').filter(|name| !name.is_empty()) {
@@ -91,9 +100,13 @@ pub(crate) fn resolve(root: &Path, path: &str) -> Option<PathBuf> {
     if kind.is_dir() {
         file.push(INDEX_FILE);
         let kind = fs::symlink_metadata(&file).ok()?.file_type();
-        return kind.is_file().then_some(file);
+        return match (kind.is_file(), path.ends_with('/')) {
+            (false, _) => None,
+            (true, false) => Some(Found::Folder),
+            (true, true) => Some(Found::File(file)),
+        };
     }
-    kind.is_file().then_some(file)
+    kind.is_file().then_some(Found::File(file))
 }
 
 #[cfg(test)]
@@ -147,10 +160,13 @@ mod tests {
     fn paths_name_only_public_files() {
         let dir = setup_site();
         let root = dir.path();
-        let at = |path: &str| resolve(root, path);
+        let at = |path: &str| match resolve(root, path) {
+            Some(Found::File(file)) => Some(file),
+            _ => None,
+        };
         assert_eq!(at("/"), Some(root.join("index.html")));
         assert_eq!(at("/a/b/"), Some(root.join("a/b/index.html")));
-        assert_eq!(at("/a/b"), Some(root.join("a/b/index.html")));
+        assert_eq!(resolve(root, "/a/b"), Some(Found::Folder));
         assert_eq!(at("/a/b/c.css"), Some(root.join("a/b/c.css")));
         assert_eq!(at("/a/%62/c.css"), Some(root.join("a/b/c.css")));
         assert_eq!(
