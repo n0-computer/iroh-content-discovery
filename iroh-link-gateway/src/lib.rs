@@ -103,7 +103,8 @@ const SNIFF_BYTES: u64 = 8192;
 const MAX_COLLECTION_ROOT_BYTES: u64 = 1024 * 1024;
 /// Name-list budget per file, excluding serialization overhead.
 const MAX_COLLECTION_NAME_BYTES: usize = 256;
-const COLLECTION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+// Offline, a stored root is served or saved as it is only after this wait.
+const PROVIDER_REACH_TIMEOUT: Duration = Duration::from_secs(15);
 /// Characters RFC 8187 allows unescaped in a `filename*` parameter.
 ///
 /// `attr-char` is a short allow list, so everything else is percent-encoded.
@@ -1353,7 +1354,8 @@ fn collection_file(collection: &Collection, path: &str) -> Option<Hash> {
 /// name list, a provider is asked, over `connection` or a new one: served as
 /// raw bytes, the collection would not work. For the same reason it is an error
 /// if a connected provider does not say what the root is: the name list of a
-/// collection with many files takes a while.
+/// collection with many files takes a while. Only if no provider can be reached
+/// is the root taken for no collection.
 async fn probe_collection(
     gateway: &Gateway,
     hash: Hash,
@@ -1370,7 +1372,7 @@ async fn probe_collection(
         None => {
             debug!(%hash, "root in the store without its name list; asking a provider");
             let connecting = gateway.connection(hash);
-            match tokio::time::timeout(COLLECTION_PROBE_TIMEOUT, connecting).await {
+            match tokio::time::timeout(PROVIDER_REACH_TIMEOUT, connecting).await {
                 Ok(Ok(connection)) => connection,
                 _ => return Ok(None),
             }

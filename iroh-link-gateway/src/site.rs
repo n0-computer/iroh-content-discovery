@@ -24,7 +24,7 @@ use tokio::sync::{OwnedMutexGuard, oneshot, watch};
 use tracing::{debug, info, warn};
 
 use crate::{
-    COLLECTION_PROBE_TIMEOUT, Gateway, HttpError,
+    Gateway, HttpError, LOOKUP_TIMEOUT, PROVIDER_REACH_TIMEOUT,
     local::{
         Local, OFFLINE_NEXT_PREFIX, OFFLINE_PREFIX, RECORD_PREFIX, Stored, offline_next_tag,
         offline_record_tag, offline_tag, record_tag,
@@ -920,8 +920,7 @@ impl Gateway {
     /// Returns what saving the content at `root` tags: a collection or a blob.
     ///
     /// Reads the root and the name list into the store if needed. A root
-    /// whose name list cannot be fetched is saved as a blob only if it is
-    /// complete in the store.
+    /// complete in the store is saved as a blob if no provider can be reached.
     async fn offline_content(
         &self,
         local: &Local,
@@ -933,32 +932,36 @@ impl Gateway {
             Stored::Raw => return Ok(HashAndFormat::raw(root)),
             Stored::Unknown => {}
         }
-        let ask = async {
-            let connection = self.connection(root).await?;
-            match self.read_collection_on(root, connection, Some(group)).await {
-                Ok(_) => Ok(HashAndFormat::hash_seq(root)),
-                Err(error) if error.not_collection => Ok(HashAndFormat::raw(root)),
-                Err(error) => {
-                    debug!(%root, %error, "cannot read the root");
-                    Err(HttpError::new(
-                        StatusCode::BAD_GATEWAY,
-                        "cannot read the collection",
-                    ))
-                }
+        let (_, complete) = local.local_bytes(HashAndFormat::raw(root)).await?;
+        let connecting = self.connection(root);
+        let connected = if complete {
+            tokio::time::timeout(PROVIDER_REACH_TIMEOUT, connecting)
+                .await
+                .map_err(HttpError::timeout)
+                .flatten()
+        } else {
+            connecting.await
+        };
+        let connection = match connected {
+            Ok(connection) => connection,
+            Err(error) if !complete => return Err(fetch_failed(error)),
+            Err(_) => {
+                debug!(%root, "no provider for a complete root; saving it as a blob");
+                return Ok(HashAndFormat::raw(root));
             }
         };
-        let (_, complete) = local.local_bytes(HashAndFormat::raw(root)).await?;
-        if !complete {
-            return ask.await.map_err(fetch_failed);
-        }
-        // A complete root is saved as it is if no provider answers soon,
-        // for example offline.
-        match tokio::time::timeout(COLLECTION_PROBE_TIMEOUT, ask).await {
-            Ok(Ok(content)) => Ok(content),
-            Ok(Err(_)) | Err(_) => {
-                debug!(%root, "root is complete in the store; saving it as a blob");
-                Ok(HashAndFormat::raw(root))
+        let reading = self.read_collection_on(root, connection, Some(group));
+        match tokio::time::timeout(LOOKUP_TIMEOUT, reading).await {
+            Ok(Ok(_)) => Ok(HashAndFormat::hash_seq(root)),
+            Ok(Err(error)) if error.not_collection => Ok(HashAndFormat::raw(root)),
+            Ok(Err(error)) => {
+                debug!(%root, %error, "cannot read the root");
+                Err(fetch_failed(HttpError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "cannot read the collection",
+                )))
             }
+            Err(elapsed) => Err(fetch_failed(HttpError::timeout(elapsed))),
         }
     }
 }
